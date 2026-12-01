@@ -15,6 +15,7 @@ All environment variables can be set in a `.env` file in the project root, which
 |----------|------|---------|-------------|
 | `DATABASE_DSN` | string | `weos.db` | Database connection string. File paths or `file:` URIs use SQLite; `host=...` or `postgres://...` URIs use PostgreSQL. |
 | `LOG_LEVEL` | string | `info` | Logging level: `debug`, `info`, `warn`, `error`. `debug` uses Zap's development config; others use production config. |
+| `EVENT_DISPATCH_TIMEOUT_SECONDS` | int | `30` | Bound, in seconds, on the synchronous projection of each committed event. A write stores its events first and then projects them into the read model, detached from the request, so this is the only limit on a projection that waits (on SQLite: a write queued behind the one writer, or held by `busy_timeout`). A projection cut off by it, or one that fails for any other reason, logs one ERROR line naming the event (`event stored but its projection failed`); the write itself is kept, and `weos worker reproject` brings the read model back. `0` turns the bound off; any other value that is not a positive whole number is ignored. |
 
 ## Server
 

@@ -22,6 +22,7 @@ WeOS configuration is loaded in layers, with each step overriding the previous.
 |-------|------|---------|---------|-------------|
 | `DatabaseDSN` | string | `"weos.db"` | `DATABASE_DSN` | Database connection string |
 | `LogLevel` | string | `"info"` | `LOG_LEVEL` | Logging level: `debug`, `info`, `warn`, `error` |
+| `EventDispatchTimeout` | duration | `30s` | `EVENT_DISPATCH_TIMEOUT_SECONDS` | Bound on each committed event's synchronous projection. `0` in the env var turns it off. See [Environment Variables]({% link _reference/environment-variables.md %}) |
 | `Server.Port` | int | `8080` | `SERVER_PORT` | HTTP server port |
 | `Server.Host` | string | `"0.0.0.0"` | `SERVER_HOST` | HTTP server bind address |
 | `SessionSecret` | string | `"change-me-in-production"` | `SESSION_SECRET` | Secret key for session cookies |

@@ -246,6 +246,22 @@ type Config struct {
 	// Features tunes feature-flag resolution (epic #480).
 	Features FeaturesConfig
 
+	// EventDispatchTimeout (EVENT_DISPATCH_TIMEOUT_SECONDS) bounds the
+	// synchronous projection of each committed event. Once a commit has stored
+	// its events, pericarp dispatches them to the read-model handlers detached
+	// from the request — a client that hangs up must not leave the read model
+	// behind the store — so this is the only bound on a handler that waits:
+	// on SQLite, a projection write queued behind the one writer, or held up
+	// by busy_timeout (15s). A handler cut off by it is logged at error level
+	// with the event and is not retried; the read model for that resource is
+	// behind the store until `worker reproject` runs.
+	//
+	// Zero means the default, DefaultEventDispatchTimeout, so a Config built
+	// without Default() is still bounded. A negative value turns the bound
+	// off; EVENT_DISPATCH_TIMEOUT_SECONDS=0 sets that. Read it through
+	// DispatchTimeout, which resolves both.
+	EventDispatchTimeout time.Duration
+
 	// InstanceAdminAccountID (INSTANCE_ADMIN_ACCOUNT) names the account whose
 	// owners and admins, acting in it, may change what every account on the
 	// instance shares: create, update and delete resource types, and install
@@ -631,6 +647,34 @@ func Default() Config {
 			CacheMaxAge:   15 * time.Minute,
 			NotifyChannel: "weos_feature_cache",
 		},
+		EventDispatchTimeout: DefaultEventDispatchTimeout,
+	}
+}
+
+// DefaultEventDispatchTimeout is the bound on one committed event's
+// synchronous projection when EVENT_DISPATCH_TIMEOUT_SECONDS is not set.
+//
+// 30 seconds sits above everything a healthy projection can wait on: on
+// SQLite a write queues at the in-process write gate (which warns after 10s)
+// and then waits up to busy_timeout (15s) for the file lock, so one slow
+// write fits inside it with room to spare. It is still short enough that a
+// handler wedged for good — a lock that is never released — frees the request
+// within a gateway's patience instead of holding it, and its goroutine,
+// forever. The knowledge graph is not on this path: graph sync runs as a
+// background subscriber, not a synchronous handler.
+const DefaultEventDispatchTimeout = 30 * time.Second
+
+// DispatchTimeout returns the bound to put on each committed event's
+// synchronous projection: EventDispatchTimeout when it is positive, the
+// default when it is zero, and zero — no bound — when it is negative.
+func (c Config) DispatchTimeout() time.Duration {
+	switch {
+	case c.EventDispatchTimeout > 0:
+		return c.EventDispatchTimeout
+	case c.EventDispatchTimeout == 0:
+		return DefaultEventDispatchTimeout
+	default:
+		return 0
 	}
 }
 
@@ -662,6 +706,20 @@ func (c *Config) LoadFromEnvironment() {
 	if v := os.Getenv("PASSWORD_AUTH_ENABLED"); v != "" {
 		if enabled, err := strconv.ParseBool(v); err == nil {
 			c.PasswordAuthEnabled = enabled
+		}
+	}
+
+	// A positive number of seconds sets the bound; 0 turns it off. Anything
+	// else is ignored and keeps the default, the same rule the WORKER_*
+	// tunables follow: a typo must not unbound a write path.
+	if v := os.Getenv("EVENT_DISPATCH_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			switch {
+			case n > 0:
+				c.EventDispatchTimeout = time.Duration(n) * time.Second
+			case n == 0:
+				c.EventDispatchTimeout = -1
+			}
 		}
 	}
 

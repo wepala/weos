@@ -44,6 +44,14 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		fx.Provide(logging.ProvideZapLogger),
 		fx.Provide(logging.ProvideLogger),
 
+		// pericarp's process-wide dispatch defaults: a projection that fails
+		// after its event is stored logs through the logger above, and each
+		// event's synchronous projection is bounded by EVENT_DISPATCH_TIMEOUT_SECONDS.
+		// Invoked first, ahead of every invoke that can commit an event
+		// (ensureBuiltInResourceTypes, the preset reconciles), so no commit in
+		// any entrypoint built from this module dispatches without them.
+		fx.Invoke(installDispatchDefaults),
+
 		// Event dispatcher provider
 		fx.Provide(events.ProvideEventDispatcher),
 

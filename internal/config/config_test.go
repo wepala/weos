@@ -402,3 +402,46 @@ func TestLoadFromEnvironment_NetSuiteScopes_WhitespaceOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchTimeout(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  time.Duration
+		want time.Duration
+	}{
+		"set":                   {12 * time.Second, 12 * time.Second},
+		"unset is the default":  {0, DefaultEventDispatchTimeout},
+		"negative turns it off": {-1, 0},
+	} {
+		cfg := Config{EventDispatchTimeout: c.set}
+		if got := cfg.DispatchTimeout(); got != c.want {
+			t.Errorf("%s: DispatchTimeout() = %s, want %s", name, got, c.want)
+		}
+	}
+	if got := Default().DispatchTimeout(); got != 30*time.Second {
+		t.Errorf("Default().DispatchTimeout() = %s, want 30s", got)
+	}
+}
+
+func TestLoadFromEnvironment_EventDispatchTimeout(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"45", 45 * time.Second},
+		{" 45 ", 45 * time.Second},
+		{"0", 0}, // turned off
+		{"-5", DefaultEventDispatchTimeout},
+		{"30s", DefaultEventDispatchTimeout}, // not a number of seconds: ignored
+		{"lots", DefaultEventDispatchTimeout},
+	}
+	for _, c := range cases {
+		t.Run(c.value, func(t *testing.T) {
+			t.Setenv("EVENT_DISPATCH_TIMEOUT_SECONDS", c.value)
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if got := cfg.DispatchTimeout(); got != c.want {
+				t.Errorf("EVENT_DISPATCH_TIMEOUT_SECONDS=%q: DispatchTimeout() = %s, want %s", c.value, got, c.want)
+			}
+		})
+	}
+}
