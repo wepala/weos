@@ -65,9 +65,30 @@ func (s *playbookService) RecordOutcome(
 	if res.TypeSlug() != "playbook" {
 		return nil, fmt.Errorf("%s is a %s, not a playbook", id, res.TypeSlug())
 	}
+	data, err := PlaybookOutcomeData(res, outcome)
+	if err != nil {
+		return nil, err
+	}
+	// The outcome marker makes the playbook behavior record the matching
+	// signal event inside this update's UnitOfWork commit, and rebuild data
+	// from the playbook each attempt loads (see PlaybookOutcomeData).
+	ctx = entities.WithPlaybookOutcome(ctx, outcome, note)
+	return s.resources.Update(ctx, UpdateResourceCommand{ID: id, Data: data})
+}
+
+// PlaybookOutcomeData builds the full-replace update that records outcome on
+// playbook: the playbook's own fields with the matching counter raised by one.
+//
+// It is computed from the playbook an attempt has just loaded, never carried
+// across attempts. The resource service restarts a write once after healing a
+// stale row (wm-9sep4a); a payload computed before that restart was read from
+// the stale row, and writing it again would lose the increment the heal
+// applied. The playbook behavior therefore calls this in BeforeUpdate, on the
+// freshly loaded playbook, whenever the outcome marker is set.
+func PlaybookOutcomeData(playbook *entities.Resource, outcome entities.PlaybookOutcome) (json.RawMessage, error) {
 	var node map[string]any
-	if err := json.Unmarshal(ExtractEntityNode(res.Data()), &node); err != nil {
-		return nil, fmt.Errorf("playbook %s: parse entity node: %w", id, err)
+	if err := json.Unmarshal(ExtractEntityNode(playbook.Data()), &node); err != nil {
+		return nil, fmt.Errorf("playbook %s: parse entity node: %w", playbook.GetID(), err)
 	}
 	flat := make(map[string]any, len(node))
 	for k, v := range node {
@@ -83,12 +104,9 @@ func (s *playbookService) RecordOutcome(
 	flat[counter] = counterValue(flat[counter]) + 1
 	data, err := json.Marshal(flat)
 	if err != nil {
-		return nil, fmt.Errorf("playbook %s: marshal update: %w", id, err)
+		return nil, fmt.Errorf("playbook %s: marshal update: %w", playbook.GetID(), err)
 	}
-	// The outcome marker makes the playbook behavior record the matching
-	// signal event inside this update's UnitOfWork commit.
-	ctx = entities.WithPlaybookOutcome(ctx, outcome, note)
-	return s.resources.Update(ctx, UpdateResourceCommand{ID: id, Data: data})
+	return data, nil
 }
 
 // counterValue reads a counter that may arrive as float64 (JSON), int64

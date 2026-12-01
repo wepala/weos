@@ -88,6 +88,25 @@ func PlaybookBehavior(_ application.BehaviorServices) entities.ResourceBehavior 
 	return &playbookBehavior{}
 }
 
+// BeforeUpdate rebuilds an outcome update from the playbook this attempt
+// loaded, and ignores the payload the caller precomputed. A write restarted
+// after a heal (wm-9sep4a) reruns BeforeUpdate on the healed playbook, so the
+// counter is raised from its current value on every attempt instead of being
+// written back from a stale read. Plain edits carry no marker and pass through.
+func (b *playbookBehavior) BeforeUpdate(
+	ctx context.Context, existing *entities.Resource, data json.RawMessage, _ *entities.ResourceType,
+) (json.RawMessage, error) {
+	outcome, _, ok := entities.PlaybookOutcomeFromCtx(ctx)
+	if !ok {
+		return data, nil
+	}
+	rebuilt, err := application.PlaybookOutcomeData(existing, outcome)
+	if err != nil {
+		return nil, fmt.Errorf("playbook behavior: %w", err)
+	}
+	return rebuilt, nil
+}
+
 // BeforeUpdateCommit records the outcome signal atomically with the
 // counter-bearing update.
 func (b *playbookBehavior) BeforeUpdateCommit(ctx context.Context, resource *entities.Resource) error {

@@ -165,3 +165,48 @@ func TestFactBehavior_RecordsFactSupersededForRevisions(t *testing.T) {
 		t.Errorf("SupersededBy = %s, want the new fact", superseded.SupersededBy)
 	}
 }
+
+// A write the service restarts after healing a stale row (wm-9sep4a) reruns
+// BeforeUpdate on the freshly loaded playbook but reuses the command's data.
+// RecordOutcome computed that data from the stale row, so a counter the heal
+// moved from 2 to 3 would be written as 3 again and lose an increment. The
+// behavior therefore rebuilds an outcome update from the loaded playbook on
+// every attempt, and ignores the precomputed payload.
+func TestPlaybookBehavior_OutcomeUpdateCountsFromTheLoadedPlaybook(t *testing.T) {
+	t.Parallel()
+
+	loaded := playbookResource(t, "urn:playbook:1", map[string]any{
+		"name": "deploy", "trigger": "release day", "successCount": 3, "failureCount": 1,
+	})
+	stale := json.RawMessage(`{"name":"deploy","trigger":"release day","successCount":3,"failureCount":1}`)
+	b := PlaybookBehavior(application.BehaviorServices{})
+
+	ctx := entities.WithPlaybookOutcome(context.Background(), entities.PlaybookOutcomeConfirmed, "worked")
+	data, err := b.BeforeUpdate(ctx, loaded, stale, nil)
+	if err != nil {
+		t.Fatalf("BeforeUpdate with marker: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode the update: %v", err)
+	}
+	if n, _ := got["successCount"].(float64); n != 4 {
+		t.Errorf("successCount = %v, want 4 (the loaded 3 plus this confirmation)", got["successCount"])
+	}
+	if n, _ := got["failureCount"].(float64); n != 1 {
+		t.Errorf("failureCount = %v, want the loaded 1", got["failureCount"])
+	}
+	if got["name"] != "deploy" || got["trigger"] != "release day" {
+		t.Errorf("update dropped the loaded fields: %v", got)
+	}
+
+	// A plain edit carries no marker, so its data passes through untouched.
+	plain := json.RawMessage(`{"name":"deploy v2"}`)
+	out, err := b.BeforeUpdate(context.Background(), loaded, plain, nil)
+	if err != nil {
+		t.Fatalf("BeforeUpdate without marker: %v", err)
+	}
+	if string(out) != string(plain) {
+		t.Errorf("plain edit data = %s, want %s", out, plain)
+	}
+}
