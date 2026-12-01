@@ -39,8 +39,9 @@ import (
 // These tests cover wm-9sep4a: a resource row whose projection update was lost
 // sits behind the event store, so every later Update or Delete loaded the stale
 // version from the row and failed forever with a concurrency conflict. The
-// service now reprojects that one aggregate and, when the heal replayed
-// anything, restarts the write once from the load.
+// service now reprojects that one aggregate. A Delete whose heal replayed
+// drift is restarted once from the load; an Update is never restarted — it
+// returns the conflict, and the caller's retry builds on the healed row.
 //
 // The environment is the REAL synchronous projection stack (the narrow
 // ReprojectModule assembly) on a file-backed SQLite database, so the heal runs
@@ -209,6 +210,9 @@ func fieldValue(fields []any, key string) any {
 	return nil
 }
 
+// An Update that hits a stale row heals it and returns the conflict, saying the
+// row was repaired; it is not restarted, because the caller's payload was built
+// from the stale row (wm-9sep4a review). The caller's retry then succeeds.
 func TestResourceService_UpdateHealsAStaleRow(t *testing.T) {
 	env := newHealTestEnv(t)
 	env.makeRowStale(t, "lost write")
@@ -216,25 +220,27 @@ func TestResourceService_UpdateHealsAStaleRow(t *testing.T) {
 
 	logger := &warnLogger{}
 	svc := env.service(env.store, env.dispatcher, logger)
-	updated, err := svc.Update(context.Background(), UpdateResourceCommand{
+	_, err := svc.Update(context.Background(), UpdateResourceCommand{
 		ID: healResourceID, Data: json.RawMessage(`{"title":"after heal"}`),
 	})
-	if err != nil {
-		t.Fatalf("Update on a stale row: %v", err)
+	if !errors.Is(err, domain.ErrConcurrencyConflict) {
+		t.Fatalf("err %v, want a concurrency conflict", err)
 	}
-
-	got, err := env.repo.FindByID(context.Background(), healResourceID)
+	if !strings.Contains(err.Error(), "repaired") || !strings.Contains(err.Error(), "retry") {
+		t.Errorf("err %q does not say the row was repaired and the write can be retried", err)
+	}
+	if v := env.storeVersion(t); v != storeBefore {
+		t.Errorf("store version %d, want %d — the conflicted update was written", v, storeBefore)
+	}
+	healed, err := env.repo.FindByID(context.Background(), healResourceID)
 	if err != nil {
 		t.Fatalf("read the healed row: %v", err)
 	}
-	if got.GetSequenceNo() != env.storeVersion(t) {
-		t.Errorf("row version %d, want the store version %d", got.GetSequenceNo(), env.storeVersion(t))
+	if healed.GetSequenceNo() != storeBefore {
+		t.Errorf("row version %d, want the store version %d", healed.GetSequenceNo(), storeBefore)
 	}
-	if title := rowTitle(t, got.Data()); title != "after heal" {
-		t.Errorf("row title %q, want %q (row %s)", title, "after heal", got.Data())
-	}
-	if updated.GetSequenceNo() != env.storeVersion(t) {
-		t.Errorf("returned entity version %d, want %d", updated.GetSequenceNo(), env.storeVersion(t))
+	if title := rowTitle(t, healed.Data()); title != "lost write" {
+		t.Errorf("row title %q, want the healed %q (row %s)", title, "lost write", healed.Data())
 	}
 
 	warns := logger.healWarnings()
@@ -249,6 +255,56 @@ func TestResourceService_UpdateHealsAStaleRow(t *testing.T) {
 	}
 	if v := fieldValue(warns[0].fields, "storeVersion"); v != storeBefore {
 		t.Errorf("warning storeVersion %v, want %d", v, storeBefore)
+	}
+
+	// The caller's retry loads the healed row and succeeds.
+	updated, err := svc.Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"after heal"}`),
+	})
+	if err != nil {
+		t.Fatalf("retry after the heal: %v", err)
+	}
+	got, err := env.repo.FindByID(context.Background(), healResourceID)
+	if err != nil {
+		t.Fatalf("read the row after the retry: %v", err)
+	}
+	if title := rowTitle(t, got.Data()); title != "after heal" {
+		t.Errorf("row title %q, want %q (row %s)", title, "after heal", got.Data())
+	}
+	if got.GetSequenceNo() != env.storeVersion(t) || updated.GetSequenceNo() != env.storeVersion(t) {
+		t.Errorf("row version %d and returned version %d, want the store version %d",
+			got.GetSequenceNo(), updated.GetSequenceNo(), env.storeVersion(t))
+	}
+	if n := len(logger.healWarnings()); n != 1 {
+		t.Errorf("heal warnings %d after the retry, want 1 — the retry found nothing stale", n)
+	}
+}
+
+// An Update is never restarted after a heal: its payload may have been
+// computed by a caller from the stale row (mealplanning's pantry depletion
+// builds the new quantity from the quantity it read), so committing it over the
+// healed row would undo the change the heal applied (wm-9sep4a review). The
+// conflict is returned and nothing of the payload is written.
+func TestResourceService_UpdateDoesNotReplayItsPayloadOverTheHealedRow(t *testing.T) {
+	env := newHealTestEnv(t)
+	env.makeRowStale(t, "lost write")
+	store := &racingStore{EventStore: env.store, raceOn: map[int]bool{}, race: func() {}}
+
+	_, err := env.service(store, env.dispatcher, nil).Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"computed from the stale row"}`),
+	})
+	if !errors.Is(err, domain.ErrConcurrencyConflict) {
+		t.Fatalf("err %v, want a concurrency conflict", err)
+	}
+	if store.appends != 1 {
+		t.Errorf("appends %d, want 1 (an update is not restarted after a heal)", store.appends)
+	}
+	got, err := env.repo.FindByID(context.Background(), healResourceID)
+	if err != nil {
+		t.Fatalf("read the healed row: %v", err)
+	}
+	if title := rowTitle(t, got.Data()); title != "lost write" {
+		t.Errorf("row title %q, want the healed %q — the stale payload was written over it", title, "lost write")
 	}
 }
 
@@ -311,11 +367,10 @@ func TestResourceService_DeleteOfALostDeleteSucceedsWithoutASecondDeletion(t *te
 	}
 }
 
-// A heal that replayed events restarts the whole write from the load
-// (wm-kj8gvq). The Before hooks run again, on the healed state, and the first
-// attempt's output is discarded: a field the lost write changed is not
-// reverted to the value the stale row held.
-func TestResourceService_RestartRerunsBeforeUpdateOnTheHealedState(t *testing.T) {
+// An Update's retry after a heal runs BeforeUpdate on the healed state, so a
+// field the lost write changed is not reverted to the value the stale row held
+// (wm-kj8gvq). The conflicted attempt ran no AfterUpdate.
+func TestResourceService_ARetryAfterAHealRunsBeforeUpdateOnTheHealedState(t *testing.T) {
 	env := newHealTestEnv(t)
 	env.makeRowStale(t, "lost write")
 
@@ -325,14 +380,19 @@ func TestResourceService_RestartRerunsBeforeUpdateOnTheHealedState(t *testing.T)
 
 	// The patch omits the title, so the behavior fills it from the stored row,
 	// as mini-me's importer behaviors do for omitted fields.
-	if _, err := svc.Update(context.Background(), UpdateResourceCommand{
-		ID: healResourceID, Data: json.RawMessage(`{"summary":"edited"}`),
-	}); err != nil {
-		t.Fatalf("Update on a stale row: %v", err)
+	patch := UpdateResourceCommand{ID: healResourceID, Data: json.RawMessage(`{"summary":"edited"}`)}
+	if _, err := svc.Update(context.Background(), patch); !errors.Is(err, domain.ErrConcurrencyConflict) {
+		t.Fatalf("Update on a stale row: err %v, want a concurrency conflict", err)
+	}
+	if merge.afterUpdate != 0 {
+		t.Errorf("AfterUpdate ran %d times on the conflicted attempt, want 0", merge.afterUpdate)
+	}
+	if _, err := svc.Update(context.Background(), patch); err != nil {
+		t.Fatalf("retry after the heal: %v", err)
 	}
 
 	if got, want := merge.seen, []string{"hello", "lost write"}; !equalStrings(got, want) {
-		t.Errorf("BeforeUpdate saw titles %q, want %q (the stale row, then the healed row)", got, want)
+		t.Errorf("BeforeUpdate saw titles %q, want %q (the stale row, then the healed row on the retry)", got, want)
 	}
 	if merge.afterUpdate != 1 {
 		t.Errorf("AfterUpdate ran %d times, want 1", merge.afterUpdate)
@@ -342,7 +402,7 @@ func TestResourceService_RestartRerunsBeforeUpdateOnTheHealedState(t *testing.T)
 		t.Fatalf("read the healed row: %v", err)
 	}
 	if title := rowTitle(t, got.Data()); title != "lost write" {
-		t.Errorf("row title %q, want %q — the restart reverted the healed value (row %s)",
+		t.Errorf("row title %q, want %q — the retry reverted the healed value (row %s)",
 			title, "lost write", got.Data())
 	}
 	if got.GetSequenceNo() != env.storeVersion(t) {
@@ -588,12 +648,15 @@ func TestResourceService_AWriterAppendedButNotYetProjectedGetsTheConflict(t *tes
 	}
 }
 
-// A heal that replayed events restarts the write once. A writer that lands
-// between that restart's load and its commit is a real concurrent writer: the
-// second conflict is returned, there is no third attempt, and the other
-// writer's change stands.
+// A heal that replayed events restarts a Delete once (an Update is never
+// restarted). A writer that lands between that restart's load and its commit is
+// a real concurrent writer: the second conflict is returned, there is no third
+// attempt, and the other writer's change stands.
 func TestResourceService_ASecondConflictIsReturned(t *testing.T) {
 	for _, tc := range healWriteCases() {
+		if tc.name != "delete" {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			env := newHealTestEnv(t)
 			env.makeRowStale(t, "lost write")
@@ -719,17 +782,22 @@ func TestResourceService_UpdateAfterALostDeleteSaysItWasDeleted(t *testing.T) {
 }
 
 // The heal can move the resource to another account (a lost
-// Resource.AccountAdopted). The restart checks access on the healed owner, so
-// a caller who could write the stale row is refused (wm-l9nt6e).
-func TestResourceService_RestartChecksAccessOnTheHealedOwner(t *testing.T) {
+// Resource.AccountAdopted). A Delete's restart, and an Update's retry, check
+// access on the healed owner, so a caller who could write the stale row is
+// refused (wm-l9nt6e).
+func TestResourceService_ARewriteChecksAccessOnTheHealedOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		call func(ctx context.Context, svc *resourceService) error
 	}{
 		{"update", func(ctx context.Context, svc *resourceService) error {
-			_, err := svc.Update(ctx, UpdateResourceCommand{
-				ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
-			})
+			cmd := UpdateResourceCommand{ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`)}
+			// The first attempt heals and returns the conflict; the retry is
+			// the write that meets the healed owner.
+			if _, err := svc.Update(ctx, cmd); !errors.Is(err, domain.ErrConcurrencyConflict) {
+				return fmt.Errorf("first attempt: want a concurrency conflict, got %v", err)
+			}
+			_, err := svc.Update(ctx, cmd)
 			return err
 		}},
 		{"delete", func(ctx context.Context, svc *resourceService) error {
@@ -1023,6 +1091,101 @@ func TestResourceService_AWriterAppendedDuringTheLoadGetsTheConflict(t *testing.
 			}
 			if n := countEvents(t, env.store, "Resource.Deleted"); n != 0 {
 				t.Errorf("Resource.Deleted events %d, want 0", n)
+			}
+		})
+	}
+}
+
+// childConflictBehavior returns a concurrency conflict from the named hook, as
+// a hook that writes a child resource would when the CHILD's commit conflicts.
+type childConflictBehavior struct {
+	entities.DefaultBehavior
+	hook  string
+	calls int
+}
+
+func (b *childConflictBehavior) childConflict(hook string) error {
+	if b.hook != hook {
+		return nil
+	}
+	b.calls++
+	return fmt.Errorf("write child urn:note:child: %w", domain.ErrConcurrencyConflict)
+}
+
+func (b *childConflictBehavior) BeforeUpdate(
+	_ context.Context, _ *entities.Resource, data json.RawMessage, _ *entities.ResourceType,
+) (json.RawMessage, error) {
+	if err := b.childConflict("BeforeUpdate"); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (b *childConflictBehavior) BeforeUpdateCommit(context.Context, *entities.Resource) error {
+	return b.childConflict("BeforeUpdateCommit")
+}
+
+func (b *childConflictBehavior) BeforeDelete(context.Context, *entities.Resource) error {
+	return b.childConflict("BeforeDelete")
+}
+
+// A conflict that a Before hook returns — from a child write, not from this
+// write's own commit — is not a conflict on the parent: the parent is neither
+// healed nor restarted, and the child's conflict propagates unchanged
+// (wm-9sep4a review). The parent row is stale here, so a heal WOULD replay
+// something; the row staying behind proves none ran.
+func TestResourceService_AHookConflictDoesNotHealTheParent(t *testing.T) {
+	for _, tc := range []struct {
+		hook string
+		call func(svc *resourceService) error
+	}{
+		{"BeforeUpdate", func(svc *resourceService) error {
+			_, err := svc.Update(context.Background(), UpdateResourceCommand{
+				ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
+			})
+			return err
+		}},
+		{"BeforeUpdateCommit", func(svc *resourceService) error {
+			_, err := svc.Update(context.Background(), UpdateResourceCommand{
+				ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
+			})
+			return err
+		}},
+		{"BeforeDelete", func(svc *resourceService) error {
+			return svc.Delete(context.Background(), DeleteResourceCommand{ID: healResourceID})
+		}},
+	} {
+		t.Run(tc.hook, func(t *testing.T) {
+			env := newHealTestEnv(t)
+			env.makeRowStale(t, "lost write")
+			rowBefore, storeBefore := env.rowVersion(t), env.storeVersion(t)
+
+			hook := &childConflictBehavior{hook: tc.hook}
+			logger := &warnLogger{}
+			svc := env.service(env.store, env.dispatcher, logger)
+			svc.behaviors = ResourceBehaviorRegistry{"note": hook}
+
+			err := tc.call(svc)
+			if !errors.Is(err, domain.ErrConcurrencyConflict) {
+				t.Fatalf("err %v, want the child's concurrency conflict", err)
+			}
+			if !strings.Contains(err.Error(), "urn:note:child") {
+				t.Errorf("err %q is not the child's conflict", err)
+			}
+			if strings.Contains(err.Error(), "repaired") {
+				t.Errorf("err %q says the parent was repaired", err)
+			}
+			if hook.calls != 1 {
+				t.Errorf("%s ran %d times, want 1 (no restart)", tc.hook, hook.calls)
+			}
+			if v := env.rowVersion(t); v != rowBefore {
+				t.Errorf("parent row version %d, want it unhealed at %d", v, rowBefore)
+			}
+			if v := env.storeVersion(t); v != storeBefore {
+				t.Errorf("store version %d, want %d — the parent wrote", v, storeBefore)
+			}
+			if n := len(logger.healWarnings()); n != 0 {
+				t.Errorf("heal warnings %d, want 0", n)
 			}
 		})
 	}

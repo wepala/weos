@@ -79,12 +79,12 @@ func (s *playbookService) RecordOutcome(
 // PlaybookOutcomeData builds the full-replace update that records outcome on
 // playbook: the playbook's own fields with the matching counter raised by one.
 //
-// It is computed from the playbook an attempt has just loaded, never carried
-// across attempts. The resource service restarts a write once after healing a
-// stale row (wm-9sep4a); a payload computed before that restart was read from
-// the stale row, and writing it again would lose the increment the heal
-// applied. The playbook behavior therefore calls this in BeforeUpdate, on the
-// freshly loaded playbook, whenever the outcome marker is set.
+// The playbook behavior calls this again in BeforeUpdate, on the playbook the
+// update has just loaded, whenever the outcome marker is set. The payload
+// RecordOutcome builds here is read before that load, so a writer that
+// committed in between — or a heal of a stale row (wm-9sep4a) followed by a
+// retry — would otherwise have its increment overwritten. The counter is
+// therefore raised from the version the commit appends after.
 func PlaybookOutcomeData(playbook *entities.Resource, outcome entities.PlaybookOutcome) (json.RawMessage, error) {
 	var node map[string]any
 	if err := json.Unmarshal(ExtractEntityNode(playbook.Data()), &node); err != nil {

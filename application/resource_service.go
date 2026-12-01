@@ -566,19 +566,15 @@ func (s *resourceService) Update(
 	}
 	// Seed a per-call scratch bag shared by every behavior hook in this update
 	// (see withBehaviorScratch / BehaviorScratch for why per-call, not per-behavior).
-	// A restarted attempt gets a fresh one: the first attempt's output is discarded.
 	attemptCtx := withBehaviorScratch(ctx)
-	attempt, err := s.updateOnce(attemptCtx, cmd, false)
-	if errors.Is(err, domain.ErrConcurrencyConflict) {
-		// The row may be stale (wm-9sep4a). Heal it, and restart from the load
-		// only when the heal replayed something; see resource_heal.go.
-		if healErr := s.healForRestart(ctx, cmd.ID, attempt, err); healErr != nil {
-			return nil, healErr
-		}
-		// The one restart. updateOnce never heals, so this cannot recurse,
-		// and a second conflict is returned below.
-		attemptCtx = withBehaviorScratch(ctx)
-		attempt, err = s.updateOnce(attemptCtx, cmd, true)
+	attempt, err := s.updateOnce(attemptCtx, cmd)
+	if attempt.committing && errors.Is(err, domain.ErrConcurrencyConflict) {
+		// This write's own commit conflicted, so the row may be stale
+		// (wm-9sep4a). Heal it, but never restart: cmd.Data may have been
+		// computed by the caller from the stale row, and committing it over
+		// the healed row would undo what the heal applied. The conflict is
+		// returned; see resource_heal.go.
+		return nil, s.healForRetry(ctx, cmd.ID, attempt, err)
 	}
 	if err != nil {
 		return nil, err
@@ -600,8 +596,16 @@ type writeAttempt struct {
 	// loadedSeq is the version the row said the aggregate was at when the
 	// attempt loaded it. A conflict on commit heals from here.
 	loadedSeq int
+	// committing is set when the attempt reached its own commit, so an error
+	// after it came from committing THIS aggregate. A concurrency conflict a
+	// Before hook returns — a child write's, say — leaves it unset, and is
+	// never taken for drift on this row (wm-9sep4a review). It is a field
+	// rather than a tag on the error because a child written through this
+	// same service would carry the same tag up through the hook's wrapping.
+	committing bool
 	// storeSeq is the event store's version of the aggregate, read right
-	// BEFORE the load, or -1 when that read failed. It is the restart's basis:
+	// BEFORE the load, or -1 when that read failed or was not taken. Only
+	// Delete reads it, since only Delete restarts. It is the restart's basis:
 	// events up to it were appended before this attempt began, so they are
 	// drift the restart may build on; an event after it was appended by a
 	// writer racing this attempt, whose change a restart would overwrite.
@@ -635,24 +639,19 @@ func (s *resourceService) loadedAttempt(
 	return writeAttempt{entity: entity, loadedSeq: entity.GetSequenceNo(), storeSeq: storeSeq}
 }
 
-// updateOnce runs one Update attempt: load, access check, BeforeUpdate, schema
-// validation, staging and commit. On a commit conflict it returns the attempt
-// with loadedSeq set, so the caller can heal. restarted marks the one attempt
-// after a heal: a load that finds the resource gone then means the heal applied
-// another request's deletion, and the error says so.
+// updateOnce runs the Update attempt: load, access check, BeforeUpdate, schema
+// validation, staging and commit. It returns the attempt with loadedSeq set and
+// committing marking whether the error came from the commit, so the caller can
+// heal. An Update is never restarted, so it reads no restart basis.
 func (s *resourceService) updateOnce(
-	ctx context.Context, cmd UpdateResourceCommand, restarted bool,
+	ctx context.Context, cmd UpdateResourceCommand,
 ) (writeAttempt, error) {
 	var attempt writeAttempt
-	storeSeq, basisErr := s.storeBasis(ctx, cmd.ID)
 	entity, err := s.repo.FindByID(ctx, cmd.ID)
 	if err != nil {
-		if restarted && errors.Is(err, repositories.ErrNotFound) {
-			return attempt, deletedByAnotherRequest(cmd.ID, err)
-		}
 		return attempt, err
 	}
-	attempt = s.loadedAttempt(ctx, entity, storeSeq, basisErr)
+	attempt = writeAttempt{entity: entity, loadedSeq: entity.GetSequenceNo(), storeSeq: -1}
 
 	if err := s.checkInstanceAccess(ctx, entity, "modify"); err != nil {
 		return attempt, err
@@ -693,6 +692,7 @@ func (s *resourceService) updateOnce(
 	if err := s.stageUpdate(ctx, entity, behavior, graphData, refProps, newRefs); err != nil {
 		return attempt, err
 	}
+	attempt.committing = true
 	return attempt, s.commitResource(ctx, entity, "resource update")
 }
 
@@ -704,8 +704,12 @@ func (s *resourceService) Delete(
 		return err
 	}
 	attempt, err := s.deleteOnce(ctx, cmd, false)
-	if errors.Is(err, domain.ErrConcurrencyConflict) {
-		// The row may be stale (wm-9sep4a); see Update and resource_heal.go.
+	if attempt.committing && errors.Is(err, domain.ErrConcurrencyConflict) {
+		// This delete's own commit conflicted, so the row may be stale
+		// (wm-9sep4a). Unlike Update, Delete carries no caller-built payload,
+		// so it may restart once from the load; see resource_heal.go. A
+		// conflict a BeforeDelete cascade returns is a child's, and is
+		// returned unchanged below.
 		if healErr := s.healForRestart(ctx, cmd.ID, attempt, err); healErr != nil {
 			return healErr
 		}
@@ -768,6 +772,7 @@ func (s *resourceService) deleteOnce(
 	if err := s.stageDelete(ctx, entity); err != nil {
 		return attempt, err
 	}
+	attempt.committing = true
 	return attempt, s.commitResource(ctx, entity, "resource deletion")
 }
 

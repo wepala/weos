@@ -166,12 +166,12 @@ func TestFactBehavior_RecordsFactSupersededForRevisions(t *testing.T) {
 	}
 }
 
-// A write the service restarts after healing a stale row (wm-9sep4a) reruns
-// BeforeUpdate on the freshly loaded playbook but reuses the command's data.
-// RecordOutcome computed that data from the stale row, so a counter the heal
-// moved from 2 to 3 would be written as 3 again and lose an increment. The
-// behavior therefore rebuilds an outcome update from the loaded playbook on
-// every attempt, and ignores the precomputed payload.
+// RecordOutcome computes its payload from a read made before the update loads
+// the playbook. When the loaded playbook is newer — a concurrent writer, or a
+// heal of a stale row (wm-9sep4a) before the retry — a counter that moved from
+// 2 to 3 would be written as 3 again and lose an increment. The behavior
+// therefore rebuilds an outcome update from the loaded playbook, and ignores
+// the precomputed payload.
 func TestPlaybookBehavior_OutcomeUpdateCountsFromTheLoadedPlaybook(t *testing.T) {
 	t.Parallel()
 

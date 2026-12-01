@@ -88,11 +88,12 @@ func PlaybookBehavior(_ application.BehaviorServices) entities.ResourceBehavior 
 	return &playbookBehavior{}
 }
 
-// BeforeUpdate rebuilds an outcome update from the playbook this attempt
-// loaded, and ignores the payload the caller precomputed. A write restarted
-// after a heal (wm-9sep4a) reruns BeforeUpdate on the healed playbook, so the
-// counter is raised from its current value on every attempt instead of being
-// written back from a stale read. Plain edits carry no marker and pass through.
+// BeforeUpdate rebuilds an outcome update from the playbook the update loaded,
+// and ignores the payload the caller precomputed from an earlier read. The
+// counter is therefore raised from the version the commit appends after, not
+// written back from a stale read — one the caller made before a concurrent
+// writer, or before a heal of a stale row (wm-9sep4a). Plain edits carry no
+// marker and pass through.
 func (b *playbookBehavior) BeforeUpdate(
 	ctx context.Context, existing *entities.Resource, data json.RawMessage, _ *entities.ResourceType,
 ) (json.RawMessage, error) {
