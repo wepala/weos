@@ -572,7 +572,7 @@ func (s *resourceService) Update(
 	if errors.Is(err, domain.ErrConcurrencyConflict) {
 		// The row may be stale (wm-9sep4a). Heal it, and restart from the load
 		// only when the heal replayed something; see resource_heal.go.
-		if healErr := s.healForRestart(ctx, cmd.ID, attempt.loadedSeq, err); healErr != nil {
+		if healErr := s.healForRestart(ctx, cmd.ID, attempt, err); healErr != nil {
 			return nil, healErr
 		}
 		// The one restart. updateOnce never heals, so this cannot recurse,
@@ -600,6 +600,26 @@ type writeAttempt struct {
 	// loadedSeq is the version the row said the aggregate was at when the
 	// attempt loaded it. A conflict on commit heals from here.
 	loadedSeq int
+	// storeSeq is the event store's version of the aggregate, read right
+	// after the load, or -1 when that read failed. It is the restart's basis:
+	// events up to it were appended before this attempt began, so they are
+	// drift the restart may build on; an event after it was appended by a
+	// writer racing this attempt, whose change a restart would overwrite.
+	storeSeq int
+}
+
+// loadedAttempt starts a writeAttempt for entity, reading the event store's
+// version of the aggregate as the restart's basis (see writeAttempt.storeSeq).
+// A failed read does not fail the write; it only rules out a restart.
+func (s *resourceService) loadedAttempt(ctx context.Context, entity *entities.Resource) writeAttempt {
+	attempt := writeAttempt{entity: entity, loadedSeq: entity.GetSequenceNo(), storeSeq: -1}
+	if v, err := s.eventStore.GetCurrentVersion(ctx, entity.GetID()); err == nil {
+		attempt.storeSeq = v
+	} else {
+		s.logger.Warn(ctx, "read the event store version; a conflict on this write will not restart it",
+			"id", entity.GetID(), "error", err)
+	}
+	return attempt
 }
 
 // updateOnce runs one Update attempt: load, access check, BeforeUpdate, schema
@@ -618,7 +638,7 @@ func (s *resourceService) updateOnce(
 		}
 		return attempt, err
 	}
-	attempt.entity, attempt.loadedSeq = entity, entity.GetSequenceNo()
+	attempt = s.loadedAttempt(ctx, entity)
 
 	if err := s.checkInstanceAccess(ctx, entity, "modify"); err != nil {
 		return attempt, err
@@ -672,7 +692,7 @@ func (s *resourceService) Delete(
 	attempt, err := s.deleteOnce(ctx, cmd, false)
 	if errors.Is(err, domain.ErrConcurrencyConflict) {
 		// The row may be stale (wm-9sep4a); see Update and resource_heal.go.
-		if healErr := s.healForRestart(ctx, cmd.ID, attempt.loadedSeq, err); healErr != nil {
+		if healErr := s.healForRestart(ctx, cmd.ID, attempt, err); healErr != nil {
 			return healErr
 		}
 		// The one restart; deleteOnce never heals.
@@ -712,7 +732,7 @@ func (s *resourceService) deleteOnce(
 		}
 		return attempt, err
 	}
-	attempt.entity, attempt.loadedSeq = entity, entity.GetSequenceNo()
+	attempt = s.loadedAttempt(ctx, entity)
 
 	if err := s.checkInstanceAccess(ctx, entity, "delete"); err != nil {
 		return attempt, err

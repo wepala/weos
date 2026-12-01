@@ -540,6 +540,54 @@ func TestResourceService_AConcurrentWriterOnTheFirstAppendGetsTheConflict(t *tes
 	}
 }
 
+// A concurrent writer whose append has completed but whose projection has not
+// run yet looks exactly like drift to the heal: the row is behind and there are
+// events to replay. It is not drift — those events were appended after this
+// attempt loaded, so restarting would overwrite (or delete) the other writer's
+// change instead of returning the conflict. The heal still projects them, so
+// the row catches up, but the write is not restarted.
+func TestResourceService_AWriterAppendedButNotYetProjectedGetsTheConflict(t *testing.T) {
+	for _, tc := range healWriteCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHealTestEnv(t)
+			// A nil dispatcher commits to the store and never projects: the
+			// winning writer paused between its append and its projection.
+			paused := env.service(env.store, nil, nil)
+			store := &racingStore{EventStore: env.store, raceOn: map[int]bool{1: true}, race: func() {
+				if _, err := paused.Update(context.Background(), UpdateResourceCommand{
+					ID: healResourceID, Data: json.RawMessage(`{"title":"theirs"}`),
+				}); err != nil {
+					t.Errorf("the concurrent writer failed: %v", err)
+				}
+			}}
+			logger := &warnLogger{}
+
+			err := tc.call(env.service(store, env.dispatcher, logger))
+			if !errors.Is(err, domain.ErrConcurrencyConflict) {
+				t.Fatalf("err %v, want a concurrency conflict", err)
+			}
+			if store.appends != 1 {
+				t.Errorf("appends %d, want 1 (no restart over a writer that appended during this attempt)",
+					store.appends)
+			}
+			got, err := env.repo.FindByID(context.Background(), healResourceID)
+			if err != nil {
+				t.Fatalf("the other writer's resource is gone: %v", err)
+			}
+			if title := rowTitle(t, got.Data()); title != "theirs" {
+				t.Errorf("row title %q, want the other writer's %q", title, "theirs")
+			}
+			if got.GetSequenceNo() != env.storeVersion(t) {
+				t.Errorf("row version %d, want the store version %d (the heal still projects)",
+					got.GetSequenceNo(), env.storeVersion(t))
+			}
+			if n := countEvents(t, env.store, "Resource.Deleted"); n != 0 {
+				t.Errorf("Resource.Deleted events %d, want 0", n)
+			}
+		})
+	}
+}
+
 // A heal that replayed events restarts the write once. A writer that lands
 // between that restart's load and its commit is a real concurrent writer: the
 // second conflict is returned, there is no third attempt, and the other
