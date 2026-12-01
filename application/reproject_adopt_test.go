@@ -118,3 +118,72 @@ func TestReproject_AfterAnAdoptionKeepsTheLabelOfAReferenceReadThroughAGrant(t *
 	}
 	label("after a second reproject over the moved rows")
 }
+
+// Copilot 4759444774 (wm-9sep4a review): the live late-event guard skips a
+// Resource.Published whose transaction ends below the row's version. A
+// reproject over existing rows must not be held back by it: an adopted
+// resource's row is at the adoption's version, past every Published, and a
+// rebuild that skipped them would leave a backfilled column empty.
+func TestReproject_OverAnAdoptedRowStillRederivesItsColumns(t *testing.T) {
+	env := newReprojectTestEnv(t)
+	ctx := context.Background()
+
+	seq := 0
+	appendEvt := func(aggregateID, eventType string, payload any, txID string) {
+		t.Helper()
+		seq++
+		e := domain.EventEnvelope[any]{
+			ID: fmt.Sprintf("evt-%s-%d", aggregateID, seq), AggregateID: aggregateID, EventType: eventType,
+			Payload: payload, Created: time.Now().UTC(), SequenceNo: seq, TransactionID: txID,
+		}
+		if err := env.rt.EventStore.Append(ctx, aggregateID, seq-1, e); err != nil {
+			t.Fatalf("append %s for %s: %v", eventType, aggregateID, err)
+		}
+	}
+	if err := env.rt.EventStore.Append(ctx, "urn:type:note", 0, domain.EventEnvelope[any]{
+		ID: "evt-rt-note", AggregateID: "urn:type:note", EventType: "ResourceType.Created",
+		Payload: entities.ResourceTypeCreated{
+			Name: "Note", Slug: "note", Timestamp: time.Now().UTC(),
+			Context: json.RawMessage(`{"@vocab":"https://example.com/ns#"}`),
+			Schema:  json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"}}}`),
+		},
+		Created: time.Now().UTC(), SequenceNo: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const id = "urn:note:adopted"
+	appendEvt(id, "Resource.Created", map[string]any{
+		"TypeSlug": "note", "Data": json.RawMessage(`{"@id":"urn:note:adopted","@type":"note","title":"hello"}`),
+		"CreatedBy": "agent-a", "AccountID": orphanAcct, "Timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}, "tx-create")
+	appendEvt(id, "Resource.Published", entities.ResourcePublished{}.With("note", orphanAcct), "tx-create")
+	appendEvt(id, "Resource.AccountAdopted", entities.ResourceAccountAdopted{
+		FromAccountID: orphanAcct, AccountID: targetAcct, Timestamp: time.Now().UTC(),
+	}, "tx-adopt")
+
+	if _, err := Reproject(ctx, env.rt, ReprojectOptions{}); err != nil {
+		t.Fatalf("first reproject: %v", err)
+	}
+	// A column a schema change added after the row was written: empty until
+	// a reproject backfills it.
+	if err := env.db.Exec(`UPDATE notes SET title = NULL WHERE id = ?`, id).Error; err != nil {
+		t.Fatalf("empty the column: %v", err)
+	}
+	if _, err := Reproject(ctx, env.rt, ReprojectOptions{}); err != nil {
+		t.Fatalf("second reproject: %v", err)
+	}
+
+	var row struct {
+		AccountID string
+		Title     *string
+	}
+	if err := env.db.Table("notes").Select("account_id, title").Where("id = ?", id).Take(&row).Error; err != nil {
+		t.Fatalf("read the projection row: %v", err)
+	}
+	if row.Title == nil || *row.Title != "hello" {
+		t.Errorf("title = %v, want hello (the reproject backfills the column)", row.Title)
+	}
+	if row.AccountID != targetAcct {
+		t.Errorf("owner = %q, want %s", row.AccountID, targetAcct)
+	}
+}

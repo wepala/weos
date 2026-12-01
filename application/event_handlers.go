@@ -500,15 +500,37 @@ func handleResourcePublished(
 // writer's projection can run after a heal already projected past it. The
 // check keeps the row forward-only against those late events. It is a read
 // before the write, not a conditional write, so it narrows the race rather
-// than closing it; a replay of the row's own last transaction (maxSeq equal to
-// the row's version) still projects, so `worker reproject` can re-derive a row.
+// than closing it.
+//
+// It is a guard for the LIVE path only. A rebuild (withProjectionRebuild, set
+// by Reproject) replays the whole history in order over rows that may already
+// be at their final version, and must re-derive every column from it: a row
+// whose last event is not a Published (a Resource.AccountAdopted, say) is past
+// every Published, so the guard would skip them all and leave a column a
+// schema change added empty (wm-9sep4a review).
 func rowIsAhead(ctx context.Context, logger entities.Logger, row *entities.Resource, maxSeq int) bool {
-	if row.GetSequenceNo() <= maxSeq {
+	if isProjectionRebuild(ctx) || row.GetSequenceNo() <= maxSeq {
 		return false
 	}
 	logger.Info(ctx, "skipping Resource.Published: the row is already at a later version",
 		"id", row.GetID(), "rowVersion", row.GetSequenceNo(), "eventVersion", maxSeq)
 	return true
+}
+
+// projectionRebuildKey marks a context whose dispatches are an offline,
+// in-order rebuild of the read models rather than live projections.
+type projectionRebuildKey struct{}
+
+// withProjectionRebuild marks ctx as an offline rebuild, which turns off the
+// live late-event guard (rowIsAhead).
+func withProjectionRebuild(ctx context.Context) context.Context {
+	return context.WithValue(ctx, projectionRebuildKey{}, true)
+}
+
+// isProjectionRebuild reports whether ctx was marked by withProjectionRebuild.
+func isProjectionRebuild(ctx context.Context) bool {
+	v, _ := ctx.Value(projectionRebuildKey{}).(bool)
+	return v
 }
 
 // marshalField re-marshals a deserialized JSON value back to json.RawMessage.
