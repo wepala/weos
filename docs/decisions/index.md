@@ -28,3 +28,4 @@ Architecture Decision Records (ADRs) capture significant technical decisions mad
 | [A PostgreSQL Lexical Index, and a Type Filter on Lexical Search]({% link decisions/postgres-lexical-index.md %}) | Accepted (Implemented) | 2026-11-11 |
 | [An Any-Word Match Mode on Lexical Search]({% link decisions/lexical-any-word-match.md %}) | Accepted (Implemented) | 2026-11-12 |
 | [An Ownerless Resource Is Given Its Owner Through the Event Stream]({% link decisions/resource-account-assigned.md %}) | Accepted (Implemented) | 2026-11-13 |
+| [A Synchronous Projection Runs Detached From the Request, Under a Time Bound, and Logs Its Failure]({% link decisions/synchronous-projection-detached-and-bounded.md %}) | Accepted (Implemented) | 2026-12-01 |
