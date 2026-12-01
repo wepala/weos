@@ -73,7 +73,11 @@ func newHealTestEnv(t *testing.T) *healTestEnv {
 	t.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
 		defer stopCancel()
-		_ = app.Stop(stopCtx)
+		// A stop failure cannot change what the test proved, so it is logged
+		// rather than failed on (Article XI: surface it, do not swallow it).
+		if err := app.Stop(stopCtx); err != nil {
+			t.Logf("stop projection runtime: %v", err)
+		}
 	})
 	env.store, env.dispatcher, env.logger = rt.EventStore, rt.Dispatcher, rt.Logger
 
