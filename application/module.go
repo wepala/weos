@@ -50,8 +50,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// Invoked first, ahead of every invoke that can commit an event
 		// (ensureBuiltInResourceTypes, the preset reconciles), so no commit in
 		// any entrypoint built from this module dispatches without them. The
-		// app's OnStop takes them back out.
-		fx.Invoke(installDispatchDefaults),
+		// app's OnStop takes them back out, and so does a failure later in
+		// fx.New, when OnStop never runs.
+		dispatchDefaultsOption(),
 
 		// Event dispatcher provider
 		fx.Provide(events.ProvideEventDispatcher),

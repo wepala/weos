@@ -18,6 +18,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -269,7 +270,8 @@ type Config struct {
 
 	// EventDispatchTimeoutIgnored holds an EVENT_DISPATCH_TIMEOUT_SECONDS
 	// value that LoadFromEnvironment ignored because it is not a whole number
-	// of seconds (for example "30s" or "-5"); EventDispatchTimeout kept its
+	// of seconds (for example "30s" or "-5"), or is more seconds than a
+	// time.Duration holds (above 9223372036); EventDispatchTimeout kept its
 	// value. Empty when nothing was ignored. Kept on the config because
 	// LoadFromEnvironment has no logger and cannot return an error;
 	// application.InstallDispatchDefaults logs it as one warning.
@@ -679,6 +681,11 @@ func Default() Config {
 // path: graph sync runs as a background subscriber, not a synchronous handler.
 const DefaultEventDispatchTimeout = 5 * time.Minute
 
+// maxDispatchTimeoutSeconds is the largest EVENT_DISPATCH_TIMEOUT_SECONDS a
+// time.Duration can hold (about 292 years). One more second overflows to a
+// negative Duration, which DispatchTimeout would read as no bound at all.
+const maxDispatchTimeoutSeconds = int64(math.MaxInt64 / int64(time.Second))
+
 // DispatchTimeoutDisabled, set as Config.EventDispatchTimeout, turns the bound
 // on each event's synchronous projection off. A Go caller uses it instead of
 // 0, which means the default. EVENT_DISPATCH_TIMEOUT_SECONDS=0 stores it.
@@ -732,12 +739,14 @@ func (c *Config) LoadFromEnvironment() {
 	// A positive number of seconds sets the bound; 0 turns it off. Anything
 	// else is ignored and keeps the current value, the same rule the WORKER_*
 	// tunables follow: a typo must not unbound a write path. Unlike them, the
-	// ignored value is recorded, so boot can warn that "5m" did not take.
+	// ignored value is recorded, so boot can warn that "5m" did not take. A
+	// count of seconds past maxDispatchTimeoutSeconds is ignored the same way:
+	// the multiply would overflow to a negative Duration, which reads as "off".
 	if v := os.Getenv("EVENT_DISPATCH_TIMEOUT_SECONDS"); v != "" {
 		c.EventDispatchTimeoutIgnored = ""
 		n, err := strconv.Atoi(strings.TrimSpace(v))
 		switch {
-		case err != nil || n < 0:
+		case err != nil || n < 0 || int64(n) > maxDispatchTimeoutSeconds:
 			c.EventDispatchTimeoutIgnored = v
 		case n > 0:
 			c.EventDispatchTimeout = time.Duration(n) * time.Second

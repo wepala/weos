@@ -22,7 +22,7 @@ WeOS configuration is loaded in layers, with each step overriding the previous.
 |-------|------|---------|---------|-------------|
 | `DatabaseDSN` | string | `"weos.db"` | `DATABASE_DSN` | Database connection string |
 | `LogLevel` | string | `"info"` | `LOG_LEVEL` | Logging level: `debug`, `info`, `warn`, `error` |
-| `EventDispatchTimeout` | integer seconds (`time.Duration` in Go) | `300` (5 minutes) | `EVENT_DISPATCH_TIMEOUT_SECONDS` | Bound on each committed event's synchronous projection; it cuts off only a handler that honors its context. The env var takes a whole number of seconds: `0` turns the bound off, and any other value (`5m`, `-5`) is ignored with one WARN at boot naming it and the kept value. In Go, a zero field means the default; set `config.DispatchTimeoutDisabled` to turn the bound off. See [Environment Variables]({% link _reference/environment-variables.md %}) |
+| `EventDispatchTimeout` | integer seconds (`time.Duration` in Go) | `300` (5 minutes) | `EVENT_DISPATCH_TIMEOUT_SECONDS` | Bound on each committed event's synchronous projection; it cuts off only a handler that honors its context. The env var takes a whole number of seconds: `0` turns the bound off, and any other value (`5m`, `-5`, or more than `9223372036` seconds) is ignored with one WARN at boot naming it and the kept value. In Go, a zero field means the default; set `config.DispatchTimeoutDisabled` to turn the bound off. See [Environment Variables]({% link _reference/environment-variables.md %}) |
 | `Server.Port` | int | `8080` | `SERVER_PORT` | HTTP server port |
 | `Server.Host` | string | `"0.0.0.0"` | `SERVER_HOST` | HTTP server bind address |
 | `SessionSecret` | string | `"change-me-in-production"` | `SESSION_SECRET` | Secret key for session cookies |

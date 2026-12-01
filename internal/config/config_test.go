@@ -436,6 +436,14 @@ func TestLoadFromEnvironment_EventDispatchTimeout(t *testing.T) {
 		{"30s", DefaultEventDispatchTimeout, "30s"}, // not a number of seconds
 		{"5m", DefaultEventDispatchTimeout, "5m"},
 		{"lots", DefaultEventDispatchTimeout, "lots"},
+		// The largest whole number of seconds a time.Duration holds is
+		// math.MaxInt64 / 1e9 = 9223372036. One more overflows the multiply to
+		// a negative Duration, which DispatchTimeout reads as "no bound": a
+		// value that large must be ignored and warned about, not turn the
+		// bound off without a word.
+		{"9223372036", 9223372036 * time.Second, ""},
+		{"9223372037", DefaultEventDispatchTimeout, "9223372037"},
+		{"18446744073", DefaultEventDispatchTimeout, "18446744073"},
 	}
 	for _, c := range cases {
 		t.Run(c.value, func(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	esinfra "github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
+	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -306,7 +307,7 @@ func TestInstallDispatchDefaultsHook_StopRestoresThePreviousDefaults(t *testing.
 	cfg := config.Default()
 	cfg.EventDispatchTimeout = 7 * time.Second
 	lc := fxtest.NewLifecycle(t)
-	installDispatchDefaults(lc, cfg, &dispatchLogger{})
+	new(dispatchDefaultsInstall).invoke(lc, cfg, &dispatchLogger{})
 	if got := esapp.CurrentDispatchDefaults().Timeout; got != 7*time.Second {
 		t.Fatalf("installed Timeout = %s, want 7s", got)
 	}
@@ -332,8 +333,8 @@ func TestInstallDispatchDefaultsHook_OutOfOrderStopKeepsTheLiveApp(t *testing.T)
 	cfgA.EventDispatchTimeout = 7 * time.Second
 	cfgB.EventDispatchTimeout = 11 * time.Second
 	lcA, lcB := fxtest.NewLifecycle(t), fxtest.NewLifecycle(t)
-	installDispatchDefaults(lcA, cfgA, &dispatchLogger{})
-	installDispatchDefaults(lcB, cfgB, &dispatchLogger{})
+	new(dispatchDefaultsInstall).invoke(lcA, cfgA, &dispatchLogger{})
+	new(dispatchDefaultsInstall).invoke(lcB, cfgB, &dispatchLogger{})
 	lcA.RequireStart()
 	lcB.RequireStart()
 
@@ -344,5 +345,53 @@ func TestInstallDispatchDefaultsHook_OutOfOrderStopKeepsTheLiveApp(t *testing.T)
 	lcB.RequireStop()
 	if got := esapp.CurrentDispatchDefaults().Timeout; got != 3*time.Second {
 		t.Errorf("after both stopped, Timeout = %s, want the original 3s", got)
+	}
+}
+
+// TestDispatchDefaultsOption_FailedConstructionLeavesThePreviousDefaults: the
+// defaults are installed during fx.New, so a boot commit inside a later invoke
+// dispatches under them. When a later invoke or provider then fails, fx.New
+// returns an app that never starts and never stops, so OnStop cannot take the
+// install back out. The failed app's logger and timeout must not stay in place
+// for every later commit in the process, and must not stay in the list of
+// live installs, where a running app's stop would hand the defaults to it.
+func TestDispatchDefaultsOption_FailedConstructionLeavesThePreviousDefaults(t *testing.T) {
+	original := esapp.SetDispatchDefaults(esapp.DispatchDefaults{Timeout: 3 * time.Second})
+	t.Cleanup(func() { esapp.SetDispatchDefaults(original) })
+
+	// App A boots and runs.
+	cfgA := config.Default()
+	cfgA.EventDispatchTimeout = 7 * time.Second
+	lcA := fxtest.NewLifecycle(t)
+	new(dispatchDefaultsInstall).invoke(lcA, cfgA, &dispatchLogger{})
+	lcA.RequireStart()
+
+	// App B installs its defaults, then a later invoke fails.
+	cfgB := config.Default()
+	cfgB.EventDispatchTimeout = 11 * time.Second
+	var installedDuringB time.Duration
+	boom := errors.New("a later provider failed")
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(cfgB),
+		fx.Provide(func() entities.Logger { return &dispatchLogger{} }),
+		dispatchDefaultsOption(),
+		fx.Invoke(func() { installedDuringB = esapp.CurrentDispatchDefaults().Timeout }),
+		fx.Invoke(func() error { return boom }),
+	)
+	if !errors.Is(app.Err(), boom) {
+		t.Fatalf("app.Err() = %v, want the failing invoke's error", app.Err())
+	}
+	if installedDuringB != 11*time.Second {
+		t.Fatalf("during B's construction Timeout = %s, want B's 11s: the install must still precede later invokes",
+			installedDuringB)
+	}
+
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 7*time.Second {
+		t.Errorf("after B failed to construct, Timeout = %s, want running A's 7s", got)
+	}
+	lcA.RequireStop()
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 3*time.Second {
+		t.Errorf("after A stopped, Timeout = %s, want the original 3s: the failed B is still listed as live", got)
 	}
 }

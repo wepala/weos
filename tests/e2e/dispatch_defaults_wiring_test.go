@@ -179,3 +179,47 @@ func TestModuleInstallsDispatchDefaults(t *testing.T) {
 			after.Timeout, after.ErrorHandler != nil)
 	}
 }
+
+// TestModuleFailedConstructionLeavesThePreviousDefaults: Module installs the
+// dispatch defaults during fx.New, so when an invoke after it fails the app
+// never starts, never stops, and no OnStop takes them back out. The failed
+// app's logger and timeout must not stay installed for the rest of the
+// process. A Module that dropped its fx.ErrorHook would build and pass every
+// unit test of the option on its own.
+//
+// Not parallel: it reads and resets process-wide state.
+func TestModuleFailedConstructionLeavesThePreviousDefaults(t *testing.T) {
+	previous := esapp.SetDispatchDefaults(esapp.DispatchDefaults{Timeout: 3 * time.Second})
+	t.Cleanup(func() { esapp.SetDispatchDefaults(previous) })
+
+	cfg := config.Default()
+	cfg.DatabaseDSN = t.TempDir() + "/dispatch-defaults-failed.db"
+	cfg.EventDispatchTimeout = 7 * time.Second
+
+	boom := errors.New("a later invoke failed")
+	var sqlDB *sql.DB
+	var installed time.Duration
+	app := fx.New(
+		fx.NopLogger,
+		application.Module(cfg, presets.NewDefaultRegistry()),
+		fx.Populate(&sqlDB),
+		fx.Invoke(func() { installed = esapp.CurrentDispatchDefaults().Timeout }),
+		fx.Invoke(func() error { return boom }),
+	)
+	t.Cleanup(func() {
+		if sqlDB != nil {
+			_ = sqlDB.Close()
+		}
+	})
+	if !errors.Is(app.Err(), boom) {
+		t.Fatalf("app.Err() = %v, want the failing invoke's error", app.Err())
+	}
+	if installed != 7*time.Second {
+		t.Fatalf("during construction Timeout = %s, want the configured 7s", installed)
+	}
+	got := esapp.CurrentDispatchDefaults()
+	if got.Timeout != 3*time.Second || got.ErrorHandler != nil {
+		t.Errorf("after the failed construction, defaults = {Timeout: %s, handler set: %v}, "+
+			"want the ones before the app {3s, none}", got.Timeout, got.ErrorHandler != nil)
+	}
+}

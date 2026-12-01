@@ -40,9 +40,10 @@ const dispatchFailedMessage = "event stored but its projection failed; " +
 	"an existing stale row heals on its next write where the stale-row heal is present"
 
 // dispatchTimeoutIgnoredMessage is the warning for an
-// EVENT_DISPATCH_TIMEOUT_SECONDS value that is not a whole number of seconds.
+// EVENT_DISPATCH_TIMEOUT_SECONDS value that is not a whole number of seconds,
+// or is more seconds than a time.Duration can hold.
 const dispatchTimeoutIgnoredMessage = "EVENT_DISPATCH_TIMEOUT_SECONDS ignored: " +
-	"not a whole number of seconds; the dispatch timeout keeps its value"
+	"not a whole number of seconds, or too large; the dispatch timeout keeps its value"
 
 // NewDispatchErrorLogger returns the pericarp dispatch error handler that logs
 // each failed event at error level through weos's own logger, with the event's
@@ -112,33 +113,73 @@ var (
 	liveInstalls   []*liveInstall
 )
 
-// installDispatchDefaults is InstallDispatchDefaults as an fx invoke. Module
-// runs it before any invoke that can commit an event. When the app stops it
-// takes its install back out, so a stopped app's logger does not stay
-// installed for every later commit in the process: the defaults go back to
-// the ones before it, or — when a later app installed over it and is still
+// dispatchDefaultsOption is InstallDispatchDefaults as fx options for one
+// app: an invoke that installs the defaults, and the cleanup that takes the
+// install back out when the app stops or fails to construct. Module puts it
+// ahead of every invoke that can commit an event. Build it once per app; the
+// install it records belongs to the one app that runs its invoke.
+//
+// The cleanup on a construction failure is an fx.ErrorHook rather than an
+// OnStart install: commits run inside fx.New's invokes, so the defaults must
+// be in place before OnStart could run, and a failed fx.New never runs OnStop.
+// fx calls the error hook from fx.New on any invoke failure, which includes a
+// provider that fails while an invoke builds it. An error found before the
+// invokes run (a bad provide) returns before this invoke, so nothing was
+// installed to take out.
+func dispatchDefaultsOption() fx.Option {
+	install := new(dispatchDefaultsInstall)
+	return fx.Options(
+		fx.Invoke(install.invoke),
+		fx.ErrorHook(install),
+	)
+}
+
+// dispatchDefaultsInstall is one fx app's install of the dispatch defaults.
+type dispatchDefaultsInstall struct {
+	mine *liveInstall
+}
+
+// invoke installs the defaults during fx.New, so a commit made inside a later
+// invoke (ensureBuiltInResourceTypes, the preset reconciles) dispatches under
+// them; an OnStart hook would run too late for those. When the app stops, the
+// OnStop hook takes the install back out, so a stopped app's logger does not
+// stay installed for every later commit in the process: the defaults go back
+// to the ones before it, or — when a later app installed over it and is still
 // running — stay with that app, which then restores what this one replaced.
-func installDispatchDefaults(lc fx.Lifecycle, cfg config.Config, logger entities.Logger) {
+func (d *dispatchDefaultsInstall) invoke(lc fx.Lifecycle, cfg config.Config, logger entities.Logger) {
 	liveInstallsMu.Lock()
-	mine := &liveInstall{previous: InstallDispatchDefaults(cfg, logger)}
-	liveInstalls = append(liveInstalls, mine)
+	d.mine = &liveInstall{previous: InstallDispatchDefaults(cfg, logger)}
+	liveInstalls = append(liveInstalls, d.mine)
 	liveInstallsMu.Unlock()
 
 	lc.Append(fx.Hook{OnStop: func(context.Context) error {
-		liveInstallsMu.Lock()
-		defer liveInstallsMu.Unlock()
-		for i, install := range liveInstalls {
-			if install != mine {
-				continue
-			}
-			if i == len(liveInstalls)-1 {
-				esapp.SetDispatchDefaults(mine.previous)
-			} else {
-				liveInstalls[i+1].previous = mine.previous
-			}
-			liveInstalls = append(liveInstalls[:i], liveInstalls[i+1:]...)
-			break
-		}
+		d.remove()
 		return nil
 	}})
+}
+
+// HandleError is the fx.ErrorHook: fx.New failed after the install, so the app
+// will never start or stop, and its install comes back out now.
+func (d *dispatchDefaultsInstall) HandleError(error) {
+	d.remove()
+}
+
+// remove takes this app's install back out of the live list and, when it is
+// the one in effect, puts back the defaults it replaced. It does nothing when
+// the app installed nothing or was already removed.
+func (d *dispatchDefaultsInstall) remove() {
+	liveInstallsMu.Lock()
+	defer liveInstallsMu.Unlock()
+	for i, install := range liveInstalls {
+		if install != d.mine {
+			continue
+		}
+		if i == len(liveInstalls)-1 {
+			esapp.SetDispatchDefaults(install.previous)
+		} else {
+			liveInstalls[i+1].previous = install.previous
+		}
+		liveInstalls = append(liveInstalls[:i], liveInstalls[i+1:]...)
+		break
+	}
 }
