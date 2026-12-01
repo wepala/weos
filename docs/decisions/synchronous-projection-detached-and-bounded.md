@@ -73,8 +73,9 @@ weos's structured log.
 The events are stored before dispatch. An error from `Commit` would tell the caller that the write
 failed when it was kept, and a caller that retries would write it twice. A retry inside `Commit` holds
 the request longer behind the same cause. The repair for a projection that failed is a replay
-(`weos worker reproject`, with the server stopped), or the next write to that resource where the
-stale-row heal is present.
+(`weos worker reproject`, with the server stopped). Where the stale-row heal is present, the next
+write to a resource also repairs its row, but only a row that exists and is stale: a cut-off
+`Created` leaves no row, and the next write finds nothing to heal.
 
 ### 4. Detach, bound each event, and log through weos — chosen
 
@@ -96,13 +97,15 @@ stale-row heal is present.
    pass unseen. In Go a zero field means the default, so a `Config` built without `Default()` is still
    bounded; `config.DispatchTimeoutDisabled` turns the bound off.
 3. **A failed dispatch logs one ERROR line through weos's logger**: ``event stored but its projection
-   failed; the read model is behind until `worker reproject` runs with the server stopped, or the
-   next write to this resource repairs its row where the stale-row heal is present``, with
-   `event_id`, `event_type`, `aggregate_id`, `sequence_no`, `transaction_id` and `error`. `Commit`
-   still returns nil. The line says "server stopped" because `worker reproject` replays the whole
-   history into the tables a live server is writing (its help in `internal/cli/worker.go`). It names
-   the next write as the narrower repair only where the stale-row heal (weos PR #589) is present, so
-   it stays true whichever of the two lands first.
+   failed; a missing row needs `worker reproject` with the server stopped; an existing stale row
+   heals on its next write where the stale-row heal is present``, with `event_id`, `event_type`,
+   `aggregate_id`, `sequence_no`, `transaction_id` and `error`. `Commit` still returns nil. The line
+   says "server stopped" because `worker reproject` replays the whole history into the tables a live
+   server is writing (its help in `internal/cli/worker.go`). It offers the next write only for an
+   existing stale row, and only where the stale-row heal (weos PR #589) is present, so it stays true
+   whichever of the two lands first. The heal runs when a write's commit hits a concurrency conflict
+   on a row that exists; a cut-off `Created` leaves no row, the next write finds nothing to update,
+   and nothing heals.
 4. **The setting is process-wide.** `application.Module` installs it with an `fx.Invoke` that runs
    before any invoke that can commit an event (`application/dispatch_defaults.go`). pericarp reads it
    at every `Commit`, so it reaches every unit of work in the process with no change at a call site.
@@ -116,9 +119,9 @@ stale-row heal is present.
 - **A healthy projection can still wait longer than any bound.** The known case is a SQLite subscriber
   batch that holds the writer across an LLM call. The 300-second default sits far past that wait
   today, but it is not a guarantee; wm-hgjrgp is the fix for the wait itself. A projection cut off by
-  the bound is logged, and the read model for that resource is behind until `worker reproject` runs
-  with the server stopped, or the next write to that resource repairs its row where the stale-row
-  heal is present.
+  the bound is logged. A row it left missing stays missing until `worker reproject` runs with the
+  server stopped; a row it left stale is also repaired by its next write where the stale-row heal is
+  present.
 - **The bound cuts off only a handler that honors its context.** A handler that blocks without
   watching `ctx` (a call with no context, a busy loop) is not freed by it.
 - **The bound is per event, not per commit.** A commit of many events can take longer than the bound
@@ -126,9 +129,9 @@ stale-row heal is present.
 - **A cut-off in the middle of a commit leaves that commit half-projected.** The events are dispatched
   one at a time, and an event after the one that was cut off is still dispatched and can still
   project. So the read model can show part of one operation (for example, some of a cascade's
-  deletes). Each failed event logs its own ERROR line; the remedy is the same, `worker reproject`
-  with the server stopped, or the next write to each resource named, where the stale-row heal is
-  present.
+  deletes). Each failed event logs its own ERROR line, and the remedy is the same: `worker reproject`
+  with the server stopped for a missing row; for an existing stale row, also its next write where the
+  stale-row heal is present.
 - **The setting is global state.** A test that changes it must not run in parallel, and must restore
   the previous defaults (`InstallDispatchDefaults` returns them). With several fx apps in one process
   the last one to start is in effect; one that stops hands the defaults back to the app before it.

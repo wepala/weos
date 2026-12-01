@@ -31,10 +31,13 @@ import (
 // the operator has to know — the write is safe, the read side is not — and
 // what brings the read side back. `worker reproject` races a live server's
 // writes (see its help in internal/cli/worker.go), so the line says to stop
-// the server first.
+// the server first. The stale-row heal (#589) repairs only a row that exists,
+// on the next write's concurrency conflict: a cut-off Created projection leaves
+// no row, the next write finds nothing to update, and nothing heals. So the
+// line offers the next write only for an existing stale row.
 const dispatchFailedMessage = "event stored but its projection failed; " +
-	"the read model is behind until `worker reproject` runs with the server stopped, " +
-	"or the next write to this resource repairs its row where the stale-row heal is present"
+	"a missing row needs `worker reproject` with the server stopped; " +
+	"an existing stale row heals on its next write where the stale-row heal is present"
 
 // dispatchTimeoutIgnoredMessage is the warning for an
 // EVENT_DISPATCH_TIMEOUT_SECONDS value that is not a whole number of seconds.

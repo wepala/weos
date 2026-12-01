@@ -254,10 +254,10 @@ type Config struct {
 	// on SQLite, a projection write queued behind the one writer, or held up
 	// by busy_timeout. The bound works through the handler's context, so it
 	// cuts off only a handler that honors its ctx. A handler cut off by it is
-	// logged at error level with the event and is not retried; the read model
-	// for that resource is behind the store until `worker reproject` runs with
-	// the server stopped, or the next write to that resource repairs its row
-	// where the stale-row heal is present.
+	// logged at error level with the event and is not retried. A row it left
+	// missing (a cut-off Created) stays missing until `worker reproject` runs
+	// with the server stopped; a row it left stale is also repaired by the
+	// next write to it where the stale-row heal is present.
 	//
 	// Zero means the default, DefaultEventDispatchTimeout, so a Config built
 	// without Default() is still bounded. DispatchTimeoutDisabled (or any

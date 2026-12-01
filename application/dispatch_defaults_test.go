@@ -245,9 +245,15 @@ func TestDispatchTimeoutCutsOffAHungProjection(t *testing.T) {
 
 func TestDispatchFailedMessageSaysTheServerMustBeStopped(t *testing.T) {
 	// worker reproject races a live server's writes (internal/cli/worker.go),
-	// and this line is the only thing that sends an operator to it.
-	if !strings.Contains(dispatchFailedMessage, "`worker reproject` runs with the server stopped") {
-		t.Errorf("message %q must say reproject runs with the server stopped", dispatchFailedMessage)
+	// and this line is the only thing that sends an operator to it. The
+	// stale-row heal (#589) repairs only a row that exists: a cut-off Created
+	// projection leaves no row, so the next write finds nothing and heals
+	// nothing (wm-u6jeuz). The line must not promise more than that.
+	const want = "event stored but its projection failed; " +
+		"a missing row needs `worker reproject` with the server stopped; " +
+		"an existing stale row heals on its next write where the stale-row heal is present"
+	if dispatchFailedMessage != want {
+		t.Errorf("message = %q\nwant      %q", dispatchFailedMessage, want)
 	}
 }
 
