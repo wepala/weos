@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	esinfra "github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
+	"go.uber.org/fx/fxtest"
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/internal/config"
@@ -43,23 +45,41 @@ type loggedError struct {
 	fields map[string]any
 }
 
-// dispatchLogger records Error calls; the other levels are dropped.
+// dispatchLogger records Error and Warn calls; the other levels are dropped.
 type dispatchLogger struct {
 	noopLogger
-	mu     sync.Mutex
-	errors []loggedError
+	mu       sync.Mutex
+	errors   []loggedError
+	warnings []loggedError
 }
 
-func (l *dispatchLogger) Error(_ context.Context, msg string, fields ...any) {
+func (l *dispatchLogger) Warn(_ context.Context, msg string, fields ...any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, loggedError{msg: msg, fields: pairs(fields)})
+}
+
+func (l *dispatchLogger) warned() []loggedError {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]loggedError(nil), l.warnings...)
+}
+
+// pairs turns a logger's key-value fields into a map.
+func pairs(fields []any) map[string]any {
 	f := map[string]any{}
 	for i := 0; i+1 < len(fields); i += 2 {
 		if k, ok := fields[i].(string); ok {
 			f[k] = fields[i+1]
 		}
 	}
-	l.errors = append(l.errors, loggedError{msg: msg, fields: f})
+	return f
+}
+
+func (l *dispatchLogger) Error(_ context.Context, msg string, fields ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, loggedError{msg: msg, fields: pairs(fields)})
 }
 
 func (l *dispatchLogger) logged() []loggedError {
@@ -220,5 +240,103 @@ func TestDispatchTimeoutCutsOffAHungProjection(t *testing.T) {
 	err, _ := logged[0].fields["error"].(error)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("logged error %v does not report the timeout", logged[0].fields["error"])
+	}
+}
+
+func TestDispatchFailedMessageSaysTheServerMustBeStopped(t *testing.T) {
+	// worker reproject races a live server's writes (internal/cli/worker.go),
+	// and this line is the only thing that sends an operator to it.
+	if !strings.Contains(dispatchFailedMessage, "`worker reproject` runs with the server stopped") {
+		t.Errorf("message %q must say reproject runs with the server stopped", dispatchFailedMessage)
+	}
+}
+
+// TestInstallDispatchDefaults_WarnsOnAnIgnoredEnvValue: a value such as "5m"
+// keeps the default, and the operator who set it must be told it did not take.
+func TestInstallDispatchDefaults_WarnsOnAnIgnoredEnvValue(t *testing.T) {
+	logger := &dispatchLogger{}
+	cfg := config.Default()
+	cfg.EventDispatchTimeoutIgnored = "5m"
+	installForTest(t, cfg, logger)
+
+	warned := logger.warned()
+	if len(warned) != 1 {
+		t.Fatalf("want one warning for the ignored value, got %d: %+v", len(warned), warned)
+	}
+	if !strings.Contains(warned[0].msg, "EVENT_DISPATCH_TIMEOUT_SECONDS") {
+		t.Errorf("warning %q does not name the variable", warned[0].msg)
+	}
+	if got := warned[0].fields["value"]; got != "5m" {
+		t.Errorf("value = %v, want the ignored %q", got, "5m")
+	}
+	if got := warned[0].fields["kept"]; got != config.DefaultEventDispatchTimeout.String() {
+		t.Errorf("kept = %v, want the default %s", got, config.DefaultEventDispatchTimeout)
+	}
+}
+
+func TestInstallDispatchDefaults_NoWarningForAValidValue(t *testing.T) {
+	logger := &dispatchLogger{}
+	installForTest(t, config.Default(), logger)
+	if warned := logger.warned(); len(warned) != 0 {
+		t.Errorf("want no warning, got %+v", warned)
+	}
+}
+
+func TestInstallDispatchDefaults_SentinelTurnsTheBoundOff(t *testing.T) {
+	cfg := config.Default()
+	cfg.EventDispatchTimeout = config.DispatchTimeoutDisabled
+	installForTest(t, cfg, &dispatchLogger{})
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 0 {
+		t.Errorf("Timeout = %s, want 0 (no bound) for DispatchTimeoutDisabled", got)
+	}
+}
+
+// TestInstallDispatchDefaultsHook_StopRestoresThePreviousDefaults: a stopped
+// app must not stay installed, pointing every later commit at its logger.
+func TestInstallDispatchDefaultsHook_StopRestoresThePreviousDefaults(t *testing.T) {
+	original := esapp.SetDispatchDefaults(esapp.DispatchDefaults{Timeout: 3 * time.Second})
+	t.Cleanup(func() { esapp.SetDispatchDefaults(original) })
+
+	cfg := config.Default()
+	cfg.EventDispatchTimeout = 7 * time.Second
+	lc := fxtest.NewLifecycle(t)
+	installDispatchDefaults(lc, cfg, &dispatchLogger{})
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 7*time.Second {
+		t.Fatalf("installed Timeout = %s, want 7s", got)
+	}
+
+	lc.RequireStart()
+	lc.RequireStop()
+
+	got := esapp.CurrentDispatchDefaults()
+	if got.Timeout != 3*time.Second || got.ErrorHandler != nil {
+		t.Errorf("after stop, defaults = {Timeout: %s, handler set: %v}, want the previous {3s, no handler}",
+			got.Timeout, got.ErrorHandler != nil)
+	}
+}
+
+// TestInstallDispatchDefaultsHook_OutOfOrderStopKeepsTheLiveApp: two apps in
+// one process (the e2e harness, a downstream binary). The first one to stop
+// must not take the defaults away from the one still running.
+func TestInstallDispatchDefaultsHook_OutOfOrderStopKeepsTheLiveApp(t *testing.T) {
+	original := esapp.SetDispatchDefaults(esapp.DispatchDefaults{Timeout: 3 * time.Second})
+	t.Cleanup(func() { esapp.SetDispatchDefaults(original) })
+
+	cfgA, cfgB := config.Default(), config.Default()
+	cfgA.EventDispatchTimeout = 7 * time.Second
+	cfgB.EventDispatchTimeout = 11 * time.Second
+	lcA, lcB := fxtest.NewLifecycle(t), fxtest.NewLifecycle(t)
+	installDispatchDefaults(lcA, cfgA, &dispatchLogger{})
+	installDispatchDefaults(lcB, cfgB, &dispatchLogger{})
+	lcA.RequireStart()
+	lcB.RequireStart()
+
+	lcA.RequireStop()
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 11*time.Second {
+		t.Errorf("after A stopped, Timeout = %s, want B's 11s: B is still running", got)
+	}
+	lcB.RequireStop()
+	if got := esapp.CurrentDispatchDefaults().Timeout; got != 3*time.Second {
+		t.Errorf("after both stopped, Timeout = %s, want the original 3s", got)
 	}
 }

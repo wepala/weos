@@ -44,7 +44,11 @@ pericarp's own records do not cover this. Its ADR 0008 (subscriber runtime) stat
 
 - **A stored event must reach the read model.** A client that hangs up must not leave the read model
   behind the event store.
-- **No unbounded wait on the write path.** A request must always finish.
+- **No unbounded wait on the write path.** A request must always finish, even behind a handler that
+  is truly hung.
+- **A healthy write must not be cut off.** A projection cut off after its event is stored leaves a
+  saved write missing from reads, which is worse than a slow request. The bound is for a hung
+  handler, not for a slow one.
 - **No silent failures** (Article XI of `CONSTITUTION.md`). A read model behind the store must be
   visible in the log that operators read.
 - **The write is kept.** The events are already stored, so `Commit` must not report the write as
@@ -68,8 +72,9 @@ weos's structured log.
 
 The events are stored before dispatch. An error from `Commit` would tell the caller that the write
 failed when it was kept, and a caller that retries would write it twice. A retry inside `Commit` holds
-the request longer behind the same cause. The repair for a projection that failed is a replay:
-`weos worker reproject`.
+the request longer behind the same cause. The repair for a projection that failed is a replay
+(`weos worker reproject`, with the server stopped), or the next write to that resource where the
+stale-row heal is present.
 
 ### 4. Detach, bound each event, and log through weos — chosen
 
@@ -78,29 +83,58 @@ the request longer behind the same cause. The repair for a projection that faile
 1. **weos builds against pericarp v1.0.0**, so every synchronous projection runs detached from the
    request's cancellation and deadline.
 2. **Each event's synchronous dispatch is bounded** by `config.Config.EventDispatchTimeout`, set from
-   `EVENT_DISPATCH_TIMEOUT_SECONDS`, default 30 seconds. On SQLite one healthy write can wait at the
-   in-process write gate (which warns at 10 seconds) and then for `busy_timeout` (15 seconds); 30
-   seconds holds both. `0` in the variable turns the bound off. Any value that is not a positive whole
-   number or `0` is ignored and keeps the default, so a typo cannot remove the bound.
+   `EVENT_DISPATCH_TIMEOUT_SECONDS` in whole seconds, default 300 seconds (5 minutes). The bound
+   exists to free a handler that is truly hung (a lock that is never released), not to bound a healthy
+   wait. No finite value bounds every healthy wait: on SQLite the in-process write gate only warns
+   after 10 seconds, then waits as long as the queue holds the writer, and a healthy projection can
+   queue behind a subscriber batch that holds the writer across an LLM call. The fix for that wait is
+   wm-hgjrgp, which takes the LLM call out of the batch's write; until then 5 minutes sits far past
+   it. The bound works through the handler's context, so it cuts off only a handler that honors its
+   `ctx`; a handler that ignores it runs to its end. `0` in the variable turns the bound off. Any other
+   value that is not a whole number of seconds (`5m`, `-5`) is ignored, keeps the default, and logs one
+   WARN at boot naming the value and the kept bound, so a typo cannot remove the bound and does not
+   pass unseen. In Go a zero field means the default, so a `Config` built without `Default()` is still
+   bounded; `config.DispatchTimeoutDisabled` turns the bound off.
 3. **A failed dispatch logs one ERROR line through weos's logger**: ``event stored but its projection
-   failed; the read model is behind the event store until `worker reproject` runs``, with `event_id`,
-   `event_type`, `aggregate_id`, `sequence_no`, `transaction_id` and `error`. `Commit` still returns
-   nil.
+   failed; the read model is behind until `worker reproject` runs with the server stopped, or the
+   next write to this resource repairs its row where the stale-row heal is present``, with
+   `event_id`, `event_type`, `aggregate_id`, `sequence_no`, `transaction_id` and `error`. `Commit`
+   still returns nil. The line says "server stopped" because `worker reproject` replays the whole
+   history into the tables a live server is writing (its help in `internal/cli/worker.go`). It names
+   the next write as the narrower repair only where the stale-row heal (weos PR #589) is present, so
+   it stays true whichever of the two lands first.
 4. **The setting is process-wide.** `application.Module` installs it with an `fx.Invoke` that runs
    before any invoke that can commit an event (`application/dispatch_defaults.go`). pericarp reads it
    at every `Commit`, so it reaches every unit of work in the process with no change at a call site.
+   When the app stops, an `OnStop` hook takes its install back out, so a stopped app's logger does not
+   stay installed.
 
 ## Consequences
 
 - **The "dispatch errors are discarded" premise of the two older records no longer holds.** A dispatch
   error is still non-fatal, but it is now logged. Those records stay as written, as history.
-- **A slow but healthy projection can be cut off.** The known case is a SQLite subscriber batch that
-  holds the writer across an LLM call (wm-hgjrgp). The cut-off is logged, and the read model for that
-  resource is behind until `worker reproject` runs.
+- **A healthy projection can still wait longer than any bound.** The known case is a SQLite subscriber
+  batch that holds the writer across an LLM call. The 300-second default sits far past that wait
+  today, but it is not a guarantee; wm-hgjrgp is the fix for the wait itself. A projection cut off by
+  the bound is logged, and the read model for that resource is behind until `worker reproject` runs
+  with the server stopped, or the next write to that resource repairs its row where the stale-row
+  heal is present.
+- **The bound cuts off only a handler that honors its context.** A handler that blocks without
+  watching `ctx` (a call with no context, a busy loop) is not freed by it.
 - **The bound is per event, not per commit.** A commit of many events can take longer than the bound
-  in total.
+  in total, and a cascade under a wedged writer waits up to the bound once per event.
+- **A cut-off in the middle of a commit leaves that commit half-projected.** The events are dispatched
+  one at a time, and an event after the one that was cut off is still dispatched and can still
+  project. So the read model can show part of one operation (for example, some of a cascade's
+  deletes). Each failed event logs its own ERROR line; the remedy is the same, `worker reproject`
+  with the server stopped, or the next write to each resource named, where the stale-row heal is
+  present.
 - **The setting is global state.** A test that changes it must not run in parallel, and must restore
-  the previous defaults (`InstallDispatchDefaults` returns them).
+  the previous defaults (`InstallDispatchDefaults` returns them). With several fx apps in one process
+  the last one to start is in effect; one that stops hands the defaults back to the app before it.
+- **Failures that were silent are now logged.** A projection that already failed before this release,
+  for a cause that is still there (a missing table or column, a bad payload), now logs one ERROR line
+  for each write it fails. The cause pre-dates the release; the release only makes it visible.
 - **Commands that do not build `Module` do not get the setting.** None of them commits through a
   `SimpleUnitOfWork`: `worker reproject` calls the dispatcher directly and handles its own errors,
   `worker normalize-edge-keys` rewrites in place, and `worker count-iri-edge-keys` only reads.

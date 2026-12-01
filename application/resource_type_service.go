@@ -563,10 +563,11 @@ func (s *resourceTypeService) recordHeldDefinitions(
 // A successful Update is NOT evidence of either half. The column is added by
 // the ResourceType.Updated handler, and SimpleUnitOfWork.Commit treats a
 // dispatch error as non-fatal (eventual-consistency model) — it logs it and
-// returns nil — so EnsureTable can fail while Update still returns nil. A reference property needs a second
-// thing the Update cannot vouch for: an explicit context term to key its edge
-// by. Reporting "reconciled" without checking both would announce success over
-// exactly the silent drop this exists to end.
+// returns nil — so EnsureTable can fail while Update still returns nil. A
+// reference property needs a second thing the Update cannot vouch for: an
+// explicit context term to key its edge by. Reporting "reconciled" without
+// checking both would announce success over exactly the silent drop this
+// exists to end.
 //
 // Both halves are reported together rather than short-circuiting, because
 // Failed carries one reason per slug and an operator fixing a type wants to see

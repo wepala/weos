@@ -17,19 +17,29 @@ package application
 
 import (
 	"context"
+	"sync"
 
 	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
+	"go.uber.org/fx"
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/internal/config"
 )
 
 // dispatchFailedMessage is the one line a failed projection logs. It says what
-// the operator has to know — the write is safe, the read side is not — and the
-// command that brings the read side back.
+// the operator has to know — the write is safe, the read side is not — and
+// what brings the read side back. `worker reproject` races a live server's
+// writes (see its help in internal/cli/worker.go), so the line says to stop
+// the server first.
 const dispatchFailedMessage = "event stored but its projection failed; " +
-	"the read model is behind the event store until `worker reproject` runs"
+	"the read model is behind until `worker reproject` runs with the server stopped, " +
+	"or the next write to this resource repairs its row where the stale-row heal is present"
+
+// dispatchTimeoutIgnoredMessage is the warning for an
+// EVENT_DISPATCH_TIMEOUT_SECONDS value that is not a whole number of seconds.
+const dispatchTimeoutIgnoredMessage = "EVENT_DISPATCH_TIMEOUT_SECONDS ignored: " +
+	"not a whole number of seconds; the dispatch timeout keeps its value"
 
 // NewDispatchErrorLogger returns the pericarp dispatch error handler that logs
 // each failed event at error level through weos's own logger, with the event's
@@ -58,7 +68,9 @@ func NewDispatchErrorLogger(logger entities.Logger) esapp.DispatchErrorHandler {
 // the process dispatches the events it commits: failures go to weos's logger,
 // and each event's synchronous projection is bounded by the configured
 // timeout (config.Config.DispatchTimeout). It returns the defaults it
-// replaced, so a test can put them back.
+// replaced, so a test can put them back. An EVENT_DISPATCH_TIMEOUT_SECONDS
+// value the config ignored is logged here as one warning, because the config
+// is loaded before any logger exists.
 //
 // The setting is process-wide, and pericarp reads it at every Commit, so it
 // reaches every unit of work — weos's services and pericarp's own auth
@@ -67,14 +79,63 @@ func NewDispatchErrorLogger(logger entities.Logger) esapp.DispatchErrorHandler {
 // serve, the MCP stdio server, the worker commands and every one-shot CLI
 // command that writes.
 func InstallDispatchDefaults(cfg config.Config, logger entities.Logger) esapp.DispatchDefaults {
+	timeout := cfg.DispatchTimeout()
+	if cfg.EventDispatchTimeoutIgnored != "" && logger != nil {
+		kept := timeout.String()
+		if timeout == 0 {
+			kept = "off"
+		}
+		logger.Warn(context.Background(), dispatchTimeoutIgnoredMessage,
+			"value", cfg.EventDispatchTimeoutIgnored,
+			"kept", kept,
+		)
+	}
 	return esapp.SetDispatchDefaults(esapp.DispatchDefaults{
 		ErrorHandler: NewDispatchErrorLogger(logger),
-		Timeout:      cfg.DispatchTimeout(),
+		Timeout:      timeout,
 	})
 }
 
+// liveInstall is one fx app's install of the dispatch defaults, and the
+// defaults that were in effect before it.
+type liveInstall struct {
+	previous esapp.DispatchDefaults
+}
+
+// liveInstalls lists the installs of fx apps that have not stopped, oldest
+// first. The last one is in effect.
+var (
+	liveInstallsMu sync.Mutex
+	liveInstalls   []*liveInstall
+)
+
 // installDispatchDefaults is InstallDispatchDefaults as an fx invoke. Module
-// runs it before any invoke that can commit an event.
-func installDispatchDefaults(cfg config.Config, logger entities.Logger) {
-	InstallDispatchDefaults(cfg, logger)
+// runs it before any invoke that can commit an event. When the app stops it
+// takes its install back out, so a stopped app's logger does not stay
+// installed for every later commit in the process: the defaults go back to
+// the ones before it, or — when a later app installed over it and is still
+// running — stay with that app, which then restores what this one replaced.
+func installDispatchDefaults(lc fx.Lifecycle, cfg config.Config, logger entities.Logger) {
+	liveInstallsMu.Lock()
+	mine := &liveInstall{previous: InstallDispatchDefaults(cfg, logger)}
+	liveInstalls = append(liveInstalls, mine)
+	liveInstallsMu.Unlock()
+
+	lc.Append(fx.Hook{OnStop: func(context.Context) error {
+		liveInstallsMu.Lock()
+		defer liveInstallsMu.Unlock()
+		for i, install := range liveInstalls {
+			if install != mine {
+				continue
+			}
+			if i == len(liveInstalls)-1 {
+				esapp.SetDispatchDefaults(mine.previous)
+			} else {
+				liveInstalls[i+1].previous = mine.previous
+			}
+			liveInstalls = append(liveInstalls[:i], liveInstalls[i+1:]...)
+			break
+		}
+		return nil
+	}})
 }

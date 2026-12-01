@@ -49,7 +49,8 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// event's synchronous projection is bounded by EVENT_DISPATCH_TIMEOUT_SECONDS.
 		// Invoked first, ahead of every invoke that can commit an event
 		// (ensureBuiltInResourceTypes, the preset reconciles), so no commit in
-		// any entrypoint built from this module dispatches without them.
+		// any entrypoint built from this module dispatches without them. The
+		// app's OnStop takes them back out.
 		fx.Invoke(installDispatchDefaults),
 
 		// Event dispatcher provider
