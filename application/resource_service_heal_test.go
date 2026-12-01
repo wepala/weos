@@ -972,3 +972,58 @@ func TestResourceService_ALateOlderPublishedDoesNotRegressTheRow(t *testing.T) {
 		t.Errorf("row title %q, want %q (not regressed)", title, "newer")
 	}
 }
+
+// racingLoadRepo runs race once, right after the first load of the healed
+// resource returns: a writer that appends between the attempt's row load and
+// its read of the store version.
+type racingLoadRepo struct {
+	repositories.ResourceRepository
+	race  func()
+	raced bool
+}
+
+func (r *racingLoadRepo) FindByID(ctx context.Context, id string) (*entities.Resource, error) {
+	entity, err := r.ResourceRepository.FindByID(ctx, id)
+	if id == healResourceID && !r.raced {
+		r.raced = true
+		r.race()
+	}
+	return entity, err
+}
+
+// The restart basis is read before the row is loaded (wm-9sep4a review). A
+// writer that appends after the load but before the attempt reads the store
+// version — and whose projection has not run — is a racing writer, not drift:
+// the conflict is returned and its change stands.
+func TestResourceService_AWriterAppendedDuringTheLoadGetsTheConflict(t *testing.T) {
+	for _, tc := range healWriteCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHealTestEnv(t)
+			// A nil dispatcher commits to the store and never projects.
+			paused := env.service(env.store, nil, nil)
+			svc := env.service(env.store, env.dispatcher, nil)
+			svc.repo = &racingLoadRepo{ResourceRepository: env.repo, race: func() {
+				if _, err := paused.Update(context.Background(), UpdateResourceCommand{
+					ID: healResourceID, Data: json.RawMessage(`{"title":"theirs"}`),
+				}); err != nil {
+					t.Errorf("the concurrent writer failed: %v", err)
+				}
+			}}
+
+			err := tc.call(svc)
+			if !errors.Is(err, domain.ErrConcurrencyConflict) {
+				t.Fatalf("err %v, want a concurrency conflict", err)
+			}
+			got, err := env.repo.FindByID(context.Background(), healResourceID)
+			if err != nil {
+				t.Fatalf("the other writer's resource is gone: %v", err)
+			}
+			if title := rowTitle(t, got.Data()); title != "theirs" {
+				t.Errorf("row title %q, want the other writer's %q", title, "theirs")
+			}
+			if n := countEvents(t, env.store, "Resource.Deleted"); n != 0 {
+				t.Errorf("Resource.Deleted events %d, want 0", n)
+			}
+		})
+	}
+}

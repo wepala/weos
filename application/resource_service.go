@@ -601,25 +601,38 @@ type writeAttempt struct {
 	// attempt loaded it. A conflict on commit heals from here.
 	loadedSeq int
 	// storeSeq is the event store's version of the aggregate, read right
-	// after the load, or -1 when that read failed. It is the restart's basis:
+	// BEFORE the load, or -1 when that read failed. It is the restart's basis:
 	// events up to it were appended before this attempt began, so they are
 	// drift the restart may build on; an event after it was appended by a
 	// writer racing this attempt, whose change a restart would overwrite.
+	// Reading it after the load would count a writer that appends between the
+	// two reads as drift (wm-9sep4a review).
 	storeSeq int
 }
 
-// loadedAttempt starts a writeAttempt for entity, reading the event store's
-// version of the aggregate as the restart's basis (see writeAttempt.storeSeq).
-// A failed read does not fail the write; it only rules out a restart.
-func (s *resourceService) loadedAttempt(ctx context.Context, entity *entities.Resource) writeAttempt {
-	attempt := writeAttempt{entity: entity, loadedSeq: entity.GetSequenceNo(), storeSeq: -1}
-	if v, err := s.eventStore.GetCurrentVersion(ctx, entity.GetID()); err == nil {
-		attempt.storeSeq = v
-	} else {
-		s.logger.Warn(ctx, "read the event store version; a conflict on this write will not restart it",
-			"id", entity.GetID(), "error", err)
+// storeBasis reads the event store's version of id, the restart's basis (see
+// writeAttempt.storeSeq). It must run before the attempt loads the row. A
+// failed read returns -1 with the error: it does not fail the write, it only
+// rules out a restart.
+func (s *resourceService) storeBasis(ctx context.Context, id string) (int, error) {
+	v, err := s.eventStore.GetCurrentVersion(ctx, id)
+	if err != nil {
+		return -1, err
 	}
-	return attempt
+	return v, nil
+}
+
+// loadedAttempt starts a writeAttempt for the loaded entity on the basis
+// storeBasis read before the load, and logs a failed basis read once the load
+// has shown the resource exists.
+func (s *resourceService) loadedAttempt(
+	ctx context.Context, entity *entities.Resource, storeSeq int, basisErr error,
+) writeAttempt {
+	if basisErr != nil {
+		s.logger.Warn(ctx, "read the event store version; a conflict on this write will not restart it",
+			"id", entity.GetID(), "error", basisErr)
+	}
+	return writeAttempt{entity: entity, loadedSeq: entity.GetSequenceNo(), storeSeq: storeSeq}
 }
 
 // updateOnce runs one Update attempt: load, access check, BeforeUpdate, schema
@@ -631,6 +644,7 @@ func (s *resourceService) updateOnce(
 	ctx context.Context, cmd UpdateResourceCommand, restarted bool,
 ) (writeAttempt, error) {
 	var attempt writeAttempt
+	storeSeq, basisErr := s.storeBasis(ctx, cmd.ID)
 	entity, err := s.repo.FindByID(ctx, cmd.ID)
 	if err != nil {
 		if restarted && errors.Is(err, repositories.ErrNotFound) {
@@ -638,7 +652,7 @@ func (s *resourceService) updateOnce(
 		}
 		return attempt, err
 	}
-	attempt = s.loadedAttempt(ctx, entity)
+	attempt = s.loadedAttempt(ctx, entity, storeSeq, basisErr)
 
 	if err := s.checkInstanceAccess(ctx, entity, "modify"); err != nil {
 		return attempt, err
@@ -725,6 +739,7 @@ func (s *resourceService) deleteOnce(
 	ctx context.Context, cmd DeleteResourceCommand, restarted bool,
 ) (writeAttempt, error) {
 	var attempt writeAttempt
+	storeSeq, basisErr := s.storeBasis(ctx, cmd.ID)
 	entity, err := s.repo.FindByID(ctx, cmd.ID)
 	if err != nil {
 		if restarted && errors.Is(err, repositories.ErrNotFound) {
@@ -732,7 +747,7 @@ func (s *resourceService) deleteOnce(
 		}
 		return attempt, err
 	}
-	attempt = s.loadedAttempt(ctx, entity)
+	attempt = s.loadedAttempt(ctx, entity, storeSeq, basisErr)
 
 	if err := s.checkInstanceAccess(ctx, entity, "delete"); err != nil {
 		return attempt, err

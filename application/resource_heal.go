@@ -41,11 +41,11 @@ import (
 //     hooks, staging and the commit — so every hook and guard decides on the
 //     healed state. The first attempt's output is discarded (wm-kj8gvq). The
 //     Before hooks therefore run twice on a healed write and must tolerate it.
-//   - It replayed an event appended after the attempt loaded: a concurrent
+//   - It replayed an event appended after the attempt began: a concurrent
 //     writer whose projection had not run yet. The heal has projected it,
 //     but the conflict is returned and the write is not restarted, so the
 //     other writer's change stands. The attempt tells drift from this by the
-//     store version it read right after the load (writeAttempt.storeSeq).
+//     store version it read right before the load (writeAttempt.storeSeq).
 //   - It replayed nothing: the row was already current, so the conflict came
 //     from a real concurrent writer. The conflict is returned, as it was
 //     before the heal existed, and the other writer's change stands
@@ -142,7 +142,7 @@ func (s *resourceService) healAggregate(ctx context.Context, id string, loadedSe
 // healForRestart heals id after the conflict a commit returned, and answers
 // whether the write may be restarted. It returns nil only when the heal
 // dispatched events AND every event it read was in the store before the
-// attempt loaded (attempt.storeSeq), so the restart sees drift the first
+// attempt began (attempt.storeSeq), so the restart sees drift the first
 // attempt missed and nothing a racing writer appended. It returns the conflict
 // itself when the heal dispatched nothing or read an event appended during the
 // attempt (a real concurrent writer, projected or not), and the conflict
@@ -158,7 +158,7 @@ func (s *resourceService) healForRestart(ctx context.Context, id string, attempt
 	}
 	if attempt.storeSeq < 0 || res.storeSeq > attempt.storeSeq {
 		// Some of what the heal projected was appended after this attempt
-		// loaded: a concurrent writer whose projection had not run yet, not
+		// began: a concurrent writer whose projection had not run yet, not
 		// drift. Its change stands and the conflict is returned; the heal
 		// only brought the row up to it (wm-9sep4a review).
 		return conflict
