@@ -455,9 +455,12 @@ func handleResourcePublished(
 		// re-runs this handler over history): if the canonical row already
 		// exists, converge through the Update path — its projection writes
 		// upsert — instead of failing Save's plain inserts.
-		_, findErr := repo.FindByID(ctx, env.AggregateID)
+		current, findErr := repo.FindByID(ctx, env.AggregateID)
 		switch {
 		case findErr == nil:
+			if rowIsAhead(ctx, logger, current, state.MaxSeq) {
+				return nil
+			}
 			return repo.Update(ctx, entity)
 		case errors.Is(findErr, repositories.ErrNotFound):
 			return repo.Save(ctx, entity)
@@ -471,6 +474,9 @@ func handleResourcePublished(
 	if err != nil {
 		return fmt.Errorf("projection read failed: %w", err)
 	}
+	if rowIsAhead(ctx, logger, existing, state.MaxSeq) {
+		return nil
+	}
 	if err := existing.Restore(
 		env.AggregateID, existing.TypeSlug(), existing.Status(),
 		state.Data, existing.CreatedBy(), existing.AccountID(),
@@ -483,6 +489,26 @@ func handleResourcePublished(
 	// Reverse-reference display-value propagation runs asynchronously in the
 	// "display-values" subscriber group (see peripheral_groups.go).
 	return repo.Update(ctx, existing)
+}
+
+// rowIsAhead reports that the row already holds a version past maxSeq, the
+// last version of the transaction a Resource.Published event projects, and
+// logs the skip. Projecting it would put the row back to an older state.
+//
+// Events for one aggregate can reach this handler out of order once a stale
+// row is healed (wm-9sep4a): two heals of one aggregate can overlap, and a live
+// writer's projection can run after a heal already projected past it. The
+// check keeps the row forward-only against those late events. It is a read
+// before the write, not a conditional write, so it narrows the race rather
+// than closing it; a replay of the row's own last transaction (maxSeq equal to
+// the row's version) still projects, so `worker reproject` can re-derive a row.
+func rowIsAhead(ctx context.Context, logger entities.Logger, row *entities.Resource, maxSeq int) bool {
+	if row.GetSequenceNo() <= maxSeq {
+		return false
+	}
+	logger.Info(ctx, "skipping Resource.Published: the row is already at a later version",
+		"id", row.GetID(), "rowVersion", row.GetSequenceNo(), "eventVersion", maxSeq)
+	return true
 }
 
 // marshalField re-marshals a deserialized JSON value back to json.RawMessage.

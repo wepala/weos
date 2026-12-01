@@ -870,3 +870,57 @@ func countEvents(t *testing.T, store domain.EventStore, eventType string) int {
 	}
 	return n
 }
+
+// Two heals of one aggregate can overlap, and a live writer's projection can
+// run after a heal already projected past it. Either way an older
+// Resource.Published can reach the handler after a newer one, and the row must
+// not go back to the older state (wm-9sep4a review). The handler skips an event
+// whose transaction ends below the version the row already holds.
+func TestResourceService_ALateOlderPublishedDoesNotRegressTheRow(t *testing.T) {
+	env := newHealTestEnv(t)
+	svc := env.service(env.store, env.dispatcher, nil)
+	if _, err := svc.Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"older"}`),
+	}); err != nil {
+		t.Fatalf("first update: %v", err)
+	}
+	if _, err := svc.Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"newer"}`),
+	}); err != nil {
+		t.Fatalf("second update: %v", err)
+	}
+	rowBefore := env.rowVersion(t)
+
+	envs, err := env.store.GetEventsFromVersion(context.Background(), healResourceID, 1)
+	if err != nil {
+		t.Fatalf("read the resource's events: %v", err)
+	}
+	var published []domain.EventEnvelope[any]
+	for _, e := range envs {
+		if e.EventType == "Resource.Published" {
+			published = append(published, e)
+		}
+	}
+	if len(published) < 2 {
+		t.Fatalf("Resource.Published events %d, want at least 2", len(published))
+	}
+	// The "older" update's Published, delivered late.
+	late, handled, err := typedForReplay(published[len(published)-2])
+	if err != nil || !handled {
+		t.Fatalf("convert the late event: handled %v, err %v", handled, err)
+	}
+	if err := env.dispatcher.Dispatch(context.Background(), late); err != nil {
+		t.Fatalf("dispatch the late event: %v", err)
+	}
+
+	got, err := env.repo.FindByID(context.Background(), healResourceID)
+	if err != nil {
+		t.Fatalf("read the row: %v", err)
+	}
+	if got.GetSequenceNo() != rowBefore {
+		t.Errorf("row version %d, want %d (not regressed)", got.GetSequenceNo(), rowBefore)
+	}
+	if title := rowTitle(t, got.Data()); title != "newer" {
+		t.Errorf("row title %q, want %q (not regressed)", title, "newer")
+	}
+}
