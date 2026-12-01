@@ -566,33 +566,79 @@ func (s *resourceService) Update(
 	}
 	// Seed a per-call scratch bag shared by every behavior hook in this update
 	// (see withBehaviorScratch / BehaviorScratch for why per-call, not per-behavior).
-	ctx = withBehaviorScratch(ctx)
-	entity, err := s.repo.FindByID(ctx, cmd.ID)
+	// A restarted attempt gets a fresh one: the first attempt's output is discarded.
+	attemptCtx := withBehaviorScratch(ctx)
+	attempt, err := s.updateOnce(attemptCtx, cmd, false)
+	if errors.Is(err, domain.ErrConcurrencyConflict) {
+		// The row may be stale (wm-9sep4a). Heal it, and restart from the load
+		// only when the heal replayed something; see resource_heal.go.
+		if healErr := s.healForRestart(ctx, cmd.ID, attempt.loadedSeq, err); healErr != nil {
+			return nil, healErr
+		}
+		// The one restart. updateOnce never heals, so this cannot recurse,
+		// and a second conflict is returned below.
+		attemptCtx = withBehaviorScratch(ctx)
+		attempt, err = s.updateOnce(attemptCtx, cmd, true)
+	}
 	if err != nil {
 		return nil, err
 	}
-	// The version the row says the aggregate is at. A conflict on commit
-	// heals the row from here (see retryUpdateAfterHeal).
-	rowSeq := entity.GetSequenceNo()
+	entity, behavior := attempt.entity, attempt.behavior
+
+	if err := behavior.AfterUpdate(attemptCtx, entity); err != nil {
+		s.logger.Error(ctx, "behavior AfterUpdate failed", "id", entity.GetID(), "error", err)
+	}
+
+	s.logger.Info(ctx, "resource updated", "id", entity.GetID())
+	return entity, nil
+}
+
+// writeAttempt is one Update or Delete attempt, from the load to the commit.
+type writeAttempt struct {
+	entity   *entities.Resource
+	behavior entities.ResourceBehavior
+	// loadedSeq is the version the row said the aggregate was at when the
+	// attempt loaded it. A conflict on commit heals from here.
+	loadedSeq int
+}
+
+// updateOnce runs one Update attempt: load, access check, BeforeUpdate, schema
+// validation, staging and commit. On a commit conflict it returns the attempt
+// with loadedSeq set, so the caller can heal. restarted marks the one attempt
+// after a heal: a load that finds the resource gone then means the heal applied
+// another request's deletion, and the error says so.
+func (s *resourceService) updateOnce(
+	ctx context.Context, cmd UpdateResourceCommand, restarted bool,
+) (writeAttempt, error) {
+	var attempt writeAttempt
+	entity, err := s.repo.FindByID(ctx, cmd.ID)
+	if err != nil {
+		if restarted && errors.Is(err, repositories.ErrNotFound) {
+			return attempt, deletedByAnotherRequest(cmd.ID, err)
+		}
+		return attempt, err
+	}
+	attempt.entity, attempt.loadedSeq = entity, entity.GetSequenceNo()
 
 	if err := s.checkInstanceAccess(ctx, entity, "modify"); err != nil {
-		return nil, err
+		return attempt, err
 	}
 
 	rt, err := s.typeRepo.FindBySlug(ctx, entity.TypeSlug())
 	if err != nil {
-		return nil, fmt.Errorf("resource type %q not found: %w", entity.TypeSlug(), err)
+		return attempt, fmt.Errorf("resource type %q not found: %w", entity.TypeSlug(), err)
 	}
 
 	behavior := s.behaviorFor(ctx, rt)
+	attempt.behavior = behavior
 
 	data, err := behavior.BeforeUpdate(ctx, entity, cmd.Data, rt)
 	if err != nil {
-		return nil, fmt.Errorf("behavior BeforeUpdate rejected: %w", err)
+		return attempt, fmt.Errorf("behavior BeforeUpdate rejected: %w", err)
 	}
 
 	if err := validateAgainstSchema(rt.Schema(), data); err != nil {
-		return nil, fmt.Errorf("schema validation failed: %w", err)
+		return attempt, fmt.Errorf("schema validation failed: %w", err)
 	}
 
 	refProps := s.referencePropsFor(rt)
@@ -602,34 +648,18 @@ func (s *resourceService) Update(
 	// the stripping variant would just throw away its marshaled output.
 	newRefs, err := ExtractReferenceTriples(data, refProps)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse resource data: %w", err)
+		return attempt, fmt.Errorf("failed to parse resource data: %w", err)
 	}
 
 	graphData, err := BuildResourceGraph(data, refProps, entity.GetID(), rt.Name(), rt.Context())
 	if err != nil {
-		return nil, fmt.Errorf("failed to build resource graph: %w", err)
+		return attempt, fmt.Errorf("failed to build resource graph: %w", err)
 	}
 
-	stage := func(e *entities.Resource) error {
-		return s.stageUpdate(ctx, e, behavior, graphData, refProps, newRefs)
+	if err := s.stageUpdate(ctx, entity, behavior, graphData, refProps, newRefs); err != nil {
+		return attempt, err
 	}
-	if err := stage(entity); err != nil {
-		return nil, err
-	}
-	err = s.commitResource(ctx, entity, "resource update")
-	if errors.Is(err, domain.ErrConcurrencyConflict) {
-		entity, err = s.retryUpdateAfterHeal(ctx, cmd.ID, rowSeq, err, stage)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	if err := behavior.AfterUpdate(ctx, entity); err != nil {
-		s.logger.Error(ctx, "behavior AfterUpdate failed", "id", entity.GetID(), "error", err)
-	}
-
-	s.logger.Info(ctx, "resource updated", "id", entity.GetID())
-	return entity, nil
+	return attempt, s.commitResource(ctx, entity, "resource update")
 }
 
 func (s *resourceService) Delete(
@@ -639,38 +669,17 @@ func (s *resourceService) Delete(
 	if err != nil {
 		return err
 	}
-	entity, err := s.repo.FindByID(ctx, cmd.ID)
-	if err != nil {
-		return err
-	}
-	// The version the row says the aggregate is at; see retryDeleteAfterHeal.
-	rowSeq := entity.GetSequenceNo()
-
-	if err := s.checkInstanceAccess(ctx, entity, "delete"); err != nil {
-		return err
-	}
-
-	rt, rtErr := s.typeRepo.FindBySlug(ctx, entity.TypeSlug())
-	if rtErr != nil {
-		s.logger.Warn(ctx, "resource type not found for delete behavior",
-			"type", entity.TypeSlug(), "error", rtErr)
-	}
-	behavior := s.behaviorFor(ctx, rt)
-
-	if err := behavior.BeforeDelete(ctx, entity); err != nil {
-		return fmt.Errorf("behavior BeforeDelete rejected: %w", err)
-	}
-
-	if err := s.stageDelete(ctx, entity); err != nil {
-		return err
-	}
-	err = s.commitResource(ctx, entity, "resource deletion")
+	attempt, err := s.deleteOnce(ctx, cmd, false)
 	if errors.Is(err, domain.ErrConcurrencyConflict) {
-		entity, err = s.retryDeleteAfterHeal(ctx, cmd.ID, rowSeq, err)
-		if err == nil && entity == nil {
-			// The event store already holds this resource's deletion; the
-			// heal removed the row. The intent is met, and the request that
-			// recorded the deletion ran AfterDelete, so it does not run again.
+		// The row may be stale (wm-9sep4a); see Update and resource_heal.go.
+		if healErr := s.healForRestart(ctx, cmd.ID, attempt.loadedSeq, err); healErr != nil {
+			return healErr
+		}
+		// The one restart; deleteOnce never heals.
+		attempt, err = s.deleteOnce(ctx, cmd, true)
+		if err == nil && attempt.entity == nil {
+			// The heal applied a deletion another request recorded. The intent
+			// is met, and that request ran AfterDelete, so it does not run again.
 			s.logger.Info(ctx, "resource was already deleted", "id", cmd.ID)
 			return nil
 		}
@@ -679,20 +688,56 @@ func (s *resourceService) Delete(
 		return err
 	}
 
-	if err := behavior.AfterDelete(ctx, entity); err != nil {
-		s.logger.Error(ctx, "behavior AfterDelete failed", "id", entity.GetID(), "error", err)
+	if err := attempt.behavior.AfterDelete(ctx, attempt.entity); err != nil {
+		s.logger.Error(ctx, "behavior AfterDelete failed", "id", attempt.entity.GetID(), "error", err)
 	}
 
 	s.logger.Info(ctx, "resource deleted", "id", cmd.ID)
 	return nil
 }
 
+// deleteOnce runs one Delete attempt: load, access check, BeforeDelete, staging
+// and commit. On a commit conflict it returns the attempt with loadedSeq set,
+// so the caller can heal. On the restarted attempt a load that finds the
+// resource gone returns an attempt with no entity and no error: the heal
+// applied another request's deletion.
+func (s *resourceService) deleteOnce(
+	ctx context.Context, cmd DeleteResourceCommand, restarted bool,
+) (writeAttempt, error) {
+	var attempt writeAttempt
+	entity, err := s.repo.FindByID(ctx, cmd.ID)
+	if err != nil {
+		if restarted && errors.Is(err, repositories.ErrNotFound) {
+			return attempt, nil
+		}
+		return attempt, err
+	}
+	attempt.entity, attempt.loadedSeq = entity, entity.GetSequenceNo()
+
+	if err := s.checkInstanceAccess(ctx, entity, "delete"); err != nil {
+		return attempt, err
+	}
+
+	rt, rtErr := s.typeRepo.FindBySlug(ctx, entity.TypeSlug())
+	if rtErr != nil {
+		s.logger.Warn(ctx, "resource type not found for delete behavior",
+			"type", entity.TypeSlug(), "error", rtErr)
+	}
+	behavior := s.behaviorFor(ctx, rt)
+	attempt.behavior = behavior
+
+	if err := behavior.BeforeDelete(ctx, entity); err != nil {
+		return attempt, fmt.Errorf("behavior BeforeDelete rejected: %w", err)
+	}
+
+	if err := s.stageDelete(ctx, entity); err != nil {
+		return attempt, err
+	}
+	return attempt, s.commitResource(ctx, entity, "resource deletion")
+}
+
 // stageUpdate records an update's events on entity: the new data, the triple
-// diff, Resource.Published, and whatever BeforeUpdateCommit adds. It runs once
-// per commit attempt, so a retry after a heal stages the same change on the
-// reloaded entity. BeforeUpdateCommit is part of the attempt on purpose: its
-// contract is to record events into this attempt's unit of work, and those
-// events left with the entity a failed attempt discarded.
+// diff, Resource.Published, and whatever BeforeUpdateCommit adds.
 func (s *resourceService) stageUpdate(
 	ctx context.Context, entity *entities.Resource, behavior entities.ResourceBehavior,
 	graphData json.RawMessage, refProps []ReferencePropertyDef, newRefs []repositories.Triple,

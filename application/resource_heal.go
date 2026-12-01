@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 )
 
@@ -35,144 +34,129 @@ import (
 //
 // On such a conflict the service reprojects that one aggregate — the events
 // after the row's version, through the synchronous projection handlers that
-// `worker reproject` uses — reloads it, and retries the write ONCE. A second
-// conflict is a real concurrent writer and is returned.
+// `worker reproject` uses. What happens next depends on what the heal did:
 //
-// The retry repeats only the load, the staging of events and the commit. The
-// Before hooks that run before staging (BeforeUpdate, BeforeDelete) already ran
-// and are not run again: they may reach other resources (the projection
-// cascade deletes its children in BeforeDelete), and the request asked for
-// their effect once. The update's data is the data BeforeUpdate returned on the
-// first attempt.
+//   - It replayed one or more events: the row was stale. The write is
+//     restarted ONCE from the load — FindByID, the access check, the Before
+//     hooks, staging and the commit — so every hook and guard decides on the
+//     healed state. The first attempt's output is discarded (wm-kj8gvq). The
+//     Before hooks therefore run twice on a healed write and must tolerate it.
+//   - It replayed nothing: the row was already current, so the conflict came
+//     from a real concurrent writer. The conflict is returned, as it was
+//     before the heal existed, and the other writer's change stands
+//     (wm-0xw9lx).
+//   - It failed: the conflict is returned, joined with the cause, and the
+//     write is not restarted.
+//
+// The restart never heals, so a second conflict is returned and there is no
+// third attempt. A restart whose load finds the resource gone reports that
+// another request deleted it: Delete returns nil (the intent is met) and
+// Update returns a not-found error that says so (wm-nlc4dp).
 
 // healWarningMessage is the one warning a heal logs, with the aggregate id, the
 // row's version and the store's version, so drift stays visible and countable.
-const healWarningMessage = "resource row was behind the event store; reprojected the aggregate and retried"
+const healWarningMessage = "resource row was behind the event store; reprojected the aggregate and restarted the write"
+
+// healResult is what healAggregate found and did.
+type healResult struct {
+	// rowSeq is the version the row held when the heal read it, or the
+	// loaded version when the row was gone.
+	rowSeq int
+	// storeSeq is the highest version among the events the heal read.
+	storeSeq int
+	// dispatched counts the events handed to the projection handlers.
+	dispatched int
+	// rowGone reports that the row was already deleted when the heal read it.
+	rowGone bool
+}
 
 // healAggregate brings id's read tables up to the event store. It dispatches
 // every event after the version the row holds NOW through the service's
-// dispatcher, and returns the row's version and the store's version.
+// dispatcher.
 //
 // The row's version is read again here, not taken from the load: a writer that
 // committed and projected between the load and the conflict has already moved
-// the row, and its events need no second pass. loadedSeq is the fallback when
-// the row cannot be read. A row that is gone has nothing to heal — a deletion
-// reached it — and the reload reports that.
+// the row, and its events need no second pass — the heal then dispatches
+// nothing, which is how the caller tells a real concurrent writer from drift.
+//
+// A row that is gone was reached by a deletion. The heal still replays the
+// events after loadedSeq, so a lost deletion's Triple.Deleted events leave no
+// triple behind (wm-iieo9z). It skips Resource.Published there: that handler
+// projects onto the row, and with the row gone it would fail on an update's
+// transaction or bring the row back on a create's.
 //
 // The dispatcher is the one the write path commits through. Its handlers are
 // the synchronous projections (resource types, resources, triples) and the
 // skill registry's dirty flag, which are all replay-idempotent, as the
-// reprojection rail already relies on. The dispatch runs under
-// context.WithoutCancel so a request that ends mid-heal cannot leave the row
-// half healed, which is how it went stale in the first place.
-func (s *resourceService) healAggregate(ctx context.Context, id string, loadedSeq int) (int, int, error) {
-	rowSeq := loadedSeq
-	current, err := s.repo.FindByID(ctx, id)
+// reprojection rail already relies on. Every read and dispatch here runs under
+// context.WithoutCancel (wm-8okxh0): a request that ends mid-heal must neither
+// leave the row half healed — which is how it went stale in the first place —
+// nor report a heal that landed as a failure.
+func (s *resourceService) healAggregate(ctx context.Context, id string, loadedSeq int) (healResult, error) {
+	healCtx := context.WithoutCancel(ctx)
+	res := healResult{rowSeq: loadedSeq}
+	current, err := s.repo.FindByID(healCtx, id)
 	switch {
 	case errors.Is(err, repositories.ErrNotFound):
-		return rowSeq, rowSeq, nil
+		res.rowGone = true
 	case err != nil:
-		return rowSeq, rowSeq, fmt.Errorf("read the resource row: %w", err)
-	case current.GetSequenceNo() > rowSeq:
-		rowSeq = current.GetSequenceNo()
+		res.storeSeq = res.rowSeq
+		return res, fmt.Errorf("read the resource row: %w", err)
+	case current.GetSequenceNo() > res.rowSeq:
+		res.rowSeq = current.GetSequenceNo()
 	}
+	res.storeSeq = res.rowSeq
 
-	envs, err := s.eventStore.GetEventsFromVersion(ctx, id, rowSeq+1)
+	envs, err := s.eventStore.GetEventsFromVersion(healCtx, id, res.rowSeq+1)
 	if err != nil {
-		return rowSeq, rowSeq, fmt.Errorf("read events after version %d: %w", rowSeq, err)
+		return res, fmt.Errorf("read events after version %d: %w", res.rowSeq, err)
 	}
-	storeSeq := rowSeq
-	healCtx := context.WithoutCancel(ctx)
 	for i := range envs {
 		env := envs[i]
-		if env.SequenceNo > storeSeq {
-			storeSeq = env.SequenceNo
+		if env.SequenceNo > res.storeSeq {
+			res.storeSeq = env.SequenceNo
+		}
+		if res.rowGone && env.EventType == "Resource.Published" {
+			continue // projects onto the row, which a deletion removed
 		}
 		typed, handled, convErr := typedForReplay(env)
 		if convErr != nil {
-			return rowSeq, storeSeq, fmt.Errorf("convert %s at version %d: %w", env.EventType, env.SequenceNo, convErr)
+			return res, fmt.Errorf("convert %s at version %d: %w", env.EventType, env.SequenceNo, convErr)
 		}
 		if !handled {
 			continue // no synchronous projection reads this event type
 		}
 		if err := s.dispatcher.Dispatch(healCtx, typed); err != nil {
-			return rowSeq, storeSeq, fmt.Errorf("project %s at version %d: %w", env.EventType, env.SequenceNo, err)
+			return res, fmt.Errorf("project %s at version %d: %w", env.EventType, env.SequenceNo, err)
 		}
+		res.dispatched++
 	}
-	return rowSeq, storeSeq, nil
+	return res, nil
 }
 
-// healAndReload heals id after the conflict a commit returned and loads the
-// resource again. It returns a nil resource and no error when the resource is
-// gone. A heal that fails returns the conflict joined with the cause, so the
-// caller still sees a concurrency conflict.
-func (s *resourceService) healAndReload(
-	ctx context.Context, id string, loadedSeq int, conflict error, action string,
-) (*entities.Resource, error) {
-	rowSeq, storeSeq, err := s.healAggregate(ctx, id, loadedSeq)
+// healForRestart heals id after the conflict a commit returned, and answers
+// whether the write may be restarted. It returns nil only when the heal
+// dispatched events, so the restart sees state the first attempt did not. It
+// returns the conflict itself when the heal dispatched nothing (a real
+// concurrent writer), and the conflict joined with the cause when the heal
+// failed — in every case errors.Is(err, domain.ErrConcurrencyConflict) holds.
+func (s *resourceService) healForRestart(ctx context.Context, id string, loadedSeq int, conflict error) error {
+	res, err := s.healAggregate(ctx, id, loadedSeq)
 	if err != nil {
-		return nil, errors.Join(conflict, fmt.Errorf("heal the stale row of %s: %w", id, err))
+		return errors.Join(conflict, fmt.Errorf("heal the stale row of %s: %w", id, err))
 	}
-	if storeSeq > rowSeq {
-		s.logger.Warn(ctx, healWarningMessage, "id", id, "rowVersion", rowSeq, "storeVersion", storeSeq)
+	if res.dispatched == 0 {
+		return conflict
 	}
-
-	fresh, err := s.repo.FindByID(ctx, id)
-	if errors.Is(err, repositories.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if fresh.Status() == "archived" {
-		return nil, nil
-	}
-	// The heal can change the owner (Resource.AccountAssigned/AccountAdopted),
-	// so access is checked again on what the retry will write.
-	if err := s.checkInstanceAccess(ctx, fresh, action); err != nil {
-		return nil, err
-	}
-	return fresh, nil
+	// Logged before the restart, so a heal that landed is counted even when
+	// the request ends before the restart does.
+	s.logger.Warn(ctx, healWarningMessage, "id", id, "rowVersion", res.rowSeq, "storeVersion", res.storeSeq)
+	return nil
 }
 
-// retryUpdateAfterHeal heals the row and stages and commits the update once
-// more. A resource the heal found deleted cannot take the update, so it is
-// reported as not found.
-func (s *resourceService) retryUpdateAfterHeal(
-	ctx context.Context, id string, loadedSeq int, conflict error,
-	stage func(*entities.Resource) error,
-) (*entities.Resource, error) {
-	fresh, err := s.healAndReload(ctx, id, loadedSeq, conflict, "modify")
-	if err != nil {
-		return nil, err
-	}
-	if fresh == nil {
-		return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
-	}
-	if err := stage(fresh); err != nil {
-		return nil, err
-	}
-	if err := s.commitResource(ctx, fresh, "resource update"); err != nil {
-		return nil, err
-	}
-	return fresh, nil
-}
-
-// retryDeleteAfterHeal heals the row and stages and commits the deletion once
-// more. It returns a nil resource and no error when the heal found the
-// resource already deleted: the intent is met.
-func (s *resourceService) retryDeleteAfterHeal(
-	ctx context.Context, id string, loadedSeq int, conflict error,
-) (*entities.Resource, error) {
-	fresh, err := s.healAndReload(ctx, id, loadedSeq, conflict, "delete")
-	if err != nil || fresh == nil {
-		return nil, err
-	}
-	if err := s.stageDelete(ctx, fresh); err != nil {
-		return nil, err
-	}
-	if err := s.commitResource(ctx, fresh, "resource deletion"); err != nil {
-		return nil, err
-	}
-	return fresh, nil
+// deletedByAnotherRequest is the error a restarted Update returns when the heal
+// applied a deletion: the resource the caller loaded was deleted by a request
+// whose projection had been lost. It is still a not-found error.
+func deletedByAnotherRequest(id string, notFound error) error {
+	return fmt.Errorf("resource %q was deleted by another request: %w", id, notFound)
 }

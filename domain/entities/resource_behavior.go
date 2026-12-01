@@ -37,6 +37,9 @@ type ResourceBehavior interface {
 
 	// BeforeUpdate runs before schema validation on an update. It receives
 	// the existing resource and may transform the incoming data or reject.
+	// An update whose commit hits a stale read row is healed and restarted
+	// once from the load, so BeforeUpdate can run a second time in one
+	// request, on the healed resource; the first run's output is discarded.
 	BeforeUpdate(ctx context.Context, existing *Resource, data json.RawMessage, rt *ResourceType) (json.RawMessage, error)
 
 	// BeforeUpdateCommit runs after entity.Update() but before UoW commit.
@@ -46,6 +49,9 @@ type ResourceBehavior interface {
 	AfterUpdate(ctx context.Context, resource *Resource) error
 
 	// BeforeDelete runs before entity.MarkDeleted(). Return an error to reject.
+	// Like BeforeUpdate, it can run a second time in one request when a stale
+	// read row is healed and the delete restarted, so a cascade it performs
+	// must find nothing left to do on the second run.
 	BeforeDelete(ctx context.Context, resource *Resource) error
 
 	// AfterDelete runs after a successful delete commit.

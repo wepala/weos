@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,6 +29,9 @@ import (
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 
+	"github.com/akeemphilbert/pericarp/pkg/auth"
+	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
+	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"go.uber.org/fx"
 )
@@ -35,7 +39,8 @@ import (
 // These tests cover wm-9sep4a: a resource row whose projection update was lost
 // sits behind the event store, so every later Update or Delete loaded the stale
 // version from the row and failed forever with a concurrency conflict. The
-// service now reprojects that one aggregate and retries once.
+// service now reprojects that one aggregate and, when the heal replayed
+// anything, restarts the write once from the load.
 //
 // The environment is the REAL synchronous projection stack (the narrow
 // ReprojectModule assembly) on a file-backed SQLite database, so the heal runs
@@ -282,9 +287,18 @@ func TestResourceService_DeleteOfALostDeleteSucceedsWithoutASecondDeletion(t *te
 	}
 	storeBefore := env.storeVersion(t)
 
+	counter := &hookCounter{}
 	svc := env.service(env.store, env.dispatcher, nil)
+	svc.behaviors = ResourceBehaviorRegistry{"note": counter}
 	if err := svc.Delete(context.Background(), DeleteResourceCommand{ID: healResourceID}); err != nil {
 		t.Fatalf("retry of a delete already in the store: %v", err)
+	}
+	// BeforeDelete ran on the first attempt; the restart found the resource
+	// gone, so it stopped at the load. AfterDelete belongs to the request that
+	// recorded the deletion and does not run here.
+	if counter.beforeDelete != 1 || counter.afterDelete != 0 {
+		t.Errorf("BeforeDelete ran %d times and AfterDelete %d times, want 1 and 0",
+			counter.beforeDelete, counter.afterDelete)
 	}
 	if _, err := env.repo.FindByID(context.Background(), healResourceID); !errors.Is(err, repositories.ErrNotFound) {
 		t.Fatalf("the row is still there after the heal (err %v)", err)
@@ -297,9 +311,47 @@ func TestResourceService_DeleteOfALostDeleteSucceedsWithoutASecondDeletion(t *te
 	}
 }
 
-// The heal must not run the Before hooks twice: they already ran, and some of
-// them reach other resources (the projection cascade deletes children).
-func TestResourceService_HealDoesNotRerunBeforeHooks(t *testing.T) {
+// A heal that replayed events restarts the whole write from the load
+// (wm-kj8gvq). The Before hooks run again, on the healed state, and the first
+// attempt's output is discarded: a field the lost write changed is not
+// reverted to the value the stale row held.
+func TestResourceService_RestartRerunsBeforeUpdateOnTheHealedState(t *testing.T) {
+	env := newHealTestEnv(t)
+	env.makeRowStale(t, "lost write")
+
+	merge := &titleKeepingBehavior{}
+	svc := env.service(env.store, env.dispatcher, nil)
+	svc.behaviors = ResourceBehaviorRegistry{"note": merge}
+
+	// The patch omits the title, so the behavior fills it from the stored row,
+	// as mini-me's importer behaviors do for omitted fields.
+	if _, err := svc.Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"summary":"edited"}`),
+	}); err != nil {
+		t.Fatalf("Update on a stale row: %v", err)
+	}
+
+	if got, want := merge.seen, []string{"hello", "lost write"}; !equalStrings(got, want) {
+		t.Errorf("BeforeUpdate saw titles %q, want %q (the stale row, then the healed row)", got, want)
+	}
+	if merge.afterUpdate != 1 {
+		t.Errorf("AfterUpdate ran %d times, want 1", merge.afterUpdate)
+	}
+	got, err := env.repo.FindByID(context.Background(), healResourceID)
+	if err != nil {
+		t.Fatalf("read the healed row: %v", err)
+	}
+	if title := rowTitle(t, got.Data()); title != "lost write" {
+		t.Errorf("row title %q, want %q — the restart reverted the healed value (row %s)",
+			title, "lost write", got.Data())
+	}
+	if got.GetSequenceNo() != env.storeVersion(t) {
+		t.Errorf("row version %d, want the store version %d", got.GetSequenceNo(), env.storeVersion(t))
+	}
+}
+
+// BeforeDelete runs again on the restart too, and AfterDelete runs once.
+func TestResourceService_RestartRerunsBeforeDelete(t *testing.T) {
 	env := newHealTestEnv(t)
 	env.makeRowStale(t, "lost write")
 
@@ -307,24 +359,74 @@ func TestResourceService_HealDoesNotRerunBeforeHooks(t *testing.T) {
 	svc := env.service(env.store, env.dispatcher, nil)
 	svc.behaviors = ResourceBehaviorRegistry{"note": counter}
 
-	if _, err := svc.Update(context.Background(), UpdateResourceCommand{
-		ID: healResourceID, Data: json.RawMessage(`{"title":"after heal"}`),
-	}); err != nil {
-		t.Fatalf("Update on a stale row: %v", err)
-	}
-	if counter.beforeUpdate != 1 || counter.afterUpdate != 1 {
-		t.Errorf("BeforeUpdate ran %d times and AfterUpdate %d times, want 1 and 1",
-			counter.beforeUpdate, counter.afterUpdate)
-	}
-
-	env.makeRowStale(t, "lost again")
 	if err := svc.Delete(context.Background(), DeleteResourceCommand{ID: healResourceID}); err != nil {
 		t.Fatalf("Delete on a stale row: %v", err)
 	}
-	if counter.beforeDelete != 1 || counter.afterDelete != 1 {
-		t.Errorf("BeforeDelete ran %d times and AfterDelete %d times, want 1 and 1",
+	if counter.beforeDelete != 2 || counter.afterDelete != 1 {
+		t.Errorf("BeforeDelete ran %d times and AfterDelete %d times, want 2 and 1",
 			counter.beforeDelete, counter.afterDelete)
 	}
+	if n := countEvents(t, env.store, "Resource.Deleted"); n != 1 {
+		t.Errorf("Resource.Deleted events %d, want 1", n)
+	}
+}
+
+// titleKeepingBehavior fills an omitted title from the stored row and records
+// the stored title each BeforeUpdate saw.
+type titleKeepingBehavior struct {
+	entities.DefaultBehavior
+	seen        []string
+	afterUpdate int
+}
+
+func (b *titleKeepingBehavior) BeforeUpdate(
+	_ context.Context, existing *entities.Resource, data json.RawMessage, _ *entities.ResourceType,
+) (json.RawMessage, error) {
+	stored := storedTitle(existing.Data())
+	b.seen = append(b.seen, stored)
+	var patch map[string]any
+	if err := json.Unmarshal(data, &patch); err != nil {
+		return nil, err
+	}
+	if _, ok := patch["title"]; !ok {
+		patch["title"] = stored
+	}
+	return json.Marshal(patch)
+}
+
+func (b *titleKeepingBehavior) AfterUpdate(context.Context, *entities.Resource) error {
+	b.afterUpdate++
+	return nil
+}
+
+// storedTitle reads the resource node's title from a stored JSON-LD document,
+// or "" when there is none.
+func storedTitle(data json.RawMessage) string {
+	var doc struct {
+		Graph []map[string]any `json:"@graph"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ""
+	}
+	for _, node := range doc.Graph {
+		if node["@id"] == healResourceID {
+			title, _ := node["title"].(string)
+			return title
+		}
+	}
+	return ""
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type hookCounter struct {
@@ -354,13 +456,14 @@ func (h *hookCounter) AfterDelete(context.Context, *entities.Resource) error {
 	return nil
 }
 
-// racingStore lets a second, well-behaved writer commit an update of the same
-// resource just before each of our appends — a real concurrent writer, not a
-// stale row. Every attempt therefore conflicts, and the service must give up
-// after its one retry and return the conflict.
+// racingStore runs race just before the appends of healResourceID it is told
+// to race (by 1-based append number; nil races every append). A race is a
+// second writer, or anything else that changes the world between the load and
+// the commit.
 type racingStore struct {
 	domain.EventStore
 	race    func()
+	raceOn  map[int]bool
 	appends int
 }
 
@@ -369,16 +472,20 @@ func (s *racingStore) Append(
 ) error {
 	if aggregateID == healResourceID {
 		s.appends++
-		s.race()
+		if s.raceOn == nil || s.raceOn[s.appends] {
+			s.race()
+		}
 	}
 	return s.EventStore.Append(ctx, aggregateID, expectedVersion, events...)
 }
 
-func TestResourceService_ASecondConflictIsReturned(t *testing.T) {
-	cases := []struct {
-		name string
-		call func(svc *resourceService) error
-	}{
+type writeCase struct {
+	name string
+	call func(svc *resourceService) error
+}
+
+func healWriteCases() []writeCase {
+	return []writeCase{
 		{"update", func(svc *resourceService) error {
 			_, err := svc.Update(context.Background(), UpdateResourceCommand{
 				ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
@@ -389,15 +496,63 @@ func TestResourceService_ASecondConflictIsReturned(t *testing.T) {
 			return svc.Delete(context.Background(), DeleteResourceCommand{ID: healResourceID})
 		}},
 	}
-	for _, tc := range cases {
+}
+
+// A real concurrent writer that commits (and projects) between our load and
+// our FIRST append is not drift: the heal finds nothing to replay, so the
+// conflict is returned with no restart, and the other writer's change stands
+// (wm-0xw9lx).
+func TestResourceService_AConcurrentWriterOnTheFirstAppendGetsTheConflict(t *testing.T) {
+	for _, tc := range healWriteCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newHealTestEnv(t)
 			other := env.service(env.store, env.dispatcher, nil)
-			n := 0
-			store := &racingStore{EventStore: env.store, race: func() {
-				n++
+			store := &racingStore{EventStore: env.store, raceOn: map[int]bool{1: true}, race: func() {
 				if _, err := other.Update(context.Background(), UpdateResourceCommand{
-					ID: healResourceID, Data: json.RawMessage(fmt.Sprintf(`{"title":"theirs %d"}`, n)),
+					ID: healResourceID, Data: json.RawMessage(`{"title":"theirs"}`),
+				}); err != nil {
+					t.Errorf("the concurrent writer failed: %v", err)
+				}
+			}}
+			logger := &warnLogger{}
+
+			err := tc.call(env.service(store, env.dispatcher, logger))
+			if !errors.Is(err, domain.ErrConcurrencyConflict) {
+				t.Fatalf("err %v, want a concurrency conflict", err)
+			}
+			if store.appends != 1 {
+				t.Errorf("appends %d, want 1 (no restart for a real concurrent writer)", store.appends)
+			}
+			got, err := env.repo.FindByID(context.Background(), healResourceID)
+			if err != nil {
+				t.Fatalf("the other writer's resource is gone: %v", err)
+			}
+			if title := rowTitle(t, got.Data()); title != "theirs" {
+				t.Errorf("row title %q, want the other writer's %q", title, "theirs")
+			}
+			if n := countEvents(t, env.store, "Resource.Deleted"); n != 0 {
+				t.Errorf("Resource.Deleted events %d, want 0", n)
+			}
+			if n := len(logger.healWarnings()); n != 0 {
+				t.Errorf("heal warnings %d, want 0 — nothing was stale", n)
+			}
+		})
+	}
+}
+
+// A heal that replayed events restarts the write once. A writer that lands
+// between that restart's load and its commit is a real concurrent writer: the
+// second conflict is returned, there is no third attempt, and the other
+// writer's change stands.
+func TestResourceService_ASecondConflictIsReturned(t *testing.T) {
+	for _, tc := range healWriteCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHealTestEnv(t)
+			env.makeRowStale(t, "lost write")
+			other := env.service(env.store, env.dispatcher, nil)
+			store := &racingStore{EventStore: env.store, raceOn: map[int]bool{2: true}, race: func() {
+				if _, err := other.Update(context.Background(), UpdateResourceCommand{
+					ID: healResourceID, Data: json.RawMessage(`{"title":"theirs"}`),
 				}); err != nil {
 					t.Errorf("the concurrent writer failed: %v", err)
 				}
@@ -408,9 +563,296 @@ func TestResourceService_ASecondConflictIsReturned(t *testing.T) {
 				t.Fatalf("err %v, want a concurrency conflict", err)
 			}
 			if store.appends != 2 {
-				t.Errorf("appends %d, want 2 (the attempt and one retry)", store.appends)
+				t.Errorf("appends %d, want 2 (the attempt and one restart)", store.appends)
+			}
+			got, err := env.repo.FindByID(context.Background(), healResourceID)
+			if err != nil {
+				t.Fatalf("the other writer's resource is gone: %v", err)
+			}
+			if title := rowTitle(t, got.Data()); title != "theirs" {
+				t.Errorf("row title %q, want the other writer's %q", title, "theirs")
 			}
 		})
+	}
+}
+
+// failingReadStore fails every read of events after the first append, so the
+// heal cannot read what it has to replay.
+type failingReadStore struct {
+	racingStore
+}
+
+func (s *failingReadStore) GetEventsFromVersion(
+	ctx context.Context, aggregateID string, fromVersion int,
+) ([]domain.EventEnvelope[any], error) {
+	if s.appends > 0 {
+		return nil, errors.New("the event store is unavailable")
+	}
+	return s.EventStore.GetEventsFromVersion(ctx, aggregateID, fromVersion)
+}
+
+// A heal that fails keeps the conflict visible to errors.Is and does not
+// restart the write (wm-l9nt6e).
+func TestResourceService_AFailedHealReturnsTheConflictWithoutARestart(t *testing.T) {
+	failures := []struct {
+		name  string
+		setup func(env *healTestEnv) (domain.EventStore, *domain.EventDispatcher, *int)
+	}{
+		{"a projection handler fails", func(env *healTestEnv) (domain.EventStore, *domain.EventDispatcher, *int) {
+			d := domain.NewEventDispatcher()
+			if err := domain.Subscribe(d, "Resource.Published",
+				func(context.Context, domain.EventEnvelope[entities.ResourcePublished]) error {
+					return errors.New("the projection table is locked")
+				}); err != nil {
+				t.Fatalf("subscribe the failing handler: %v", err)
+			}
+			store := &racingStore{EventStore: env.store, raceOn: map[int]bool{}, race: func() {}}
+			return store, d, &store.appends
+		}},
+		{"the event store read fails", func(env *healTestEnv) (domain.EventStore, *domain.EventDispatcher, *int) {
+			store := &failingReadStore{racingStore{EventStore: env.store, raceOn: map[int]bool{}, race: func() {}}}
+			return store, env.dispatcher, &store.appends
+		}},
+	}
+	for _, f := range failures {
+		for _, tc := range healWriteCases() {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				env := newHealTestEnv(t)
+				env.makeRowStale(t, "lost write")
+				rowBefore := env.rowVersion(t)
+				store, dispatcher, appends := f.setup(env)
+
+				err := tc.call(env.service(store, dispatcher, nil))
+				if !errors.Is(err, domain.ErrConcurrencyConflict) {
+					t.Fatalf("err %v, want a concurrency conflict", err)
+				}
+				if !strings.Contains(err.Error(), "heal the stale row") {
+					t.Errorf("err %q does not say the heal failed", err)
+				}
+				if *appends != 1 {
+					t.Errorf("appends %d, want 1 (no restart after a failed heal)", *appends)
+				}
+				if v := env.rowVersion(t); v != rowBefore {
+					t.Errorf("row version %d, want it unchanged at %d", v, rowBefore)
+				}
+			})
+		}
+	}
+}
+
+// An Update whose heal applies a deletion another request recorded reports
+// not found, says why, and records nothing (wm-nlc4dp, wm-l9nt6e).
+func TestResourceService_UpdateAfterALostDeleteSaysItWasDeleted(t *testing.T) {
+	env := newHealTestEnv(t)
+	lost := env.service(env.store, nil, nil)
+	if err := lost.Delete(context.Background(), DeleteResourceCommand{ID: healResourceID}); err != nil {
+		t.Fatalf("commit the delete whose projection is lost: %v", err)
+	}
+	storeBefore := env.storeVersion(t)
+
+	counter := &hookCounter{}
+	svc := env.service(env.store, env.dispatcher, nil)
+	svc.behaviors = ResourceBehaviorRegistry{"note": counter}
+	_, err := svc.Update(context.Background(), UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
+	})
+	if !errors.Is(err, repositories.ErrNotFound) {
+		t.Fatalf("err %v, want not found", err)
+	}
+	if !strings.Contains(err.Error(), "deleted by another request") {
+		t.Errorf("err %q does not say another request deleted the resource", err)
+	}
+	if v := env.storeVersion(t); v != storeBefore {
+		t.Errorf("store version %d, want %d — the update recorded events on a deleted resource", v, storeBefore)
+	}
+	if counter.afterUpdate != 0 {
+		t.Errorf("AfterUpdate ran %d times, want 0", counter.afterUpdate)
+	}
+}
+
+// The heal can move the resource to another account (a lost
+// Resource.AccountAdopted). The restart checks access on the healed owner, so
+// a caller who could write the stale row is refused (wm-l9nt6e).
+func TestResourceService_RestartChecksAccessOnTheHealedOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(ctx context.Context, svc *resourceService) error
+	}{
+		{"update", func(ctx context.Context, svc *resourceService) error {
+			_, err := svc.Update(ctx, UpdateResourceCommand{
+				ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
+			})
+			return err
+		}},
+		{"delete", func(ctx context.Context, svc *resourceService) error {
+			return svc.Delete(ctx, DeleteResourceCommand{ID: healResourceID})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHealTestEnv(t)
+			ctx := context.Background()
+
+			// Projected: the resource belongs to acct-a.
+			owned, err := env.repo.FindByID(ctx, healResourceID)
+			if err != nil {
+				t.Fatalf("load the resource: %v", err)
+			}
+			if err := owned.AssignAccount("acct-a"); err != nil {
+				t.Fatalf("assign acct-a: %v", err)
+			}
+			commitWith(t, env.store, env.dispatcher, owned)
+
+			// Lost: the resource moved to acct-b, and the row never heard.
+			moved, err := env.repo.FindByID(ctx, healResourceID)
+			if err != nil {
+				t.Fatalf("reload the resource: %v", err)
+			}
+			if err := moved.AdoptAccount("acct-a", "acct-b"); err != nil {
+				t.Fatalf("move to acct-b: %v", err)
+			}
+			commitWith(t, env.store, domain.NewEventDispatcher(), moved)
+			storeBefore := env.storeVersion(t)
+
+			svc := env.service(env.store, env.dispatcher, nil)
+			svc.accountRepo = memberRoles{roles: map[string]string{"acct-a|urn:agent:admin-a": "admin"}}
+			svc.permRepo = noPermissions{}
+			callerCtx := auth.ContextWithAgent(ctx, &auth.Identity{
+				AgentID: "urn:agent:admin-a", ActiveAccountID: "acct-a",
+			})
+
+			err = tc.call(callerCtx, svc)
+			if !errors.Is(err, entities.ErrAccessDenied) {
+				t.Fatalf("err %v, want access denied on the healed owner", err)
+			}
+			got, err := env.repo.FindByID(ctx, healResourceID)
+			if err != nil {
+				t.Fatalf("the resource is gone: %v", err)
+			}
+			if got.AccountID() != "acct-b" {
+				t.Errorf("row owner %q, want the healed owner acct-b", got.AccountID())
+			}
+			if v := env.storeVersion(t); v != storeBefore {
+				t.Errorf("store version %d, want %d — a refused write recorded events", v, storeBefore)
+			}
+		})
+	}
+}
+
+func commitWith(t *testing.T, store domain.EventStore, d *domain.EventDispatcher, r *entities.Resource) {
+	t.Helper()
+	uow := esapp.NewSimpleUnitOfWork(store, d)
+	if err := uow.Track(r); err != nil {
+		t.Fatalf("track the resource: %v", err)
+	}
+	if err := uow.Commit(context.Background()); err != nil {
+		t.Fatalf("commit the resource: %v", err)
+	}
+}
+
+// memberRoles answers FindMemberRole from "account|agent" keys. The embedded
+// interface is nil: any other method is unused here and panics if called.
+type memberRoles struct {
+	authrepos.AccountRepository
+	roles map[string]string
+}
+
+func (m memberRoles) FindMemberRole(_ context.Context, accountID, agentID string) (string, error) {
+	return m.roles[accountID+"|"+agentID], nil
+}
+
+// noPermissions grants nothing. The embedded interface is nil: any other
+// method is unused here and panics if called.
+type noPermissions struct {
+	repositories.ResourcePermissionRepository
+}
+
+func (noPermissions) HasPermission(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}
+
+// When the row is already gone at heal time (the deletion reached the row and
+// its triple events were lost), the heal still replays the deletion's
+// Triple.Deleted events, so no triple of a deleted resource is left behind
+// (wm-iieo9z).
+func TestResourceService_HealOfAGoneRowStillRemovesItsTriples(t *testing.T) {
+	env := newHealTestEnv(t)
+	ctx := context.Background()
+	if triples, err := env.tripleRepo.FindBySubject(ctx, healResourceID); err != nil || len(triples) == 0 {
+		t.Fatalf("setup: the seeded resource should have a triple (got %d, err %v)", len(triples), err)
+	}
+	lost := env.service(env.store, nil, nil)
+	if err := lost.Delete(ctx, DeleteResourceCommand{ID: healResourceID}); err != nil {
+		t.Fatalf("commit the delete whose projection is lost: %v", err)
+	}
+
+	// Between our load and our commit, the deletion reaches the row but not
+	// the triples.
+	store := &racingStore{EventStore: env.store, raceOn: map[int]bool{1: true}, race: func() {
+		if err := env.repo.Delete(ctx, healResourceID); err != nil {
+			t.Errorf("remove the row: %v", err)
+		}
+	}}
+	counter := &hookCounter{}
+	svc := env.service(store, env.dispatcher, nil)
+	svc.behaviors = ResourceBehaviorRegistry{"note": counter}
+	if err := svc.Delete(ctx, DeleteResourceCommand{ID: healResourceID}); err != nil {
+		t.Fatalf("Delete of a resource already deleted: %v", err)
+	}
+
+	triples, err := env.tripleRepo.FindBySubject(ctx, healResourceID)
+	if err != nil {
+		t.Fatalf("read the triples: %v", err)
+	}
+	if len(triples) != 0 {
+		t.Errorf("triples of the deleted resource %v, want none", triples)
+	}
+	if _, err := env.repo.FindByID(ctx, healResourceID); !errors.Is(err, repositories.ErrNotFound) {
+		t.Errorf("the row came back after the heal (err %v)", err)
+	}
+	if n := countEvents(t, env.store, "Resource.Deleted"); n != 1 {
+		t.Errorf("Resource.Deleted events %d, want 1", n)
+	}
+	if counter.afterDelete != 0 {
+		t.Errorf("AfterDelete ran %d times, want 0 — the deletion was another request's", counter.afterDelete)
+	}
+}
+
+// cancelAfterAppendStore cancels the request's context as soon as the first
+// append of healResourceID returns, as a gateway timeout would.
+type cancelAfterAppendStore struct {
+	domain.EventStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterAppendStore) Append(
+	ctx context.Context, aggregateID string, expectedVersion int, events ...domain.EventEnvelope[any],
+) error {
+	err := s.EventStore.Append(ctx, aggregateID, expectedVersion, events...)
+	if aggregateID == healResourceID {
+		s.cancel()
+	}
+	return err
+}
+
+// A request that ends while the heal runs still heals the row: every read and
+// dispatch of the heal runs under context.WithoutCancel (wm-8okxh0).
+func TestResourceService_HealFinishesWhenTheRequestEnds(t *testing.T) {
+	env := newHealTestEnv(t)
+	env.makeRowStale(t, "lost write")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := &warnLogger{}
+	svc := env.service(&cancelAfterAppendStore{EventStore: env.store, cancel: cancel}, env.dispatcher, logger)
+	_, _ = svc.Update(ctx, UpdateResourceCommand{
+		ID: healResourceID, Data: json.RawMessage(`{"title":"mine"}`),
+	})
+
+	if row, store := env.rowVersion(t), env.storeVersion(t); row != store {
+		t.Errorf("row version %d, store version %d — the ended request left the row stale", row, store)
+	}
+	if n := len(logger.healWarnings()); n != 1 {
+		t.Errorf("heal warnings %d, want 1", n)
 	}
 }
 
