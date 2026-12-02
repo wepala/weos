@@ -402,3 +402,70 @@ func TestLoadFromEnvironment_NetSuiteScopes_WhitespaceOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchTimeout(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  time.Duration
+		want time.Duration
+	}{
+		"set":                                  {12 * time.Second, 12 * time.Second},
+		"unset is the default":                 {0, DefaultEventDispatchTimeout},
+		"DispatchTimeoutDisabled turns it off": {DispatchTimeoutDisabled, 0},
+		"any negative turns it off":            {-5 * time.Second, 0},
+	} {
+		cfg := Config{EventDispatchTimeout: c.set}
+		if got := cfg.DispatchTimeout(); got != c.want {
+			t.Errorf("%s: DispatchTimeout() = %s, want %s", name, got, c.want)
+		}
+	}
+	if got := Default().DispatchTimeout(); got != 5*time.Minute {
+		t.Errorf("Default().DispatchTimeout() = %s, want 5m0s", got)
+	}
+}
+
+func TestLoadFromEnvironment_EventDispatchTimeout(t *testing.T) {
+	cases := []struct {
+		value   string
+		want    time.Duration
+		ignored string // the value LoadFromEnvironment reports it ignored
+	}{
+		{"45", 45 * time.Second, ""},
+		{" 45 ", 45 * time.Second, ""},
+		{"0", 0, ""}, // turned off
+		{"-5", DefaultEventDispatchTimeout, "-5"},
+		{"30s", DefaultEventDispatchTimeout, "30s"}, // not a number of seconds
+		{"5m", DefaultEventDispatchTimeout, "5m"},
+		{"lots", DefaultEventDispatchTimeout, "lots"},
+		// The largest whole number of seconds a time.Duration holds is
+		// math.MaxInt64 / 1e9 = 9223372036. One more overflows the multiply to
+		// a negative Duration, which DispatchTimeout reads as "no bound": a
+		// value that large must be ignored and warned about, not turn the
+		// bound off without a word.
+		{"9223372036", 9223372036 * time.Second, ""},
+		{"9223372037", DefaultEventDispatchTimeout, "9223372037"},
+		{"18446744073", DefaultEventDispatchTimeout, "18446744073"},
+	}
+	for _, c := range cases {
+		t.Run(c.value, func(t *testing.T) {
+			t.Setenv("EVENT_DISPATCH_TIMEOUT_SECONDS", c.value)
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if got := cfg.DispatchTimeout(); got != c.want {
+				t.Errorf("EVENT_DISPATCH_TIMEOUT_SECONDS=%q: DispatchTimeout() = %s, want %s", c.value, got, c.want)
+			}
+			if cfg.EventDispatchTimeoutIgnored != c.ignored {
+				t.Errorf("EVENT_DISPATCH_TIMEOUT_SECONDS=%q: EventDispatchTimeoutIgnored = %q, want %q",
+					c.value, cfg.EventDispatchTimeoutIgnored, c.ignored)
+			}
+		})
+	}
+}
+
+func TestLoadFromEnvironment_EventDispatchTimeoutZeroSetsTheSentinel(t *testing.T) {
+	t.Setenv("EVENT_DISPATCH_TIMEOUT_SECONDS", "0")
+	cfg := Default()
+	cfg.LoadFromEnvironment()
+	if cfg.EventDispatchTimeout != DispatchTimeoutDisabled {
+		t.Errorf("EVENT_DISPATCH_TIMEOUT_SECONDS=0 stored %s, want DispatchTimeoutDisabled", cfg.EventDispatchTimeout)
+	}
+}

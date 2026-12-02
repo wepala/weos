@@ -18,6 +18,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -245,6 +246,36 @@ type Config struct {
 
 	// Features tunes feature-flag resolution (epic #480).
 	Features FeaturesConfig
+
+	// EventDispatchTimeout (EVENT_DISPATCH_TIMEOUT_SECONDS) bounds the
+	// synchronous projection of each committed event. Once a commit has stored
+	// its events, pericarp dispatches them to the read-model handlers detached
+	// from the request — a client that hangs up must not leave the read model
+	// behind the store — so this is the only bound on a handler that waits:
+	// on SQLite, a projection write queued behind the one writer, or held up
+	// by busy_timeout. The bound works through the handler's context, so it
+	// cuts off only a handler that honors its ctx. A handler cut off by it is
+	// logged at error level with the event and is not retried. A row it left
+	// missing (a cut-off Created) stays missing until `worker reproject` runs
+	// with the server stopped; a row it left stale is also repaired by the
+	// next write to it where the stale-row heal is present.
+	//
+	// Zero means the default, DefaultEventDispatchTimeout, so a Config built
+	// without Default() is still bounded. DispatchTimeoutDisabled (or any
+	// other negative value) turns the bound off; EVENT_DISPATCH_TIMEOUT_SECONDS=0
+	// sets that. So a Go caller that wants no bound sets
+	// DispatchTimeoutDisabled, never 0. Read it through DispatchTimeout, which
+	// resolves both.
+	EventDispatchTimeout time.Duration
+
+	// EventDispatchTimeoutIgnored holds an EVENT_DISPATCH_TIMEOUT_SECONDS
+	// value that LoadFromEnvironment ignored because it is not a whole number
+	// of seconds (for example "30s" or "-5"), or is more seconds than a
+	// time.Duration holds (above 9223372036); EventDispatchTimeout kept its
+	// value. Empty when nothing was ignored. Kept on the config because
+	// LoadFromEnvironment has no logger and cannot return an error;
+	// application.InstallDispatchDefaults logs it as one warning.
+	EventDispatchTimeoutIgnored string
 
 	// InstanceAdminAccountID (INSTANCE_ADMIN_ACCOUNT) names the account whose
 	// owners and admins, acting in it, may change what every account on the
@@ -631,6 +662,46 @@ func Default() Config {
 			CacheMaxAge:   15 * time.Minute,
 			NotifyChannel: "weos_feature_cache",
 		},
+		EventDispatchTimeout: DefaultEventDispatchTimeout,
+	}
+}
+
+// DefaultEventDispatchTimeout is the bound on one committed event's
+// synchronous projection when EVENT_DISPATCH_TIMEOUT_SECONDS is not set.
+//
+// The bound exists to free a handler that is truly hung — a lock that is never
+// released — so its request and goroutine are not held for ever. It is not
+// meant to bound a healthy wait, and no value can: on SQLite the in-process
+// write gate only warns after 10s and then waits as long as the queue holds
+// the writer. A healthy projection can queue behind a subscriber batch that
+// holds the writer across an LLM call (wm-hgjrgp, the fix for that wait), and
+// a cut-off there leaves a write that was saved missing from reads, which is
+// worse than a slow request. So the default is a generous 5 minutes: far past
+// any healthy wait seen, still finite. The knowledge graph is not on this
+// path: graph sync runs as a background subscriber, not a synchronous handler.
+const DefaultEventDispatchTimeout = 5 * time.Minute
+
+// maxDispatchTimeoutSeconds is the largest EVENT_DISPATCH_TIMEOUT_SECONDS a
+// time.Duration can hold (about 292 years). One more second overflows to a
+// negative Duration, which DispatchTimeout would read as no bound at all.
+const maxDispatchTimeoutSeconds = int64(math.MaxInt64 / int64(time.Second))
+
+// DispatchTimeoutDisabled, set as Config.EventDispatchTimeout, turns the bound
+// on each event's synchronous projection off. A Go caller uses it instead of
+// 0, which means the default. EVENT_DISPATCH_TIMEOUT_SECONDS=0 stores it.
+const DispatchTimeoutDisabled time.Duration = -1
+
+// DispatchTimeout returns the bound to put on each committed event's
+// synchronous projection: EventDispatchTimeout when it is positive, the
+// default when it is zero, and zero — no bound — when it is negative.
+func (c Config) DispatchTimeout() time.Duration {
+	switch {
+	case c.EventDispatchTimeout > 0:
+		return c.EventDispatchTimeout
+	case c.EventDispatchTimeout == 0:
+		return DefaultEventDispatchTimeout
+	default:
+		return 0
 	}
 }
 
@@ -662,6 +733,25 @@ func (c *Config) LoadFromEnvironment() {
 	if v := os.Getenv("PASSWORD_AUTH_ENABLED"); v != "" {
 		if enabled, err := strconv.ParseBool(v); err == nil {
 			c.PasswordAuthEnabled = enabled
+		}
+	}
+
+	// A positive number of seconds sets the bound; 0 turns it off. Anything
+	// else is ignored and keeps the current value, the same rule the WORKER_*
+	// tunables follow: a typo must not unbound a write path. Unlike them, the
+	// ignored value is recorded, so boot can warn that "5m" did not take. A
+	// count of seconds past maxDispatchTimeoutSeconds is ignored the same way:
+	// the multiply would overflow to a negative Duration, which reads as "off".
+	if v := os.Getenv("EVENT_DISPATCH_TIMEOUT_SECONDS"); v != "" {
+		c.EventDispatchTimeoutIgnored = ""
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		switch {
+		case err != nil || n < 0 || int64(n) > maxDispatchTimeoutSeconds:
+			c.EventDispatchTimeoutIgnored = v
+		case n > 0:
+			c.EventDispatchTimeout = time.Duration(n) * time.Second
+		default:
+			c.EventDispatchTimeout = DispatchTimeoutDisabled
 		}
 	}
 

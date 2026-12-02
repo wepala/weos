@@ -649,7 +649,7 @@ func reconcileTestService(
 }
 
 // TestReconcilePresetSchemas_FailsWhenColumnDoesNotLand is the guard against
-// announcing success over a silent failure. SimpleUnitOfWork.Commit discards
+// announcing success over a silent failure. SimpleUnitOfWork.Commit only logs
 // dispatch errors, so Update returns nil even when EnsureTable failed and the
 // column was never added — reporting that type as reconciled would claim the
 // #379 bug is fixed for a type still dropping writes.
