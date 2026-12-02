@@ -134,6 +134,9 @@ type ReprojectResult struct {
 // still tallied exactly once because the passes' accept filters partition the
 // feed, so only one pass ever reaches it.
 func Reproject(ctx context.Context, rt ReprojectRuntime, opts ReprojectOptions) (ReprojectResult, error) {
+	// A rebuild re-derives rows that may already be at their final version,
+	// so the live late-event guard must not hold it back (see rowIsAhead).
+	ctx = withProjectionRebuild(ctx)
 	batch := opts.BatchSize
 	if batch <= 0 {
 		batch = 500

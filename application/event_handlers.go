@@ -455,9 +455,12 @@ func handleResourcePublished(
 		// re-runs this handler over history): if the canonical row already
 		// exists, converge through the Update path — its projection writes
 		// upsert — instead of failing Save's plain inserts.
-		_, findErr := repo.FindByID(ctx, env.AggregateID)
+		current, findErr := repo.FindByID(ctx, env.AggregateID)
 		switch {
 		case findErr == nil:
+			if rowIsAhead(ctx, logger, current, state.MaxSeq) {
+				return nil
+			}
 			return repo.Update(ctx, entity)
 		case errors.Is(findErr, repositories.ErrNotFound):
 			return repo.Save(ctx, entity)
@@ -471,6 +474,9 @@ func handleResourcePublished(
 	if err != nil {
 		return fmt.Errorf("projection read failed: %w", err)
 	}
+	if rowIsAhead(ctx, logger, existing, state.MaxSeq) {
+		return nil
+	}
 	if err := existing.Restore(
 		env.AggregateID, existing.TypeSlug(), existing.Status(),
 		state.Data, existing.CreatedBy(), existing.AccountID(),
@@ -483,6 +489,48 @@ func handleResourcePublished(
 	// Reverse-reference display-value propagation runs asynchronously in the
 	// "display-values" subscriber group (see peripheral_groups.go).
 	return repo.Update(ctx, existing)
+}
+
+// rowIsAhead reports that the row already holds a version past maxSeq, the
+// last version of the transaction a Resource.Published event projects, and
+// logs the skip. Projecting it would put the row back to an older state.
+//
+// Events for one aggregate can reach this handler out of order once a stale
+// row is healed (wm-9sep4a): two heals of one aggregate can overlap, and a live
+// writer's projection can run after a heal already projected past it. The
+// check keeps the row forward-only against those late events. It is a read
+// before the write, not a conditional write, so it narrows the race rather
+// than closing it.
+//
+// It is a guard for the LIVE path only. A rebuild (withProjectionRebuild, set
+// by Reproject) replays the whole history in order over rows that may already
+// be at their final version, and must re-derive every column from it: a row
+// whose last event is not a Published (a Resource.AccountAdopted, say) is past
+// every Published, so the guard would skip them all and leave a column a
+// schema change added empty (wm-9sep4a review).
+func rowIsAhead(ctx context.Context, logger entities.Logger, row *entities.Resource, maxSeq int) bool {
+	if isProjectionRebuild(ctx) || row.GetSequenceNo() <= maxSeq {
+		return false
+	}
+	logger.Info(ctx, "skipping Resource.Published: the row is already at a later version",
+		"id", row.GetID(), "rowVersion", row.GetSequenceNo(), "eventVersion", maxSeq)
+	return true
+}
+
+// projectionRebuildKey marks a context whose dispatches are an offline,
+// in-order rebuild of the read models rather than live projections.
+type projectionRebuildKey struct{}
+
+// withProjectionRebuild marks ctx as an offline rebuild, which turns off the
+// live late-event guard (rowIsAhead).
+func withProjectionRebuild(ctx context.Context) context.Context {
+	return context.WithValue(ctx, projectionRebuildKey{}, true)
+}
+
+// isProjectionRebuild reports whether ctx was marked by withProjectionRebuild.
+func isProjectionRebuild(ctx context.Context) bool {
+	v, _ := ctx.Value(projectionRebuildKey{}).(bool)
+	return v
 }
 
 // marshalField re-marshals a deserialized JSON value back to json.RawMessage.
