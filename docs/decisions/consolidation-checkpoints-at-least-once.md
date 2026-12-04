@@ -67,8 +67,8 @@ Copied from decision point 4 of the approved design record.
    replay can attach one. So instead of atomic, an episode is made resumable:
    - The model's answer becomes a plan, recorded in a small journal
      (`repositories.ConsolidationJournal`, table `consolidation_pending_episodes`) just before the
-     first write and removed just after the last. A retry or a replay that finds a plan finishes it
-     from the journal, **without a second model call**.
+     first write. A retry or a replay that finds a plan finishes it from the journal, **without a
+     second model call**.
    - Each planned fact is marked written on the recorded plan as soon as its write returns
      (`ConsolidationJournal.Advance`), and a resumed plan skips a marked fact without reading the read
      model, which can lag a committed write (a projection dispatch failure does not fail the commit).
@@ -82,12 +82,24 @@ Copied from decision point 4 of the approved design record.
      consolidated it meanwhile (a second process on the same file, which the at-least-once batch does
      not exclude), this answer is discarded. The journal's insert-if-absent makes two writers of one
      episode follow one plan.
-   - An episode whose facts exist and whose plan is gone is complete; a replay skips it without a model
-     call.
+   - After the last write the plan's text is dropped and the row stays as a **completion marker**
+     (`ConsolidationJournal.Complete`), carrying the episode's feed position. A replay that finds the
+     marker skips the episode without a model call and without reading the read model — so an episode
+     whose facts committed but whose projection did not land is not written again when the checkpoint
+     advance after it fails or the process stops. The marker is removed (`ConsolidationJournal.Collect`)
+     once the group's checkpoint is durably at or past its position: each completed episode collects
+     the markers the last committed checkpoint has passed, never its own, whose batch has not
+     committed yet. After that, an episode whose facts exist is complete (`prov:wasDerivedFrom`) and a
+     replay skips it without a model call.
+   - When the context carries a subscriber batch transaction — on Postgres, where the group keeps the
+     batch store — every journal call joins it (`subscriptions.TxFromContext`, as
+     `ResourceRepository.writeDB` does). A failed attempt's savepoint rollback then undoes its plan and
+     its marks with its fact writes, so the retry never skips a fact whose write was rolled back.
 
    The journal is subscriber bookkeeping, like the checkpoint and parked-event tables, not entity state
-   (Article I): the facts themselves go through the resource service. Its rows hold statements
-   distilled from a person's notes, so account erasure deletes them with the account's resources.
+   (Article I): the facts themselves go through the resource service. A plan holds statements
+   distilled from a person's notes, so account erasure deletes the account's rows — plans in flight and
+   completion markers alike — with the account's resources, by `resource_id`.
 4. **`ExtractFacts` has a time limit.** `LLMConfig.FactExtractionTimeout`
    (`CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS`, default 2 minutes — below the 5-minute dispatch
    timeout). A call that outruns it is abandoned (a call that ignores its context is not waited for),
@@ -120,8 +132,17 @@ No pericarp change.
   between an invalidation and its successor — is finished from its plan on the retry or the replay,
   with no fact lost, none written twice, and no second model call. A complete episode is skipped on
   replay without a model call.
-- A failed handler attempt's earlier writes are not rolled back; the plan is what makes the next
-  attempt finish them instead of skipping them.
+- On SQLite a failed handler attempt's earlier writes are not rolled back; the plan is what makes the
+  next attempt finish them instead of skipping them. On Postgres they are rolled back with the attempt's
+  plan and marks, so the retry starts the episode over and asks the model again — as it did before this
+  decision, when the model call already ran inside the batch transaction there.
+- A complete episode's marker outlives its plan until the checkpoint passes it. The marker holds no
+  statement, only the episode key, the resource ID and the feed position. A marker is collected only
+  when a later episode completes, so the last one stays until the next; erasure removes it with the
+  account either way.
+- A parked episode replayed with `worker parked replay` sits behind the checkpoint already, so its
+  marker is collected by the next completed episode. A replay whose parked-row delete fails and is run
+  again after that falls back to the `prov:wasDerivedFrom` check against the read model.
 - A fact is written twice only if the process dies between its commit and its mark on the plan AND its
   projection did not land; closing that needs a caller-chosen resource ID on create, which the resource
   service does not take today.

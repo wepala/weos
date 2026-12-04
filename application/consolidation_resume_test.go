@@ -215,6 +215,88 @@ func TestConsolidationHandler_ResumeDoesNotRewriteAFactTheReadModelMissed(t *tes
 	}
 }
 
+// durableHandler builds a consolidation handler over the given journal whose
+// durable checkpoint is read from *checkpoint, so a test can hold it still or
+// move it on.
+func durableHandler(
+	t *testing.T, ex entities.FactExtractor, store factStore, journal repositories.ConsolidationJournal,
+	tx map[string][]domain.EventEnvelope[any], checkpoint *int64,
+) func(context.Context, domain.EventEnvelope[any]) error {
+	t.Helper()
+	return (&consolidationPolicy{
+		eventStore: &fakeEventStore{tx: tx}, extractor: ex, store: store, typeRepo: factTypeRepo(t),
+		eligible: testEligible(), journal: journal, logger: noopLogger{},
+		durable: func(context.Context) (int64, error) { return *checkpoint, nil },
+	}).handle
+}
+
+// TestConsolidationHandler_CompletedEpisodeReplayedBeforeTheCheckpointLands is
+// the second Copilot finding on wm-56nzax.5: an episode completes, its fact's
+// projection never lands, and the checkpoint advance after it does not happen
+// (it fails, or the process stops). The replay must not ask the model again or
+// write the fact twice: the journal keeps a completion marker until the
+// checkpoint is durably past the episode.
+func TestConsolidationHandler_CompletedEpisodeReplayedBeforeTheCheckpointLands(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	store.hideCreate = 1
+	ex := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Akeem bases PRs on the v3 branch"}}}
+	published, tx := episode("note", "urn:note:1", "tx1", "ev1")
+	published.Position = 12
+	checkpoint := int64(11) // unchanged: the batch holding position 12 never committed
+	h := durableHandler(t, ex, store, newMemoryConsolidationJournal(),
+		map[string][]domain.EventEnvelope[any]{"tx1": tx}, &checkpoint)
+
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if got := store.statements("urn:note:1"); len(got) != 0 {
+		t.Fatalf("read model shows %v; the test needs the fact's projection missing", got)
+	}
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if ex.calls != 1 || len(store.created) != 1 {
+		t.Fatalf("replay of a completed episode: model calls=%d, facts written=%d; want 1 and 1",
+			ex.calls, len(store.created))
+	}
+}
+
+// TestConsolidationHandler_CompletionMarkersAreCollectedPastTheCheckpoint: a
+// completion marker stays while the checkpoint is short of its episode, and is
+// removed by the next completed episode once the checkpoint is durably past it.
+func TestConsolidationHandler_CompletionMarkersAreCollectedPastTheCheckpoint(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	ex := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Akeem bases PRs on the v3 branch"}}}
+	first, tx1 := episode("note", "urn:note:1", "tx1", "ev1")
+	first.Position = 12
+	second, tx2 := episode("note", "urn:note:2", "tx2", "ev2")
+	second.Position = 14
+	journal := newMemoryConsolidationJournal()
+	checkpoint := int64(11)
+	h := durableHandler(t, ex, store, journal,
+		map[string][]domain.EventEnvelope[any]{"tx1": tx1, "tx2": tx2}, &checkpoint)
+	ctx := context.Background()
+
+	if err := h(ctx, first); err != nil {
+		t.Fatalf("first episode: %v", err)
+	}
+	if e, ok, _ := journal.Lookup(ctx, first.ID); !ok || !e.Complete { //nolint:errcheck // memory journal
+		t.Fatalf("first episode's entry = %+v, %v; want a completion marker", e, ok)
+	}
+	checkpoint = 13 // the first episode's batch committed
+	if err := h(ctx, second); err != nil {
+		t.Fatalf("second episode: %v", err)
+	}
+	if _, ok, _ := journal.Lookup(ctx, first.ID); ok { //nolint:errcheck // memory journal
+		t.Fatal("the first episode's marker outlived a checkpoint durably past it")
+	}
+	if e, ok, _ := journal.Lookup(ctx, second.ID); !ok || !e.Complete { //nolint:errcheck // memory journal
+		t.Fatalf("second episode's entry = %+v, %v; its batch has not committed, so its marker stays", e, ok)
+	}
+}
+
 // TestConsolidationHandler_SupersessionCutAfterInvalidationLandsTheSuccessor:
 // the predecessor is retired, the successor write fails; the retry must write
 // the successor (with its revision link) and not retire the predecessor again.

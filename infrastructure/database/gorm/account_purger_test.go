@@ -619,9 +619,14 @@ func TestAccountPurger_ConsolidationPlansGoWithTheAccount(t *testing.T) {
 	j, err := NewConsolidationJournal(f.db)
 	f.must(err)
 	ctx := context.Background()
-	_, err = j.Begin(ctx, "ev-h1", "urn:recipe:h1", []byte(`[{"statement":"Harbor's private plan"}]`))
+	_, err = j.Begin(ctx, "ev-h1", "urn:recipe:h1", 1, []byte(`[{"statement":"Harbor's private plan"}]`))
 	f.must(err)
-	_, err = j.Begin(ctx, "ev-q1", "urn:recipe:q1", []byte(`[{"statement":"Quay's plan"}]`))
+	// A completed episode's marker outlives its plan until the checkpoint
+	// passes it; erasure removes it too.
+	_, err = j.Begin(ctx, "ev-h1-done", "urn:recipe:h1", 2, []byte(`[{"statement":"Harbor's finished plan"}]`))
+	f.must(err)
+	f.must(j.Complete(ctx, "ev-h1-done"))
+	_, err = j.Begin(ctx, "ev-q1", "urn:recipe:q1", 3, []byte(`[{"statement":"Quay's plan"}]`))
 	f.must(err)
 
 	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
@@ -629,7 +634,7 @@ func TestAccountPurger_ConsolidationPlansGoWithTheAccount(t *testing.T) {
 		t.Fatalf("Purge: %v", err)
 	}
 	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:h1"); n != 0 {
-		t.Errorf("the erased account's consolidation plan survived (%d rows)", n)
+		t.Errorf("the erased account's consolidation plan or completion marker survived (%d rows)", n)
 	}
 	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:q1"); n != 1 {
 		t.Errorf("another account's consolidation plan was deleted (%d rows left)", n)

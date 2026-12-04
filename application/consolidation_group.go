@@ -102,7 +102,14 @@ type ConsolidationGroupParams struct {
 	// flight. Absent, an in-process journal stands in (resumes within one
 	// process lifetime only).
 	Journal repositories.ConsolidationJournal `optional:"true"`
+	// Checkpoints reads the group's durable checkpoint, below which the
+	// journal's completion markers are collected. Absent, markers are kept.
+	Checkpoints subscriptions.CheckpointStore `optional:"true"`
 }
+
+// consolidationGroupName is the consolidation subscriber group's name, and so
+// the name its checkpoint is stored under.
+const consolidationGroupName = "consolidation"
 
 // ProvideConsolidationGroup contributes the "consolidation" subscriber group
 // when a fact extractor is available AND at least one registered preset
@@ -123,8 +130,10 @@ type ConsolidationGroupParams struct {
 // skipped without a model call; an episode cut between its writes is finished
 // from its recorded plan, again without a model call and without writing a
 // fact twice. The model is asked twice only when the process dies after the
-// model answered and before the plan was recorded. Each model call is bounded
-// by the configured extraction time limit.
+// model answered and before the plan was recorded. A complete episode keeps a
+// marker in the journal until the group's checkpoint is durably past it, so a
+// replay in between skips it even when a fact's projection did not land. Each
+// model call is bounded by the configured extraction time limit.
 func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 	if v := p.Config.LLM.FactExtractionTimeoutIgnored; v != "" {
 		p.Logger.Warn(context.Background(), extractionTimeoutIgnoredMessage,
@@ -151,8 +160,14 @@ func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 		eligible: eligible, extractionLimit: p.Config.LLM.ExtractionTimeout(),
 		journal: journal, logger: p.Logger,
 	}
+	if p.Checkpoints != nil {
+		checkpoints := p.Checkpoints
+		policy.durable = func(ctx context.Context) (int64, error) {
+			return checkpoints.Position(ctx, consolidationGroupName)
+		}
+	}
 	return []SubscriberGroup{{
-		Name:         "consolidation",
+		Name:         consolidationGroupName,
 		Handler:      policy.handle,
 		StartAtHead:  true,
 		Checkpoint:   CheckpointAtLeastOnce,
@@ -219,9 +234,15 @@ func consolidationHandler(
 //     the write; so a resumed plan writes nothing twice.
 //   - A superseded fact is read fresh just before it is invalidated, and is
 //     left alone when it changed during the model call.
-//   - The plan is cleared only after its last write; an episode whose facts
-//     exist and whose plan is gone is complete, and a replay skips it without
-//     a model call.
+//   - After its last write the plan is replaced by a completion marker, and a
+//     replay that finds the marker skips the episode without a model call or
+//     a read of the projection. The marker is collected once the group's
+//     checkpoint is durably past the episode; after that, an episode whose
+//     facts exist is complete (prov:wasDerivedFrom), and a replay skips it.
+//
+// On Postgres the group keeps its batch transaction, and the journal joins it
+// (TxFromContext), so a failed attempt's rollback undoes its marks with its
+// writes.
 type consolidationPolicy struct {
 	eventStore      domain.EventStore
 	extractor       entities.FactExtractor
@@ -230,7 +251,10 @@ type consolidationPolicy struct {
 	eligible        map[string]bool
 	extractionLimit time.Duration
 	journal         repositories.ConsolidationJournal
-	logger          entities.Logger
+	// durable reads the group's committed checkpoint, for collecting the
+	// journal's completion markers. nil keeps them.
+	durable func(ctx context.Context) (int64, error)
+	logger  entities.Logger
 }
 
 // plannedFact is one fact write planned from the model's answer: the candidate
@@ -289,11 +313,16 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 	key := event.ID
 
 	// A plan on record means an earlier attempt got the model's answer but did
-	// not finish writing it. Finish it; the model is not asked again.
-	if raw, ok, err := p.journal.Pending(ctx, key); err != nil {
+	// not finish writing it. Finish it; the model is not asked again. A
+	// completion marker means the episode is done, whatever the projection
+	// shows yet.
+	if entry, ok, err := p.journal.Lookup(ctx, key); err != nil {
 		return err
+	} else if ok && entry.Complete {
+		p.logger.Debug(ctx, "consolidation: episode already complete", "resource", obs.ResourceID)
+		return nil
 	} else if ok {
-		plan, err := decodePlan(raw)
+		plan, err := decodePlan(entry.Plan)
 		if err != nil {
 			return fmt.Errorf("consolidation: resume episode %s for %s: %w", key, obs.ResourceID, err)
 		}
@@ -338,13 +367,16 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 	if err != nil {
 		return fmt.Errorf("consolidation: marshal plan for %s: %w", obs.ResourceID, err)
 	}
-	// Begin keeps a plan already on record, so two writers of one episode
-	// follow one plan.
-	stored, err := p.journal.Begin(ctx, key, obs.ResourceID, raw)
+	// Begin keeps an entry already on record, so two writers of one episode
+	// follow one plan, and one that finds the episode complete stops.
+	stored, err := p.journal.Begin(ctx, key, obs.ResourceID, event.Position, raw)
 	if err != nil {
 		return err
 	}
-	if plan, err = decodePlan(stored); err != nil {
+	if stored.Complete {
+		return nil
+	}
+	if plan, err = decodePlan(stored.Plan); err != nil {
 		return fmt.Errorf("consolidation: read plan for %s: %w", obs.ResourceID, err)
 	}
 	return p.writePlan(ctx, factCtx, key, plan, obs)
@@ -406,11 +438,12 @@ func (p *consolidationPolicy) planFacts(
 	return plan, nil
 }
 
-// writePlan writes every planned fact not yet written, then clears the plan.
-// Each write is marked on the recorded plan as soon as it returns, so a resumed
-// plan never depends on the projection alone to see it. A failure leaves the
-// plan on record, so the subscriber's retry — or, after a crash, the replay —
-// resumes it.
+// writePlan writes every planned fact not yet written, then replaces the plan
+// with a completion marker and collects the markers the durable checkpoint has
+// passed. Each write is marked on the recorded plan as soon as it returns, so a
+// resumed plan never depends on the projection alone to see it. A failure
+// leaves the plan on record, so the subscriber's retry — or, after a crash, the
+// replay — resumes it.
 func (p *consolidationPolicy) writePlan(
 	ctx context.Context, factCtx json.RawMessage, key string, plan []plannedFact, obs entities.EpisodeObservation,
 ) error {
@@ -430,7 +463,25 @@ func (p *consolidationPolicy) writePlan(
 			return err
 		}
 	}
-	return p.journal.Finish(ctx, key)
+	if err := p.journal.Complete(ctx, key); err != nil {
+		return err
+	}
+	return p.collectCompleted(ctx)
+}
+
+// collectCompleted removes the completion markers of episodes the group's
+// checkpoint is durably past. The marker of the episode just completed is
+// never among them: its batch has not committed yet. Without a checkpoint
+// reader the markers are kept.
+func (p *consolidationPolicy) collectCompleted(ctx context.Context) error {
+	if p.durable == nil {
+		return nil
+	}
+	position, err := p.durable(ctx)
+	if err != nil {
+		return fmt.Errorf("consolidation: read checkpoint to collect completed episodes: %w", err)
+	}
+	return p.journal.Collect(ctx, position)
 }
 
 // writePlanned writes one planned fact through the service pipeline, unless a
@@ -549,44 +600,80 @@ func decodePlan(raw []byte) ([]plannedFact, error) {
 // fallback when no database journal is wired. It resumes an episode within
 // one process lifetime only.
 type memoryConsolidationJournal struct {
-	mu    sync.Mutex
-	plans map[string][]byte
+	mu      sync.Mutex
+	entries map[string]memoryJournalEntry
+}
+
+type memoryJournalEntry struct {
+	position int64
+	plan     []byte
+	complete bool
 }
 
 func newMemoryConsolidationJournal() *memoryConsolidationJournal {
-	return &memoryConsolidationJournal{plans: map[string][]byte{}}
+	return &memoryConsolidationJournal{entries: map[string]memoryJournalEntry{}}
 }
 
-func (m *memoryConsolidationJournal) Begin(_ context.Context, key, _ string, plan []byte) ([]byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if stored, ok := m.plans[key]; ok {
-		return stored, nil
+func (e memoryJournalEntry) episode() repositories.ConsolidationEpisode {
+	if e.complete {
+		return repositories.ConsolidationEpisode{Complete: true}
 	}
-	m.plans[key] = plan
-	return plan, nil
+	return repositories.ConsolidationEpisode{Plan: e.plan}
 }
 
-func (m *memoryConsolidationJournal) Pending(_ context.Context, key string) ([]byte, bool, error) {
+func (m *memoryConsolidationJournal) Begin(
+	_ context.Context, key, _ string, position int64, plan []byte,
+) (repositories.ConsolidationEpisode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	plan, ok := m.plans[key]
-	return plan, ok, nil
+	if stored, ok := m.entries[key]; ok {
+		return stored.episode(), nil
+	}
+	e := memoryJournalEntry{position: position, plan: plan}
+	m.entries[key] = e
+	return e.episode(), nil
+}
+
+func (m *memoryConsolidationJournal) Lookup(
+	_ context.Context, key string,
+) (repositories.ConsolidationEpisode, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[key]
+	if !ok {
+		return repositories.ConsolidationEpisode{}, false, nil
+	}
+	return e.episode(), true, nil
 }
 
 func (m *memoryConsolidationJournal) Advance(_ context.Context, key string, plan []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.plans[key]; ok {
-		m.plans[key] = plan
+	if e, ok := m.entries[key]; ok && !e.complete {
+		e.plan = plan
+		m.entries[key] = e
 	}
 	return nil
 }
 
-func (m *memoryConsolidationJournal) Finish(_ context.Context, key string) error {
+func (m *memoryConsolidationJournal) Complete(_ context.Context, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.plans, key)
+	if e, ok := m.entries[key]; ok {
+		e.complete, e.plan = true, nil
+		m.entries[key] = e
+	}
+	return nil
+}
+
+func (m *memoryConsolidationJournal) Collect(_ context.Context, position int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, e := range m.entries {
+		if e.complete && e.position <= position {
+			delete(m.entries, key)
+		}
+	}
 	return nil
 }
 
