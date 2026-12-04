@@ -148,7 +148,7 @@ func TestConsolidationHandler_RecordsFactFromEpisode(t *testing.T) {
 	}}
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -190,7 +190,7 @@ func TestConsolidationHandler_SkipsMemoryTypes(t *testing.T) {
 	extractor := &fakeExtractor{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
 		extractor, &fakeFactStore{}, factTypeRepo(t),
-		map[string]bool{"fact": true, "playbook": true}, noopLogger{})
+		map[string]bool{"fact": true, "playbook": true}, 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -209,7 +209,7 @@ func TestConsolidationHandler_SkipsUndeclaredTypes(t *testing.T) {
 	extractor := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "should never happen"}}}
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -260,7 +260,7 @@ func TestConsolidationHandler_SkipsMemoryTypeUpdates(t *testing.T) {
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx9": tx}},
 		extractor, store, factTypeRepo(t),
-		map[string]bool{"fact": true, "playbook": true}, noopLogger{})
+		map[string]bool{"fact": true, "playbook": true}, 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -280,7 +280,7 @@ func TestConsolidationHandler_ConsolidatesNonMemoryUpdates(t *testing.T) {
 	extractor := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "note evolved"}}}
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx9": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -314,7 +314,7 @@ func TestConsolidationHandler_DedupCrossEntityCandidateOnReplay(t *testing.T) {
 	}}}
 	store := &fakeFactStore{facts: map[string][]*entities.Resource{"urn:person:x": {crossEntity}}}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -340,7 +340,7 @@ func TestConsolidationHandler_DedupOnReplay(t *testing.T) {
 	extractor := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "dup"}}}
 	store := &fakeFactStore{facts: map[string][]*entities.Resource{"urn:note:1": {existing}}}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -369,7 +369,7 @@ func TestConsolidationHandler_SupersedesInvalidatesPredecessorFirst(t *testing.T
 	}}}
 	store := &fakeFactStore{facts: map[string][]*entities.Resource{"urn:note:1": {old}}}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -409,7 +409,7 @@ func TestConsolidationHandler_ClampsOutOfRangeConfidence(t *testing.T) {
 	}}
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -443,7 +443,7 @@ func TestConsolidationHandler_IgnoresHallucinatedSupersedesID(t *testing.T) {
 	}}}
 	store := &fakeFactStore{}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)
@@ -478,7 +478,7 @@ func TestConsolidationHandler_ExcludesSupersededFromExtractorContext(t *testing.
 	extractor := &fakeExtractor{}
 	store := &fakeFactStore{facts: map[string][]*entities.Resource{"urn:note:1": {invalidated, active}}}
 	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
-		extractor, store, factTypeRepo(t), testEligible(), noopLogger{})
+		extractor, store, factTypeRepo(t), testEligible(), 0, noopLogger{})
 
 	if err := h(context.Background(), published); err != nil {
 		t.Fatalf("handler: %v", err)

@@ -30,6 +30,7 @@ import (
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	infraagents "github.com/wepala/weos/v3/infrastructure/agents"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/subscriptions"
@@ -44,6 +45,12 @@ const consolidationAttribution = "weos:consolidation"
 // are never consolidation-eligible, even when a preset (incorrectly) declares
 // them — facts about facts would loop the subscriber back onto its own output.
 var memoryTypeSlugs = map[string]bool{"fact": true, "playbook": true}
+
+// ErrFactExtractionTimeout is the error an episode fails with when its model
+// call outruns the extraction time limit (config LLMConfig.ExtractionTimeout).
+// The subscriber retries the episode and, when every attempt times out, parks
+// it for `worker parked replay`.
+var ErrFactExtractionTimeout = errors.New("consolidation: fact extraction timed out")
 
 // factStore is the narrow slice of ResourceService the consolidation policy
 // uses. Writes go through the full service pipeline (validation, graph
@@ -82,6 +89,7 @@ type ConsolidationGroupParams struct {
 	TypeRepo   repositories.ResourceTypeRepository
 	Registry   *PresetRegistry
 	Logger     entities.Logger
+	Config     config.Config
 }
 
 // ProvideConsolidationGroup contributes the "consolidation" subscriber group
@@ -95,6 +103,14 @@ type ConsolidationGroupParams struct {
 // installing the memory preset on an instance with existing domain history
 // must not trigger an LLM pass over the whole event log. Backfill stays an
 // explicit operation — `worker checkpoint reset consolidation`.
+//
+// The group checkpoints at-least-once (CheckpointAtLeastOnce): on SQLite its
+// batch holds no write transaction, so the model call never holds the one
+// writer while other requests queue for it (wm-56nzax.5). The handler is
+// idempotent on its own — it skips an episode a fact already derives from —
+// so a batch replayed after a crash records nothing twice; at worst it calls
+// the model again for an episode whose fact never landed. Each model call is
+// bounded by the configured extraction time limit.
 func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 	if p.Extractor == nil {
 		p.Logger.Debug(context.Background(),
@@ -109,9 +125,11 @@ func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 		return nil
 	}
 	return []SubscriberGroup{{
-		Name:        "consolidation",
-		Handler:     consolidationHandler(p.EventStore, p.Extractor, p.Service, p.TypeRepo, eligible, p.Logger),
+		Name: "consolidation",
+		Handler: consolidationHandler(p.EventStore, p.Extractor, p.Service, p.TypeRepo, eligible,
+			p.Config.LLM.ExtractionTimeout(), p.Logger),
 		StartAtHead: true,
+		Checkpoint:  CheckpointAtLeastOnce,
 	}}
 }
 
@@ -127,6 +145,7 @@ func consolidationHandler(
 	store factStore,
 	typeRepo repositories.ResourceTypeRepository,
 	eligible map[string]bool,
+	extractionLimit time.Duration,
 	logger entities.Logger,
 ) subscriptions.Handler {
 	return func(ctx context.Context, event domain.EventEnvelope[any]) error {
@@ -172,7 +191,7 @@ func consolidationHandler(
 				"resource", event.AggregateID)
 			return nil
 		}
-		candidates, err := extractor.ExtractFacts(ctx, obs, activeFacts(related))
+		candidates, err := extractWithinLimit(ctx, extractor, obs, activeFacts(related), extractionLimit, logger)
 		if err != nil {
 			return fmt.Errorf("consolidation: extract facts for %s: %w", event.AggregateID, err)
 		}
@@ -182,6 +201,63 @@ func consolidationHandler(
 			}
 		}
 		return nil
+	}
+}
+
+// extractWithinLimit calls the model for one episode, bounded by limit (no
+// bound when limit is zero or less). The call runs on its own goroutine with a
+// context that expires at the limit: a well-behaved extractor returns on that
+// expiry, and one that ignores its context is abandoned rather than waited
+// for, so a hung model call can never hold the subscriber. The timeout is
+// logged against the episode's resource, then returned as
+// ErrFactExtractionTimeout for the subscriber's retry-then-park machinery.
+func extractWithinLimit(
+	ctx context.Context,
+	extractor entities.FactExtractor,
+	obs entities.EpisodeObservation,
+	related []entities.ExistingFact,
+	limit time.Duration,
+	logger entities.Logger,
+) ([]entities.FactCandidate, error) {
+	if limit <= 0 {
+		return extractor.ExtractFacts(ctx, obs, related)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	type result struct {
+		candidates []entities.FactCandidate
+		err        error
+	}
+	// Buffered, so an abandoned call's late answer never blocks its goroutine.
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		defer func() {
+			// The subscriber's panic guard does not reach this goroutine; an
+			// unrecovered panic here would take the whole process down.
+			if p := recover(); p != nil {
+				r = result{err: fmt.Errorf("consolidation: fact extractor panicked: %v", p)}
+			}
+			done <- r
+		}()
+		r.candidates, r.err = extractor.ExtractFacts(callCtx, obs, related)
+	}()
+	timedOut := func() error {
+		logger.Error(ctx, "consolidation: fact extraction timed out; the episode is retried, then parked",
+			"resource", obs.ResourceID, "limit", limit.String())
+		return fmt.Errorf("%w after %s", ErrFactExtractionTimeout, limit)
+	}
+	select {
+	case r := <-done:
+		if r.err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return nil, timedOut()
+		}
+		return r.candidates, r.err
+	case <-callCtx.Done():
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, timedOut()
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/wepala/weos/v3/domain/entities"
+	weosgorm "github.com/wepala/weos/v3/infrastructure/database/gorm"
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -45,6 +46,7 @@ func WorkerModule() fx.Option {
 	return fx.Options(
 		fx.Provide(ProvideInProcessNotifier),
 		fx.Provide(ProvideCheckpointStore),
+		fx.Provide(ProvideAtLeastOnceCheckpointStore),
 		fx.Provide(ProvideEnsureCheckpoint),
 		fx.Provide(ProvideCheckpointPositions),
 		fx.Provide(ProvideRunningGroups),
@@ -68,6 +70,19 @@ func ProvideCheckpointStore(db *gorm.DB) (subscriptions.CheckpointStore, error) 
 	store, err := subscriptions.NewGormCheckpointStore(db)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create checkpoint store: %w", err)
+	}
+	return store, nil
+}
+
+// ProvideAtLeastOnceCheckpointStore supplies the checkpoint store for
+// CheckpointAtLeastOnce groups: no transaction around the handlers, one short
+// write to advance. It shares the subscriber_checkpoints table with the GORM
+// checkpoint store. On Postgres no group uses it (see CheckpointAtLeastOnce),
+// and it is still built so the Manager's wiring is the same on both backends.
+func ProvideAtLeastOnceCheckpointStore(db *gorm.DB) (*weosgorm.AtLeastOnceCheckpointStore, error) {
+	store, err := weosgorm.NewAtLeastOnceCheckpointStore(db)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create at-least-once checkpoint store: %w", err)
 	}
 	return store, nil
 }
@@ -145,6 +160,7 @@ type workerManagerParams struct {
 	fx.In
 	EventStore  domain.EventStore
 	Checkpoints subscriptions.CheckpointStore
+	AtLeastOnce *weosgorm.AtLeastOnceCheckpointStore
 	Ensure      EnsureCheckpointFunc
 	Parking     subscriptions.ParkingLot
 	Notifier    *subscriptions.InProcessNotifier
@@ -169,16 +185,28 @@ func ProvideWorkerManager(p workerManagerParams) (*Manager, error) {
 		rebuild = append(rebuild, "oxigraph")
 	}
 	return NewManager(ManagerParams{
-		EventStore:       p.EventStore,
-		Checkpoints:      p.Checkpoints,
-		Parking:          p.Parking,
-		Notifier:         p.Notifier,
-		Config:           p.Config,
-		Logger:           p.Logger,
-		Groups:           p.Groups,
-		RebuildOnStart:   rebuild,
-		EnsureCheckpoint: p.Ensure,
+		EventStore:  p.EventStore,
+		Checkpoints: p.Checkpoints,
+		// A nil pointer must stay a nil interface, or checkpointsFor would
+		// pick a store it cannot call.
+		AtLeastOnceCheckpoints: atLeastOnceStore(p.AtLeastOnce),
+		Parking:                p.Parking,
+		Notifier:               p.Notifier,
+		Config:                 p.Config,
+		Logger:                 p.Logger,
+		Groups:                 p.Groups,
+		RebuildOnStart:         rebuild,
+		EnsureCheckpoint:       p.Ensure,
 	})
+}
+
+// atLeastOnceStore converts the concrete store to the interface, keeping nil
+// as a nil interface rather than a typed nil.
+func atLeastOnceStore(s *weosgorm.AtLeastOnceCheckpointStore) subscriptions.CheckpointStore {
+	if s == nil {
+		return nil
+	}
+	return s
 }
 
 // hasSubscriberGroup reports whether a group with the given name was registered,

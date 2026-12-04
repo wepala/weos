@@ -469,3 +469,28 @@ func TestLoadFromEnvironment_EventDispatchTimeoutZeroSetsTheSentinel(t *testing.
 		t.Errorf("EVENT_DISPATCH_TIMEOUT_SECONDS=0 stored %s, want DispatchTimeoutDisabled", cfg.EventDispatchTimeout)
 	}
 }
+
+func TestLoadFromEnvironment_ConsolidationExtractionTimeout(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"30", 30 * time.Second},
+		{" 30 ", 30 * time.Second},
+		{"0", DefaultFactExtractionTimeout}, // no "off": an unbounded model call is what this prevents
+		{"-5", DefaultFactExtractionTimeout},
+		{"2m", DefaultFactExtractionTimeout},
+		{"9223372037", DefaultFactExtractionTimeout},
+	}
+	for _, c := range cases {
+		t.Run(c.value, func(t *testing.T) {
+			t.Setenv("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS", c.value)
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if got := cfg.LLM.ExtractionTimeout(); got != c.want {
+				t.Errorf("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS=%q: ExtractionTimeout() = %s, want %s",
+					c.value, got, c.want)
+			}
+		})
+	}
+}
