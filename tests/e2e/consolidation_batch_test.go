@@ -156,16 +156,19 @@ func (s *scriptedExtractor) set(fn func(*scriptedExtractor)) {
 
 // failingFactWrites fails the first fact create it sees, then passes every
 // write through. Only fact creates are touched, and the scenarios create no
-// fact themselves, so the one it fails is consolidation's.
+// fact themselves, so the one it fails is consolidation's. fired counts the
+// failures it injected, so a scenario can prove its retry was exercised.
 type failingFactWrites struct {
 	application.ResourceService
 	armed *atomic.Bool
+	fired *atomic.Int32
 }
 
 func (f failingFactWrites) Create(
 	ctx context.Context, cmd application.CreateResourceCommand,
 ) (*entities.Resource, error) {
 	if cmd.TypeSlug == "fact" && f.armed.CompareAndSwap(true, false) {
+		f.fired.Add(1)
 		return nil, errors.New("injected failure: the first fact write for this note fails")
 	}
 	return f.ResourceService.Create(ctx, cmd)
@@ -182,7 +185,8 @@ type consolidationWorld struct {
 	cfg       config.Config
 	extractor *scriptedExtractor
 	failWrite atomic.Bool
-	decorate  bool // install the failing fact-write decorator at the next boot
+	failFired atomic.Int32 // fact-write failures the decorator actually injected
+	decorate  bool         // install the failing fact-write decorator at the next boot
 
 	app         *fx.App
 	workersOn   bool
@@ -503,6 +507,21 @@ func (w *consolidationWorld) exactlyOneFact(statement string) error {
 	if n, err := w.countFacts(ctx, statement); err != nil || n != 1 {
 		return fmt.Errorf("%d facts state %q (err=%v); want exactly one", n, statement, err)
 	}
+	return w.injectedFailureFired()
+}
+
+// injectedFailureFired: when the scenario armed a failing first fact write,
+// the one fact must have landed on the retry, not on a first write that was
+// never failed. Without this, a decorator moved off the write path would
+// leave the retry scenario green while testing no retry.
+func (w *consolidationWorld) injectedFailureFired() error {
+	if !w.decorate {
+		return nil
+	}
+	if n := w.failFired.Load(); n != 1 {
+		return fmt.Errorf("the injected first fact write failure fired %d times; want exactly 1, "+
+			"so the fact did not land on a retry", n)
+	}
 	return nil
 }
 
@@ -749,7 +768,7 @@ func (w *consolidationWorld) boot(workers bool) error {
 	}
 	if w.decorate {
 		opts = append(opts, fx.Decorate(func(inner application.ResourceService) application.ResourceService {
-			return failingFactWrites{ResourceService: inner, armed: &w.failWrite}
+			return failingFactWrites{ResourceService: inner, armed: &w.failWrite, fired: &w.failFired}
 		}))
 	}
 	opts = append(opts, fx.Populate(&rs, &rts, &es, &cp, &mgr))
