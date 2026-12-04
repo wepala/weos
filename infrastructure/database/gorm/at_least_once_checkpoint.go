@@ -49,7 +49,10 @@ import (
 //
 // One process per database file is assumed, as for SQLite generally: batches
 // for one subscriber are serialized in-process, and Commit only advances a
-// checkpoint that has not moved since Acquire, so a concurrent Reset wins.
+// checkpoint that has not been written since Acquire, so a concurrent Reset
+// wins — even a reset to the very position the batch acquired. The row's
+// updated_at is the revision: every Reset (this store's and pericarp's) and
+// every Commit sets it.
 // Postgres groups keep the GormCheckpointStore, whose row lock coordinates
 // replicas; this store does not.
 type AtLeastOnceCheckpointStore struct {
@@ -109,12 +112,25 @@ func (s *AtLeastOnceCheckpointStore) Acquire(
 		s.ensured[subscriber] = true
 		s.mu.Unlock()
 	}
-	pos, err := s.Position(ctx, subscriber)
+	row, err := s.row(s.db.WithContext(ctx), subscriber)
 	if err != nil {
 		release()
 		return nil, false, err
 	}
-	return &atLeastOnceBatch{store: s, subscriber: subscriber, position: pos}, true, nil
+	return &atLeastOnceBatch{store: s, subscriber: subscriber, position: row.Position, revision: row.UpdatedAt}, true, nil
+}
+
+// row reads the subscriber's checkpoint row; a missing row reads as position 0
+// with a zero revision.
+func (s *AtLeastOnceCheckpointStore) row(db *gorm.DB, subscriber string) (subscriptions.GormCheckpointModel, error) {
+	var rows []subscriptions.GormCheckpointModel
+	if err := db.Where("subscriber = ?", subscriber).Find(&rows).Error; err != nil {
+		return subscriptions.GormCheckpointModel{}, fmt.Errorf("failed to read checkpoint: %w", err)
+	}
+	if len(rows) == 0 {
+		return subscriptions.GormCheckpointModel{Subscriber: subscriber}, nil
+	}
+	return rows[0], nil
 }
 
 // Position returns the subscriber's committed checkpoint (0 if unknown).
@@ -163,6 +179,9 @@ type atLeastOnceBatch struct {
 	store      *AtLeastOnceCheckpointStore
 	subscriber string
 	position   int64
+	// revision is the row's updated_at at Acquire. A Reset rewrites it even
+	// when it writes the same position, so Commit can tell a reset happened.
+	revision time.Time
 
 	mu   sync.Mutex
 	done bool
@@ -175,8 +194,12 @@ func (b *atLeastOnceBatch) Position() int64 { return b.position }
 // takes its own short transaction through the write gate.
 func (b *atLeastOnceBatch) HandlerContext(ctx context.Context) context.Context { return ctx }
 
-// Commit advances the checkpoint in one short write, only if it has not moved
-// since Acquire (a concurrent Reset wins; the batch then replays from it).
+// Commit advances the checkpoint in one short transaction, only if the row has
+// not been written since Acquire — neither moved nor reset, even to the same
+// position (a concurrent Reset wins; the batch then replays from it). The read
+// and the update share one transaction, which on SQLite (_txlock=immediate)
+// holds the write lock from BEGIN, so a Reset from another process lands
+// wholly before or wholly after it.
 func (b *atLeastOnceBatch) Commit(ctx context.Context, position int64) error {
 	if !b.markDone() {
 		return fmt.Errorf("batch for subscriber %q already finished", b.subscriber)
@@ -184,17 +207,27 @@ func (b *atLeastOnceBatch) Commit(ctx context.Context, position int64) error {
 	// Release the hold only after the advance, so the next cycle never reads
 	// the position this one is still writing.
 	defer b.release()
-	res := b.store.db.WithContext(ctx).Model(&subscriptions.GormCheckpointModel{}).
-		Where("subscriber = ? AND position = ?", b.subscriber, b.position).
-		Updates(map[string]any{"position": position, "updated_at": time.Now()})
-	if res.Error != nil {
-		return fmt.Errorf("failed to advance checkpoint: %w", res.Error)
-	}
-	if res.RowsAffected != 1 {
-		return fmt.Errorf("checkpoint for subscriber %q moved during the batch (concurrent reset?); "+
-			"advance abandoned", b.subscriber)
-	}
-	return nil
+	moved := fmt.Errorf("checkpoint for subscriber %q moved during the batch "+
+		"(a concurrent reset, possibly to the same position); advance abandoned", b.subscriber)
+	return b.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		row, err := b.store.row(tx, b.subscriber)
+		if err != nil {
+			return err
+		}
+		if row.Position != b.position || !row.UpdatedAt.Equal(b.revision) {
+			return moved
+		}
+		res := tx.Model(&subscriptions.GormCheckpointModel{}).
+			Where("subscriber = ? AND position = ?", b.subscriber, b.position).
+			Updates(map[string]any{"position": position, "updated_at": time.Now()})
+		if res.Error != nil {
+			return fmt.Errorf("failed to advance checkpoint: %w", res.Error)
+		}
+		if res.RowsAffected != 1 {
+			return moved
+		}
+		return nil
+	})
 }
 
 // Rollback abandons the cycle. The checkpoint stays where it was; writes the

@@ -18,6 +18,7 @@ package application
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,7 +77,7 @@ func TestExtractWithinLimit_AbandonsACallThatIgnoresItsContext(t *testing.T) {
 	logger := &capturingLogger{}
 
 	start := time.Now()
-	_, err := extractWithinLimit(context.Background(), ex,
+	_, err := extractWithinLimit(context.Background(), ex, nil,
 		entities.EpisodeObservation{ResourceID: "urn:note:1"}, nil, 50*time.Millisecond, logger)
 	if !errors.Is(err, ErrFactExtractionTimeout) {
 		t.Fatalf("err = %v; want ErrFactExtractionTimeout", err)
@@ -92,7 +93,7 @@ func TestExtractWithinLimit_AbandonsACallThatIgnoresItsContext(t *testing.T) {
 
 func TestExtractWithinLimit_ContextHonoringCallTimesOut(t *testing.T) {
 	t.Parallel()
-	_, err := extractWithinLimit(context.Background(), politeExtractor{},
+	_, err := extractWithinLimit(context.Background(), politeExtractor{}, nil,
 		entities.EpisodeObservation{ResourceID: "urn:note:2"}, nil, 50*time.Millisecond, &capturingLogger{})
 	if !errors.Is(err, ErrFactExtractionTimeout) {
 		t.Fatalf("err = %v; want ErrFactExtractionTimeout", err)
@@ -102,13 +103,13 @@ func TestExtractWithinLimit_ContextHonoringCallTimesOut(t *testing.T) {
 func TestExtractWithinLimit_FastAnswerPassesThrough(t *testing.T) {
 	t.Parallel()
 	ex := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Akeem bases PRs on the v3 branch"}}}
-	got, err := extractWithinLimit(context.Background(), ex,
+	got, err := extractWithinLimit(context.Background(), ex, nil,
 		entities.EpisodeObservation{ResourceID: "urn:note:3"}, nil, time.Second, &capturingLogger{})
 	if err != nil || len(got) != 1 || got[0].Statement != "Akeem bases PRs on the v3 branch" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 	ex.err = errors.New("quota exceeded")
-	if _, err := extractWithinLimit(context.Background(), ex,
+	if _, err := extractWithinLimit(context.Background(), ex, nil,
 		entities.EpisodeObservation{}, nil, time.Second, &capturingLogger{}); err == nil ||
 		errors.Is(err, ErrFactExtractionTimeout) {
 		t.Fatalf("a model error must surface as itself, got %v", err)
@@ -122,7 +123,7 @@ func TestExtractWithinLimit_FastAnswerPassesThrough(t *testing.T) {
 func TestExtractWithinLimit_SuccessAtTheLimitIsATimeout(t *testing.T) {
 	t.Parallel()
 	for i := range 50 {
-		got, err := extractWithinLimit(context.Background(), lateSuccessExtractor{},
+		got, err := extractWithinLimit(context.Background(), lateSuccessExtractor{}, nil,
 			entities.EpisodeObservation{ResourceID: "urn:note:1"}, nil, time.Millisecond, &capturingLogger{})
 		if !errors.Is(err, ErrFactExtractionTimeout) || got != nil {
 			t.Fatalf("attempt %d: candidates=%v err=%v; want no candidates and ErrFactExtractionTimeout", i, got, err)
@@ -132,11 +133,90 @@ func TestExtractWithinLimit_SuccessAtTheLimitIsATimeout(t *testing.T) {
 
 func TestExtractWithinLimit_PanicBecomesAnError(t *testing.T) {
 	t.Parallel()
-	_, err := extractWithinLimit(context.Background(), panickingExtractor{},
+	_, err := extractWithinLimit(context.Background(), panickingExtractor{}, nil,
 		entities.EpisodeObservation{}, nil, time.Second, &capturingLogger{})
 	if err == nil {
 		t.Fatal("a panicking extractor returned no error")
 	}
+}
+
+// TestExtractWithinLimit_BoundsOutstandingCalls: calls whose extractor ignores
+// its context keep their slot after the timeout. At capacity a further call
+// is refused at once with a retryable error and never reaches the extractor;
+// capacity comes back only when the hung calls actually return.
+func TestExtractWithinLimit_BoundsOutstandingCalls(t *testing.T) {
+	t.Parallel()
+	ex := &countingStubbornExtractor{release: make(chan struct{})}
+	slots := make(extractionSlots, 2)
+	obs := entities.EpisodeObservation{ResourceID: "urn:note:1"}
+	for i := range 2 {
+		if _, err := extractWithinLimit(context.Background(), ex, slots, obs, nil, 10*time.Millisecond,
+			&capturingLogger{}); !errors.Is(err, ErrFactExtractionTimeout) || errors.Is(err, ErrFactExtractionBusy) {
+			t.Fatalf("call %d: err = %v; want a plain timeout", i, err)
+		}
+	}
+	_, err := extractWithinLimit(context.Background(), ex, slots, obs, nil, 10*time.Millisecond, &capturingLogger{})
+	if !errors.Is(err, ErrFactExtractionBusy) {
+		t.Fatalf("at capacity err = %v; want ErrFactExtractionBusy", err)
+	}
+	if n := ex.calls.Load(); n != 2 {
+		t.Fatalf("extractor called %d times; a refused call must not reach it", n)
+	}
+
+	close(ex.release) // the hung calls return
+	deadline := time.Now().Add(5 * time.Second)
+	for len(slots) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d slots still held after the extractor returned", len(slots))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, err := extractWithinLimit(context.Background(), ex, slots, obs, nil, time.Second,
+		&capturingLogger{}); err != nil || len(got) != 1 {
+		t.Fatalf("after the hung calls returned: %v, %v; want the answer", got, err)
+	}
+}
+
+// TestConsolidationHandler_ExtractionAtCapacityIsARetryableError: a refused
+// extraction fails the episode — the subscriber retries, then parks it — and
+// writes nothing; it is never skipped as if consolidated.
+func TestConsolidationHandler_ExtractionAtCapacityIsARetryableError(t *testing.T) {
+	t.Parallel()
+	published, tx := episode("note", "urn:note:7", "tx1", "ev1")
+	store := &fakeFactStore{}
+	ex := &countingStubbornExtractor{release: make(chan struct{})}
+	defer close(ex.release)
+	h := consolidationHandler(&fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}},
+		ex, store, factTypeRepo(t), testEligible(), 10*time.Millisecond, noopLogger{})
+	for range maxOutstandingExtractions {
+		if err := h(context.Background(), published); !errors.Is(err, ErrFactExtractionTimeout) {
+			t.Fatalf("err = %v; want a timeout", err)
+		}
+	}
+	if err := h(context.Background(), published); !errors.Is(err, ErrFactExtractionBusy) {
+		t.Fatalf("err = %v; want ErrFactExtractionBusy, a retryable failure", err)
+	}
+	if n := ex.calls.Load(); n != maxOutstandingExtractions {
+		t.Fatalf("extractor called %d times; want %d", n, maxOutstandingExtractions)
+	}
+	if len(store.creates) != 0 {
+		t.Fatalf("a refused extraction recorded %d facts", len(store.creates))
+	}
+}
+
+// countingStubbornExtractor ignores its context, counts its calls, and answers
+// only when released.
+type countingStubbornExtractor struct {
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (s *countingStubbornExtractor) ExtractFacts(
+	context.Context, entities.EpisodeObservation, []entities.ExistingFact,
+) ([]entities.FactCandidate, error) {
+	s.calls.Add(1)
+	<-s.release
+	return []entities.FactCandidate{{Statement: "answered late"}}, nil
 }
 
 // TestConsolidationHandler_TimedOutExtractionRecordsNothing: the handler fails

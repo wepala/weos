@@ -60,6 +60,50 @@ const extractionTimeoutIgnoredMessage = "CONSOLIDATION_EXTRACTION_TIMEOUT_SECOND
 // it for `worker parked replay`.
 var ErrFactExtractionTimeout = errors.New("consolidation: fact extraction timed out")
 
+// ErrFactExtractionBusy is the error an episode fails with when
+// maxOutstandingExtractions model calls are already outstanding — calls that
+// timed out but whose extractor has not returned yet. It is a retryable
+// handler error, never a skip: the subscriber retries the episode with backoff
+// and parks it if the calls are still outstanding. It wraps
+// ErrFactExtractionTimeout, because only calls that outran the limit can hold
+// the capacity, so parked-episode reports count it as a timeout.
+var ErrFactExtractionBusy = fmt.Errorf("%w: earlier calls that outran the limit have not returned yet",
+	ErrFactExtractionTimeout)
+
+// maxOutstandingExtractions bounds the model calls one consolidation group has
+// outstanding, abandoned ones included. The group handles one episode at a
+// time, so this is one live call plus up to three abandoned calls whose
+// extractor ignored its context. Without the bound, an extractor that never
+// returns would leave one goroutine (and its episode's data) behind per
+// attempt, with no limit. A slot is freed only when the extractor returns.
+const maxOutstandingExtractions = 4
+
+// extractionSlots counts outstanding extractor calls; a nil value is
+// unbounded.
+type extractionSlots chan struct{}
+
+func newExtractionSlots() extractionSlots { return make(extractionSlots, maxOutstandingExtractions) }
+
+// acquire takes a slot without waiting, reporting false at capacity.
+func (s extractionSlots) acquire() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case s <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// release frees a slot taken by acquire.
+func (s extractionSlots) release() {
+	if s != nil {
+		<-s
+	}
+}
+
 // factStore is the narrow slice of ResourceService the consolidation policy
 // uses. Writes go through the full service pipeline (validation, graph
 // assembly, triples, behaviors, UnitOfWork) — never direct persistence.
@@ -158,7 +202,7 @@ func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 	policy := &consolidationPolicy{
 		eventStore: p.EventStore, extractor: p.Extractor, store: p.Service, typeRepo: p.TypeRepo,
 		eligible: eligible, extractionLimit: p.Config.LLM.ExtractionTimeout(),
-		journal: journal, logger: p.Logger,
+		slots: newExtractionSlots(), journal: journal, logger: p.Logger,
 	}
 	if p.Checkpoints != nil {
 		checkpoints := p.Checkpoints
@@ -211,7 +255,7 @@ func consolidationHandler(
 ) subscriptions.Handler {
 	return (&consolidationPolicy{
 		eventStore: eventStore, extractor: extractor, store: store, typeRepo: typeRepo,
-		eligible: eligible, extractionLimit: extractionLimit,
+		eligible: eligible, extractionLimit: extractionLimit, slots: newExtractionSlots(),
 		journal: newMemoryConsolidationJournal(), logger: logger,
 	}).handle
 }
@@ -250,7 +294,9 @@ type consolidationPolicy struct {
 	typeRepo        repositories.ResourceTypeRepository
 	eligible        map[string]bool
 	extractionLimit time.Duration
-	journal         repositories.ConsolidationJournal
+	// slots bounds the outstanding model calls, abandoned ones included.
+	slots   extractionSlots
+	journal repositories.ConsolidationJournal
 	// durable reads the group's committed checkpoint, for collecting the
 	// journal's completion markers. nil keeps them.
 	durable func(ctx context.Context) (int64, error)
@@ -339,7 +385,8 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 		p.logger.Debug(ctx, "consolidation: episode already consolidated", "resource", obs.ResourceID)
 		return nil
 	}
-	candidates, err := extractWithinLimit(ctx, p.extractor, obs, activeFacts(related), p.extractionLimit, p.logger)
+	candidates, err := extractWithinLimit(ctx, p.extractor, p.slots, obs, activeFacts(related),
+		p.extractionLimit, p.logger)
 	if err != nil {
 		return fmt.Errorf("consolidation: extract facts for %s: %w", obs.ResourceID, err)
 	}
@@ -438,9 +485,9 @@ func (p *consolidationPolicy) planFacts(
 	return plan, nil
 }
 
-// writePlan writes every planned fact not yet written, then replaces the plan
-// with a completion marker and collects the markers the durable checkpoint has
-// passed. Each write is marked on the recorded plan as soon as it returns, so a
+// writePlan writes every planned fact not yet written, then collects the
+// markers the durable checkpoint has passed and replaces the plan with a
+// completion marker. Each write is marked on the recorded plan as soon as it returns, so a
 // resumed plan never depends on the projection alone to see it. A failure
 // leaves the plan on record, so the subscriber's retry — or, after a crash, the
 // replay — resumes it.
@@ -463,16 +510,20 @@ func (p *consolidationPolicy) writePlan(
 			return err
 		}
 	}
-	if err := p.journal.Complete(ctx, key); err != nil {
+	// Collect before Complete: a parked replay's episode is already behind the
+	// checkpoint, so collecting after Complete would take this episode's own
+	// marker before the parked row is cleared.
+	if err := p.collectCompleted(ctx); err != nil {
 		return err
 	}
-	return p.collectCompleted(ctx)
+	return p.journal.Complete(ctx, key)
 }
 
 // collectCompleted removes the completion markers of episodes the group's
-// checkpoint is durably past. The marker of the episode just completed is
-// never among them: its batch has not committed yet. Without a checkpoint
-// reader the markers are kept.
+// checkpoint is durably past. It runs before the current episode is marked
+// complete, so that episode's marker is never among them — not even for a
+// parked replay, whose episode the checkpoint has already passed. Without a
+// checkpoint reader the markers are kept.
 func (p *consolidationPolicy) collectCompleted(ctx context.Context) error {
 	if p.durable == nil {
 		return nil
@@ -684,15 +735,27 @@ func (m *memoryConsolidationJournal) Collect(_ context.Context, position int64) 
 // for, so a hung model call can never hold the subscriber. The timeout is
 // logged against the episode's resource, then returned as
 // ErrFactExtractionTimeout for the subscriber's retry-then-park machinery.
+//
+// Each call holds one of slots until the extractor actually returns, so an
+// abandoned call keeps its slot. With every slot held the call is refused at
+// once with ErrFactExtractionBusy and the extractor is not called. nil slots
+// are unbounded.
 func extractWithinLimit(
 	ctx context.Context,
 	extractor entities.FactExtractor,
+	slots extractionSlots,
 	obs entities.EpisodeObservation,
 	related []entities.ExistingFact,
 	limit time.Duration,
 	logger entities.Logger,
 ) ([]entities.FactCandidate, error) {
+	if !slots.acquire() {
+		logger.Error(ctx, "consolidation: too many fact extractions outstanding; the episode is retried, then parked",
+			"resource", obs.ResourceID, "outstanding", cap(slots))
+		return nil, ErrFactExtractionBusy
+	}
 	if limit <= 0 {
+		defer slots.release()
 		return extractor.ExtractFacts(ctx, obs, related)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, limit)
@@ -711,6 +774,8 @@ func extractWithinLimit(
 			if p := recover(); p != nil {
 				r = result{err: fmt.Errorf("consolidation: fact extractor panicked: %v", p)}
 			}
+			// Only now has the extractor returned: free its slot.
+			slots.release()
 			done <- r
 		}()
 		r.candidates, r.err = extractor.ExtractFacts(callCtx, obs, related)

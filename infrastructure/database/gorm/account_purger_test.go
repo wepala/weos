@@ -603,6 +603,41 @@ func TestAccountPurger_EnumerateLeavesOutAResourceThatMovedOut(t *testing.T) {
 	}
 }
 
+// TestAccountPurger_ConsolidationPlanGoesWhenTheProjectionRowIsMissing: a
+// resource whose projection row is already gone is known only by the events
+// that name the account. Its consolidation plan holds the account's private
+// statements, so erasure removes it with those events; a plan for a resource
+// that moved to another account stays.
+func TestAccountPurger_ConsolidationPlanGoesWhenTheProjectionRowIsMissing(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-quay")
+	f.person("ops", "acct-harbor")
+	// urn:note:gone has events naming acct-harbor and no resources row.
+	f.event("ev-gone", "urn:note:gone", "tx-gone", "acct-harbor")
+	j, err := NewConsolidationJournal(f.db)
+	f.must(err)
+	ctx := context.Background()
+	_, err = j.Begin(ctx, "ev-gone", "urn:note:gone", 1, []byte(`[{"statement":"Harbor's private plan"}]`))
+	f.must(err)
+	_, err = j.Begin(ctx, "ev-other", "urn:note:quay", 2, []byte(`[{"statement":"Quay's plan"}]`))
+	f.must(err)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(ctx, "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if n := f.count("events", "aggregate_id = ?", "urn:note:gone"); n != 0 {
+		t.Fatalf("the resource's events survived (%d); the test needs them erased", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:note:gone"); n != 0 {
+		t.Errorf("a plan for a resource with no projection row survived erasure (%d rows)", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:note:quay"); n != 1 {
+		t.Errorf("another account's plan was deleted (%d rows left)", n)
+	}
+}
+
 // TestAccountPurger_ConsolidationPlansGoWithTheAccount: an in-flight
 // consolidation plan holds statements distilled from the account's notes, so
 // erasure removes it with the account's resources and leaves others' alone.

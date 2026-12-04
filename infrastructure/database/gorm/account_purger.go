@@ -366,17 +366,24 @@ func (p *AccountPurger) purgeEvents(tx *gorm.DB, facts *accountFacts, report *re
 
 // purgeResourceIndexes removes what is keyed by the account's resource URNs:
 // event references, permissions, triples, the lexical index, and memory
-// consolidation's in-flight plans (statements distilled from the account's
-// notes).
+// consolidation's journal rows (plans hold statements distilled from the
+// account's notes).
+//
+// The journal rows are deleted by every aggregate being deleted, not only by
+// the resource URNs: a resource whose projection row is already gone is not
+// in resourceURNs, but its events name the account, so it is in aggregates —
+// and its plan must go with its events. aggregates leaves out a resource whose
+// history moved it to another account, so that account's plans stay.
 func purgeResourceIndexes(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeReport) error {
 	search := tx.Migrator().HasTable("resource_search")
-	journal := tx.Migrator().HasTable(consolidationJournalTable)
-	return forEachChunk(facts.resourceURNs, func(chunk []string) error {
-		if journal {
-			if err := tx.Exec("DELETE FROM "+consolidationJournalTable+" WHERE resource_id IN ?", chunk).Error; err != nil {
-				return fmt.Errorf("account erasure: delete consolidation plans: %w", err)
-			}
+	if tx.Migrator().HasTable(consolidationJournalTable) {
+		if err := forEachChunk(facts.aggregates, func(chunk []string) error {
+			return tx.Exec("DELETE FROM "+consolidationJournalTable+" WHERE resource_id IN ?", chunk).Error
+		}); err != nil {
+			return fmt.Errorf("account erasure: delete consolidation plans: %w", err)
 		}
+	}
+	return forEachChunk(facts.resourceURNs, func(chunk []string) error {
 		if err := tx.Exec("DELETE FROM event_references WHERE resource_urn IN ?", chunk).Error; err != nil {
 			return fmt.Errorf("account erasure: delete event references: %w", err)
 		}

@@ -136,6 +136,53 @@ func TestAtLeastOnceCheckpoint_ResetWinsOverInFlightBatch(t *testing.T) {
 	}
 }
 
+// TestAtLeastOnceCheckpoint_ResetToTheAcquiredPositionWins is wm-2tzgl3: a
+// reset to the very position an in-flight batch acquired (a batch at 0 and
+// `worker checkpoint reset consolidation 0`) must still win — by this store's
+// Reset or by pericarp's, which the CLI may use — and back-to-back cycles with
+// no reset must still commit.
+func TestAtLeastOnceCheckpoint_ResetToTheAcquiredPositionWins(t *testing.T) {
+	store, db := newAtLeastOnceStore(t)
+	ctx := context.Background()
+	pericarpStore, err := subscriptions.NewGormCheckpointStore(db)
+	if err != nil {
+		t.Fatalf("pericarp store: %v", err)
+	}
+	for _, c := range []struct {
+		name  string
+		reset func() error
+	}{
+		{"this store's reset", func() error { return store.Reset(ctx, "consolidation", 0) }},
+		{"pericarp's reset", func() error { return pericarpStore.Reset(ctx, "consolidation", 0) }},
+	} {
+		batch, ok, err := store.Acquire(ctx, "consolidation")
+		if err != nil || !ok || batch.Position() != 0 {
+			t.Fatalf("%s: acquire: ok=%v err=%v", c.name, ok, err)
+		}
+		if err := c.reset(); err != nil {
+			t.Fatalf("%s: reset: %v", c.name, err)
+		}
+		if err := batch.Commit(ctx, 20); err == nil || !strings.Contains(err.Error(), "moved during the batch") {
+			t.Fatalf("%s: commit after a reset to the acquired position = %v; want it abandoned", c.name, err)
+		}
+		if pos, err := store.Position(ctx, "consolidation"); err != nil || pos != 0 {
+			t.Fatalf("%s: position = %d (err=%v); the reset to 0 was overwritten", c.name, pos, err)
+		}
+	}
+	for i, want := range []int64{5, 9, 12} {
+		batch, ok, err := store.Acquire(ctx, "consolidation")
+		if err != nil || !ok {
+			t.Fatalf("cycle %d: acquire: ok=%v err=%v", i, ok, err)
+		}
+		if err := batch.Commit(ctx, want); err != nil {
+			t.Fatalf("cycle %d: commit with no reset: %v", i, err)
+		}
+		if pos, err := store.Position(ctx, "consolidation"); err != nil || pos != want {
+			t.Fatalf("cycle %d: position = %d (err=%v); want %d", i, pos, err, want)
+		}
+	}
+}
+
 // TestAtLeastOnceCheckpoint_SharesTableWithGormStore: both stores read and
 // write the same row, so a group can move between them and the operator CLI
 // sees one checkpoint.

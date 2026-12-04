@@ -297,6 +297,37 @@ func TestConsolidationHandler_CompletionMarkersAreCollectedPastTheCheckpoint(t *
 	}
 }
 
+// TestConsolidationHandler_ParkedReplayKeepsItsCompletionMarker: a parked
+// episode's checkpoint is already past it. Its replay must leave its own
+// completion marker in place, so that if clearing the parked row fails and the
+// fact's projection did not land, the next replay does not ask the model again
+// or write the fact twice.
+func TestConsolidationHandler_ParkedReplayKeepsItsCompletionMarker(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	store.hideCreate = 1
+	ex := &fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Akeem bases PRs on the v3 branch"}}}
+	published, tx := episode("note", "urn:note:1", "tx1", "ev1")
+	published.Position = 12
+	checkpoint := int64(40) // the episode was parked; the checkpoint moved on past it
+	journal := newMemoryConsolidationJournal()
+	h := durableHandler(t, ex, store, journal, map[string][]domain.EventEnvelope[any]{"tx1": tx}, &checkpoint)
+	ctx := context.Background()
+
+	if err := h(ctx, published); err != nil {
+		t.Fatalf("parked replay: %v", err)
+	}
+	if e, ok, _ := journal.Lookup(ctx, published.ID); !ok || !e.Complete { //nolint:errcheck // memory journal
+		t.Fatalf("after the parked replay the entry is %+v, %v; want its completion marker kept", e, ok)
+	}
+	if err := h(ctx, published); err != nil {
+		t.Fatalf("second parked replay: %v", err)
+	}
+	if ex.calls != 1 || len(store.created) != 1 {
+		t.Fatalf("second parked replay: model calls=%d, facts written=%d; want 1 and 1", ex.calls, len(store.created))
+	}
+}
+
 // TestConsolidationHandler_SupersessionCutAfterInvalidationLandsTheSuccessor:
 // the predecessor is retired, the successor write fails; the retry must write
 // the successor (with its revision link) and not retire the predecessor again.
