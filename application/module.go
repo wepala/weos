@@ -223,6 +223,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// episodic events into fact resources with PROV-O provenance.
 		fx.Provide(infraagents.ProvideADKConfig),
 		fx.Provide(ProvideFactExtractor),
+		// The journal that makes an episode's fact writes resumable under the
+		// group's at-least-once checkpoint (wm-56nzax.5).
+		fx.Provide(gorm.ProvideConsolidationJournal),
 		fx.Provide(AsSubscriberGroups(ProvideConsolidationGroup)),
 		// Working memory: just-written facts read from the synchronous SQL
 		// projection so recall sees them before the graph checkpoint catches up.

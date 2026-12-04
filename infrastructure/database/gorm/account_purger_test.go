@@ -602,3 +602,36 @@ func TestAccountPurger_EnumerateLeavesOutAResourceThatMovedOut(t *testing.T) {
 		t.Errorf("Enumerate resource URNs = %v, want %v — a moved resource's graph data is not the account's", urns, want)
 	}
 }
+
+// TestAccountPurger_ConsolidationPlansGoWithTheAccount: an in-flight
+// consolidation plan holds statements distilled from the account's notes, so
+// erasure removes it with the account's resources and leaves others' alone.
+func TestAccountPurger_ConsolidationPlansGoWithTheAccount(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-quay")
+	f.person("ops", "acct-harbor")
+	f.person("dock", "acct-quay")
+	f.recipe("urn:recipe:h1", "acct-harbor", "ops")
+	f.recipe("urn:recipe:q1", "acct-quay", "dock")
+	f.event("ev-h1", "urn:recipe:h1", "tx-h1", "acct-harbor")
+	f.event("ev-q1", "urn:recipe:q1", "tx-q1", "acct-quay")
+	j, err := NewConsolidationJournal(f.db)
+	f.must(err)
+	ctx := context.Background()
+	_, err = j.Begin(ctx, "ev-h1", "urn:recipe:h1", []byte(`[{"statement":"Harbor's private plan"}]`))
+	f.must(err)
+	_, err = j.Begin(ctx, "ev-q1", "urn:recipe:q1", []byte(`[{"statement":"Quay's plan"}]`))
+	f.must(err)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(ctx, "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:h1"); n != 0 {
+		t.Errorf("the erased account's consolidation plan survived (%d rows)", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:q1"); n != 1 {
+		t.Errorf("another account's consolidation plan was deleted (%d rows left)", n)
+	}
+}

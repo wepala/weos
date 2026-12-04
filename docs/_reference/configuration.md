@@ -32,7 +32,7 @@ WeOS configuration is loaded in layers, with each step overriding the previous.
 | `InstanceAdminAccountID` | string | `""` | `INSTANCE_ADMIN_ACCOUNT` | Account whose owners and admins, acting in it, may change resource types and install presets over HTTP. Unset: any signed-in account may (see [Environment Variables]({% link _reference/environment-variables.md %})) |
 | `LLM.GeminiAPIKey` | string | `""` | `GEMINI_API_KEY` | Google Gemini API key |
 | `LLM.GeminiModel` | string | `"gemini-3.8-flash"` | `GEMINI_MODEL` | Gemini model ID |
-| `LLM.FactExtractionTimeout` | integer seconds (`time.Duration` in Go) | `120` (2 minutes) | `CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS` | Time limit on one memory-consolidation model call. A call past it is abandoned, logged, and fails the episode, which the consolidation subscriber retries and then parks. Only a positive whole number of seconds is read; anything else keeps the default. In Go, zero means the default |
+| `LLM.FactExtractionTimeout` | integer seconds (`time.Duration` in Go) | `120` (2 minutes) | `CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS` | Time limit on one memory-consolidation model call. A call past it is abandoned, logged, and fails the episode, which the consolidation subscriber retries and then parks. Only a positive whole number of seconds is read; anything else keeps the default and is named in one WARN at boot. In Go, zero means the default |
 | `BigQueryProjectID` | string | `""` | `BIGQUERY_PROJECT_ID` | BigQuery project ID (dual-write event store) |
 | `BigQueryDatasetID` | string | `""` | `BIGQUERY_DATASET_ID` | BigQuery dataset ID |
 | `BigQueryTableID` | string | `""` | `BIGQUERY_TABLE_ID` | BigQuery table ID |

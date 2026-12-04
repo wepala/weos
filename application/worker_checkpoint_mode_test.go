@@ -17,7 +17,11 @@ package application
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
+
+	weosgorm "github.com/wepala/weos/v3/infrastructure/database/gorm"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/subscriptions"
@@ -75,5 +79,114 @@ func TestManager_CheckpointStorePerGroup(t *testing.T) {
 				t.Error("falling back from an unwired at-least-once store must warn")
 			}
 		})
+	}
+}
+
+// TestManager_AtLeastOnceGroupReplaysParkedOutsideATransaction is finding
+// wm-du7fra: `worker parked replay` for an at-least-once group on SQLite runs
+// the handler with no transaction attached, while an in-batch group keeps
+// pericarp's transactional replay.
+func TestManager_AtLeastOnceGroupReplaysParkedOutsideATransaction(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	env.appendEvents(t, 0, 2)
+	atLeastOnce, err := weosgorm.NewAtLeastOnceCheckpointStore(env.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parking, err := weosgorm.NewAtLeastOnceParkingLot(env.db, env.parking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inTx := map[string]bool{}
+	var mu sync.Mutex
+	record := func(group string) subscriptions.Handler {
+		return func(ctx context.Context, _ domain.EventEnvelope[any]) error {
+			mu.Lock()
+			inTx[group] = subscriptions.TxFromContext(ctx) != nil
+			mu.Unlock()
+			return nil
+		}
+	}
+	m, err := NewManager(ManagerParams{
+		EventStore:             env.eventStore,
+		Checkpoints:            env.checkpoints,
+		AtLeastOnceCheckpoints: atLeastOnce,
+		AtLeastOnceParking:     parking,
+		Parking:                env.parking,
+		Config:                 sqliteWorkerConfig(),
+		Groups: []SubscriberGroup{
+			{Name: "consolidation", Handler: record("consolidation"), Checkpoint: CheckpointAtLeastOnce},
+			{Name: "display-values", Handler: record("display-values")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, group := range []string{"consolidation", "display-values"} {
+		if err := env.parking.Park(ctx, subscriptions.ParkedEvent{
+			Subscriber: group, EventID: "evt-0001", EventType: "Test.Happened", Position: 1,
+			Error: "boom", Attempts: 1, ParkedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ReplayParked(ctx, group, "evt-0001"); err != nil {
+			t.Fatalf("replay %s: %v", group, err)
+		}
+	}
+	if inTx["consolidation"] {
+		t.Error("the at-least-once group's replay ran inside a transaction")
+	}
+	if !inTx["display-values"] {
+		t.Error("the in-batch group's replay lost pericarp's transaction")
+	}
+}
+
+// TestManager_ReportsParkedEventsAtStart is finding wm-9cxh32: a start names
+// each launched group's parked events — through the group's own report when it
+// has one, and with a generic warning otherwise.
+func TestManager_ReportsParkedEventsAtStart(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	ctx := context.Background()
+	for _, p := range []subscriptions.ParkedEvent{
+		{Subscriber: "consolidation", EventID: "e1", Error: ErrFactExtractionTimeout.Error() + " after 2m0s"},
+		{Subscriber: "consolidation", EventID: "e2", Error: "quota exceeded"},
+		{Subscriber: "display-values", EventID: "e3", Error: "boom"},
+	} {
+		p.ParkedAt, p.Attempts = time.Now(), 1
+		if err := env.parking.Park(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logger := &capturingLogger{}
+	m, err := NewManager(ManagerParams{
+		EventStore:  env.eventStore,
+		Checkpoints: env.checkpoints,
+		Parking:     env.parking,
+		Notifier:    subscriptions.NewInProcessNotifier(),
+		Config:      sqliteWorkerConfig(),
+		Logger:      logger,
+		Groups: []SubscriberGroup{
+			{Name: "consolidation", Handler: noopHandler, ReportParked: reportParkedEpisodes(logger)},
+			{Name: "display-values", Handler: noopHandler},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stopManager(t, m)
+
+	if v, ok := logger.field(parkedEpisodesMessage, "parked"); !ok || v != 2 {
+		t.Errorf("consolidation parked count = %v (logged %v); want 2", v, ok)
+	}
+	if v, _ := logger.field(parkedEpisodesMessage, "extraction_timed_out"); v != 1 {
+		t.Errorf("timed-out count = %v; want 1", v)
+	}
+	if v, ok := logger.field("worker: parked events await replay; list them with `weos worker parked list`",
+		"count"); !ok || v != 1 {
+		t.Errorf("generic parked warning count = %v (logged %v); want 1", v, ok)
 	}
 }

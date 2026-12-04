@@ -160,3 +160,23 @@ func TestLLMConfig_ExtractionTimeoutDefaultsBelowDispatchTimeout(t *testing.T) {
 		t.Fatalf("set value = %s; want 3s", got)
 	}
 }
+
+// TestProvideConsolidationGroup_WarnsOnAnIgnoredExtractionTimeout: a value the
+// config ignored is named once at boot with the limit actually applied.
+func TestProvideConsolidationGroup_WarnsOnAnIgnoredExtractionTimeout(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.LLM.FactExtractionTimeoutIgnored = "2m"
+	logger := &capturingLogger{}
+	ProvideConsolidationGroup(ConsolidationGroupParams{
+		Registry: NewPresetRegistry(),
+		Logger:   logger,
+		Config:   cfg,
+	})
+	if v, ok := logger.field(extractionTimeoutIgnoredMessage, "value"); !ok || v != "2m" {
+		t.Fatalf("ignored value not logged (value=%v, ok=%v)", v, ok)
+	}
+	if v, _ := logger.field(extractionTimeoutIgnoredMessage, "kept"); v != config.DefaultFactExtractionTimeout.String() {
+		t.Fatalf("kept = %v; want %s", v, config.DefaultFactExtractionTimeout)
+	}
+}

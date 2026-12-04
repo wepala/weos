@@ -39,7 +39,7 @@ import (
 // checkpoint advance is one short write at Commit. The price is the delivery
 // guarantee: a crash between a handler's writes and the advance replays the
 // batch, so a group may use this store only when its handler is idempotent on
-// its own (consolidation's prov:wasDerivedFrom check). Savepoints are no-ops:
+// its own (consolidation's recorded plan and prov:wasDerivedFrom check). Savepoints are no-ops:
 // a failed attempt's earlier writes are not undone, so a retried handler must
 // tolerate them too.
 //

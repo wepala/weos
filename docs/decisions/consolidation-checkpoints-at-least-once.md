@@ -60,14 +60,49 @@ Copied from decision point 4 of the approved design record.
    shares the `subscriber_checkpoints` table with pericarp's store, so position, lag and
    `worker checkpoint reset` read and move one row whichever store a group runs on. Batches for one
    subscriber are serialized in-process; one process per SQLite file is assumed, as it already is.
-3. **Consolidation chooses `CheckpointAtLeastOnce`.** Its handler is idempotent on its own: it skips an
-   episode a fact already records as `prov:wasDerivedFrom`. A batch replayed after a crash records no
-   second fact.
+3. **Consolidation chooses `CheckpointAtLeastOnce`, and makes an episode resumable.** Without the
+   batch transaction an episode's writes (several facts, and the invalidation of a fact one of them
+   supersedes) commit one at a time, and core cannot give the resource service one shared transaction
+   for them: pericarp's ambient-transaction key is unexported, and only a subscriber batch or a parked
+   replay can attach one. So instead of atomic, an episode is made resumable:
+   - The model's answer becomes a plan, recorded in a small journal
+     (`repositories.ConsolidationJournal`, table `consolidation_pending_episodes`) just before the
+     first write and removed just after the last. A retry or a replay that finds a plan finishes it
+     from the journal, **without a second model call**.
+   - Each planned fact is written only if no fact with its statement already derives from the episode
+     (`prov:wasDerivedFrom`), read fresh just before the write — so a resumed plan writes nothing twice.
+   - The fact a planned fact supersedes is read fresh just before it is invalidated, and invalidated
+     from that fresh state; if it changed while the model was answering, it is left alone and the new
+     fact is recorded without a revision link (logged).
+   - Just before the plan is recorded, the episode is re-checked against a fresh read; if another writer
+     consolidated it meanwhile (a second process on the same file, which the at-least-once batch does
+     not exclude), this answer is discarded. The journal's insert-if-absent makes two writers of one
+     episode follow one plan.
+   - An episode whose facts exist and whose plan is gone is complete; a replay skips it without a model
+     call.
+
+   The journal is subscriber bookkeeping, like the checkpoint and parked-event tables, not entity state
+   (Article I): the facts themselves go through the resource service. Its rows hold statements
+   distilled from a person's notes, so account erasure deletes them with the account's resources.
 4. **`ExtractFacts` has a time limit.** `LLMConfig.FactExtractionTimeout`
    (`CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS`, default 2 minutes — below the 5-minute dispatch
    timeout). A call that outruns it is abandoned (a call that ignores its context is not waited for),
    logged against the episode's resource, and fails the episode with `ErrFactExtractionTimeout`; the
-   subscriber retries it and then parks it for `worker parked replay`, like any failing event.
+   subscriber retries it and then parks it for `worker parked replay`, like any failing event. A
+   `CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS` value that is not a positive whole number of seconds is
+   ignored and named in one WARN at boot with the limit applied. The limit applies on Postgres too,
+   where no writer is held; a model call past 2 minutes is treated as hung there as well.
+5. **Parked episodes are reported, not replayed automatically.** At every worker start the group logs
+   one WARN with how many notes are parked and how many of them timed out, and the replay command. They
+   are not replayed unasked: each already failed every retry, and replaying at every boot would spend a
+   full time limit per note to fail the same way while the model is slow or down. Any other group with
+   parked events gets a generic WARN with its count.
+6. **`worker parked replay` runs outside a transaction for this group.** pericarp's
+   `GormParkingLot.Replay` runs the handler inside one write transaction with the row delete, which on
+   SQLite would hold the writer for the whole model call. An at-least-once group on SQLite gets
+   `AtLeastOnceParkingLot` (`infrastructure/database/gorm/at_least_once_parking.go`): pericarp's Park and
+   List, and a Replay that runs the handler with no transaction around it and then deletes the row in one
+   short statement. A failed replay leaves the row parked.
 
 No pericarp change.
 
@@ -75,10 +110,15 @@ No pericarp change.
 
 - No healthy write waits at the gate behind a model call, so `EVENT_DISPATCH_TIMEOUT_SECONDS` goes back
   to bounding only a truly hung handler.
-- The consolidation group's delivery is at-least-once, not exactly-once. The cost is a second model
-  call for an episode whose model call answered but whose fact write never committed (a crash or a
-  failed write in between). An episode whose fact did commit is skipped on replay without a model call.
-- A failed handler attempt's earlier writes are not rolled back. Consolidation tolerates that: a
-  superseded fact is invalidated before its successor is written, and the second attempt's
-  invalidation is a no-op.
+- The consolidation group's delivery is at-least-once, not exactly-once. What that costs now: the model
+  is asked a second time for an episode only when the process dies after the model answered and
+  before the plan was recorded. An episode cut anywhere after that — between two fact writes, or
+  between an invalidation and its successor — is finished from its plan on the retry or the replay,
+  with no fact lost, none written twice, and no second model call. A complete episode is skipped on
+  replay without a model call.
+- A failed handler attempt's earlier writes are not rolled back; the plan is what makes the next
+  attempt finish them instead of skipping them.
+- Two processes on one SQLite file are still outside the design: the fresh re-check and the shared
+  plan narrow the window for a duplicate fact to the moment between one writer's fresh read and its
+  write, but do not close it.
 - A group that is not idempotent on its own must not choose `CheckpointAtLeastOnce`.

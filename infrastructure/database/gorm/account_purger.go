@@ -365,10 +365,18 @@ func (p *AccountPurger) purgeEvents(tx *gorm.DB, facts *accountFacts, report *re
 }
 
 // purgeResourceIndexes removes what is keyed by the account's resource URNs:
-// event references, permissions, triples, and the lexical index.
+// event references, permissions, triples, the lexical index, and memory
+// consolidation's in-flight plans (statements distilled from the account's
+// notes).
 func purgeResourceIndexes(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeReport) error {
 	search := tx.Migrator().HasTable("resource_search")
+	journal := tx.Migrator().HasTable(consolidationJournalTable)
 	return forEachChunk(facts.resourceURNs, func(chunk []string) error {
+		if journal {
+			if err := tx.Exec("DELETE FROM "+consolidationJournalTable+" WHERE resource_id IN ?", chunk).Error; err != nil {
+				return fmt.Errorf("account erasure: delete consolidation plans: %w", err)
+			}
+		}
 		if err := tx.Exec("DELETE FROM event_references WHERE resource_urn IN ?", chunk).Error; err != nil {
 			return fmt.Errorf("account erasure: delete event references: %w", err)
 		}

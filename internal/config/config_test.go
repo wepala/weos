@@ -472,15 +472,16 @@ func TestLoadFromEnvironment_EventDispatchTimeoutZeroSetsTheSentinel(t *testing.
 
 func TestLoadFromEnvironment_ConsolidationExtractionTimeout(t *testing.T) {
 	cases := []struct {
-		value string
-		want  time.Duration
+		value   string
+		want    time.Duration
+		ignored string // the value LoadFromEnvironment reports it ignored
 	}{
-		{"30", 30 * time.Second},
-		{" 30 ", 30 * time.Second},
-		{"0", DefaultFactExtractionTimeout}, // no "off": an unbounded model call is what this prevents
-		{"-5", DefaultFactExtractionTimeout},
-		{"2m", DefaultFactExtractionTimeout},
-		{"9223372037", DefaultFactExtractionTimeout},
+		{"30", 30 * time.Second, ""},
+		{" 30 ", 30 * time.Second, ""},
+		{"0", DefaultFactExtractionTimeout, "0"}, // no "off": an unbounded model call is what this prevents
+		{"-5", DefaultFactExtractionTimeout, "-5"},
+		{"2m", DefaultFactExtractionTimeout, "2m"},
+		{"9223372037", DefaultFactExtractionTimeout, "9223372037"},
 	}
 	for _, c := range cases {
 		t.Run(c.value, func(t *testing.T) {
@@ -490,6 +491,10 @@ func TestLoadFromEnvironment_ConsolidationExtractionTimeout(t *testing.T) {
 			if got := cfg.LLM.ExtractionTimeout(); got != c.want {
 				t.Errorf("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS=%q: ExtractionTimeout() = %s, want %s",
 					c.value, got, c.want)
+			}
+			if cfg.LLM.FactExtractionTimeoutIgnored != c.ignored {
+				t.Errorf("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS=%q: FactExtractionTimeoutIgnored = %q, want %q",
+					c.value, cfg.LLM.FactExtractionTimeoutIgnored, c.ignored)
 			}
 		})
 	}

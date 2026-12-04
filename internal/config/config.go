@@ -596,6 +596,12 @@ type LLMConfig struct {
 	// retries and then parks — so a hung model cannot hold the consolidation
 	// subscriber for ever. Zero or less means DefaultFactExtractionTimeout.
 	FactExtractionTimeout time.Duration
+
+	// FactExtractionTimeoutIgnored holds a CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS
+	// value that was not a positive whole number of seconds a time.Duration
+	// holds; FactExtractionTimeout kept its value. The consolidation group logs
+	// it once at boot, because the config is loaded before any logger exists.
+	FactExtractionTimeoutIgnored string
 }
 
 // DefaultFactExtractionTimeout is the bound on one consolidation model call
@@ -797,8 +803,11 @@ func (c *Config) LoadFromEnvironment() {
 	// current value. There is deliberately no "off": an unbounded model call
 	// is what this bound exists to prevent.
 	if v := os.Getenv("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS"); v != "" {
+		c.LLM.FactExtractionTimeoutIgnored = ""
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 && int64(n) <= maxDispatchTimeoutSeconds {
 			c.LLM.FactExtractionTimeout = time.Duration(n) * time.Second
+		} else {
+			c.LLM.FactExtractionTimeoutIgnored = v
 		}
 	}
 

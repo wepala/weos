@@ -51,6 +51,7 @@ func WorkerModule() fx.Option {
 		fx.Provide(ProvideCheckpointPositions),
 		fx.Provide(ProvideRunningGroups),
 		fx.Provide(ProvideParkingLot),
+		fx.Provide(ProvideAtLeastOnceParkingLot),
 		fx.Provide(ProvideWorkerManager),
 		fx.Invoke(runWorkerManager),
 	)
@@ -154,6 +155,19 @@ func ProvideParkingLot(db *gorm.DB) (subscriptions.ParkingLot, error) {
 	return lot, nil
 }
 
+// ProvideAtLeastOnceParkingLot supplies the parking lot for
+// CheckpointAtLeastOnce groups: pericarp's, except that Replay runs the
+// handler outside a write transaction.
+func ProvideAtLeastOnceParkingLot(
+	db *gorm.DB, lot subscriptions.ParkingLot,
+) (*weosgorm.AtLeastOnceParkingLot, error) {
+	p, err := weosgorm.NewAtLeastOnceParkingLot(db, lot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create at-least-once parking lot: %w", err)
+	}
+	return p, nil
+}
+
 // workerManagerParams collects the Manager's dependencies, including every
 // SubscriberGroup contributed via the value group.
 type workerManagerParams struct {
@@ -161,12 +175,15 @@ type workerManagerParams struct {
 	EventStore  domain.EventStore
 	Checkpoints subscriptions.CheckpointStore
 	AtLeastOnce *weosgorm.AtLeastOnceCheckpointStore
-	Ensure      EnsureCheckpointFunc
-	Parking     subscriptions.ParkingLot
-	Notifier    *subscriptions.InProcessNotifier
-	Config      config.Config
-	Logger      entities.Logger
-	Groups      []SubscriberGroup `group:"subscriber_groups"`
+	// AtLeastOnceParking is optional so a graph without it keeps pericarp's
+	// replay rather than failing to build the Manager.
+	AtLeastOnceParking *weosgorm.AtLeastOnceParkingLot `optional:"true"`
+	Ensure             EnsureCheckpointFunc
+	Parking            subscriptions.ParkingLot
+	Notifier           *subscriptions.InProcessNotifier
+	Config             config.Config
+	Logger             entities.Logger
+	Groups             []SubscriberGroup `group:"subscriber_groups"`
 }
 
 // ProvideWorkerManager constructs the subscriber Manager from the registered
@@ -190,6 +207,7 @@ func ProvideWorkerManager(p workerManagerParams) (*Manager, error) {
 		// A nil pointer must stay a nil interface, or checkpointsFor would
 		// pick a store it cannot call.
 		AtLeastOnceCheckpoints: atLeastOnceStore(p.AtLeastOnce),
+		AtLeastOnceParking:     atLeastOnceParking(p.AtLeastOnceParking),
 		Parking:                p.Parking,
 		Notifier:               p.Notifier,
 		Config:                 p.Config,
@@ -207,6 +225,15 @@ func atLeastOnceStore(s *weosgorm.AtLeastOnceCheckpointStore) subscriptions.Chec
 		return nil
 	}
 	return s
+}
+
+// atLeastOnceParking converts the concrete lot to the interface, keeping nil
+// as a nil interface rather than a typed nil.
+func atLeastOnceParking(p *weosgorm.AtLeastOnceParkingLot) subscriptions.ParkingLot {
+	if p == nil {
+		return nil
+	}
+	return p
 }
 
 // hasSubscriberGroup reports whether a group with the given name was registered,

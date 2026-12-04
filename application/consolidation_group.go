@@ -22,8 +22,10 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	appagents "github.com/wepala/weos/v3/application/agents"
@@ -45,6 +47,12 @@ const consolidationAttribution = "weos:consolidation"
 // are never consolidation-eligible, even when a preset (incorrectly) declares
 // them — facts about facts would loop the subscriber back onto its own output.
 var memoryTypeSlugs = map[string]bool{"fact": true, "playbook": true}
+
+// extractionTimeoutIgnoredMessage is the boot warning for a
+// CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS value that is not a positive whole
+// number of seconds.
+const extractionTimeoutIgnoredMessage = "CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS ignored: " +
+	"not a positive whole number of seconds, or too large; the extraction time limit keeps its value"
 
 // ErrFactExtractionTimeout is the error an episode fails with when its model
 // call outruns the extraction time limit (config LLMConfig.ExtractionTimeout).
@@ -90,6 +98,10 @@ type ConsolidationGroupParams struct {
 	Registry   *PresetRegistry
 	Logger     entities.Logger
 	Config     config.Config
+	// Journal records an episode's planned fact writes while they are in
+	// flight. Absent, an in-process journal stands in (resumes within one
+	// process lifetime only).
+	Journal repositories.ConsolidationJournal `optional:"true"`
 }
 
 // ProvideConsolidationGroup contributes the "consolidation" subscriber group
@@ -106,12 +118,18 @@ type ConsolidationGroupParams struct {
 //
 // The group checkpoints at-least-once (CheckpointAtLeastOnce): on SQLite its
 // batch holds no write transaction, so the model call never holds the one
-// writer while other requests queue for it (wm-56nzax.5). The handler is
-// idempotent on its own — it skips an episode a fact already derives from —
-// so a batch replayed after a crash records nothing twice; at worst it calls
-// the model again for an episode whose fact never landed. Each model call is
-// bounded by the configured extraction time limit.
+// writer while other requests queue for it (wm-56nzax.5). The policy makes a
+// replay safe on its own (see consolidationPolicy): a complete episode is
+// skipped without a model call; an episode cut between its writes is finished
+// from its recorded plan, again without a model call and without writing a
+// fact twice. The model is asked twice only when the process dies after the
+// model answered and before the plan was recorded. Each model call is bounded
+// by the configured extraction time limit.
 func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
+	if v := p.Config.LLM.FactExtractionTimeoutIgnored; v != "" {
+		p.Logger.Warn(context.Background(), extractionTimeoutIgnoredMessage,
+			"value", v, "kept", p.Config.LLM.ExtractionTimeout().String())
+	}
 	if p.Extractor == nil {
 		p.Logger.Debug(context.Background(),
 			"consolidation: no fact extractor, consolidation subscriber not registered")
@@ -124,21 +142,49 @@ func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 				"consolidation subscriber not registered")
 		return nil
 	}
+	journal := p.Journal
+	if journal == nil {
+		journal = newMemoryConsolidationJournal()
+	}
+	policy := &consolidationPolicy{
+		eventStore: p.EventStore, extractor: p.Extractor, store: p.Service, typeRepo: p.TypeRepo,
+		eligible: eligible, extractionLimit: p.Config.LLM.ExtractionTimeout(),
+		journal: journal, logger: p.Logger,
+	}
 	return []SubscriberGroup{{
-		Name: "consolidation",
-		Handler: consolidationHandler(p.EventStore, p.Extractor, p.Service, p.TypeRepo, eligible,
-			p.Config.LLM.ExtractionTimeout(), p.Logger),
-		StartAtHead: true,
-		Checkpoint:  CheckpointAtLeastOnce,
+		Name:         "consolidation",
+		Handler:      policy.handle,
+		StartAtHead:  true,
+		Checkpoint:   CheckpointAtLeastOnce,
+		ReportParked: reportParkedEpisodes(p.Logger),
 	}}
 }
 
-// consolidationHandler distills episodic Resource.Published events into fact
-// resources, for resource types a preset explicitly declared eligible.
-// Structured domain types are already semantic memory (typed data plus graph
-// projection), so eligibility is an allowlist: anything undeclared is skipped.
-// Idempotence under checkpoint replay comes from dedup on the
-// prov:wasDerivedFrom source event IDs already recorded on existing facts.
+// parkedEpisodesMessage is the boot warning for consolidation's parked
+// episodes: notes that never became facts and will not until replayed.
+const parkedEpisodesMessage = "consolidation: notes are parked and have not become facts; " +
+	"replay them with `weos worker parked replay consolidation <event-id>` " +
+	"(list them with `weos worker parked list --subscriber consolidation`)"
+
+// reportParkedEpisodes warns once per start how many episodes are parked, and
+// how many of them because the model call outran the extraction time limit.
+// They are not replayed automatically: each one already failed every retry,
+// and an unasked replay at every boot would spend a full time limit per note
+// to fail the same way while the model is still slow or down.
+func reportParkedEpisodes(logger entities.Logger) func(context.Context, []subscriptions.ParkedEvent) {
+	return func(ctx context.Context, parked []subscriptions.ParkedEvent) {
+		timedOut := 0
+		for _, e := range parked {
+			if strings.Contains(e.Error, ErrFactExtractionTimeout.Error()) {
+				timedOut++
+			}
+		}
+		logger.Warn(ctx, parkedEpisodesMessage, "parked", len(parked), "extraction_timed_out", timedOut)
+	}
+}
+
+// consolidationHandler builds the consolidation handler with an in-process
+// journal: the unit tests' entry point, where no database is wired.
 func consolidationHandler(
 	eventStore domain.EventStore,
 	extractor entities.FactExtractor,
@@ -148,60 +194,373 @@ func consolidationHandler(
 	extractionLimit time.Duration,
 	logger entities.Logger,
 ) subscriptions.Handler {
-	return func(ctx context.Context, event domain.EventEnvelope[any]) error {
-		if event.EventType != "Resource.Published" || event.TransactionID == "" {
-			return nil
-		}
-		txEvents, err := eventStore.GetEventsByTransactionID(ctx, event.TransactionID)
+	return (&consolidationPolicy{
+		eventStore: eventStore, extractor: extractor, store: store, typeRepo: typeRepo,
+		eligible: eligible, extractionLimit: extractionLimit,
+		journal: newMemoryConsolidationJournal(), logger: logger,
+	}).handle
+}
+
+// consolidationPolicy distills episodic Resource.Published events into fact
+// resources, for resource types a preset explicitly declared eligible.
+// Structured domain types are already semantic memory (typed data plus graph
+// projection), so eligibility is an allowlist: anything undeclared is skipped.
+//
+// An episode's facts are written one at a time, each in its own short
+// transaction — the group's batch holds none (CheckpointAtLeastOnce), and core
+// cannot hand the resource service one shared transaction. So the policy makes
+// an episode resumable instead of atomic:
+//
+//   - The model's answer is turned into a plan, and the plan is recorded in the
+//     journal before the first write. A retry or a replay that finds a plan
+//     finishes it from the journal, without calling the model again.
+//   - Each planned fact is written only if no fact with its statement already
+//     derives from the episode (prov:wasDerivedFrom), read fresh just before
+//     the write; so a resumed plan writes nothing twice.
+//   - A superseded fact is read fresh just before it is invalidated, and is
+//     left alone when it changed during the model call.
+//   - The plan is cleared only after its last write; an episode whose facts
+//     exist and whose plan is gone is complete, and a replay skips it without
+//     a model call.
+type consolidationPolicy struct {
+	eventStore      domain.EventStore
+	extractor       entities.FactExtractor
+	store           factStore
+	typeRepo        repositories.ResourceTypeRepository
+	eligible        map[string]bool
+	extractionLimit time.Duration
+	journal         repositories.ConsolidationJournal
+	logger          entities.Logger
+}
+
+// plannedFact is one fact write planned from the model's answer: the candidate
+// after validation, with its subject resolved and confidence bounded.
+type plannedFact struct {
+	Statement  string  `json:"statement"`
+	About      string  `json:"about"`
+	Confidence float64 `json:"confidence,omitempty"`
+	// SupersedesID names an existing fact this one replaces, and
+	// SupersedesSnapshot holds that fact's properties as the model saw them,
+	// so a change made during the call can be detected before it is retired.
+	SupersedesID       string          `json:"supersedesId,omitempty"`
+	SupersedesSnapshot json.RawMessage `json:"supersedesSnapshot,omitempty"`
+}
+
+func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnvelope[any]) error {
+	if event.EventType != "Resource.Published" || event.TransactionID == "" {
+		return nil
+	}
+	txEvents, err := p.eventStore.GetEventsByTransactionID(ctx, event.TransactionID)
+	if err != nil {
+		return err
+	}
+	state := buildStateFromTransaction(ctx, txEvents, event.AggregateID, event.SequenceNo, p.logger)
+	// The transaction state's slug is only populated by Resource.Created;
+	// update transactions carry it on the published signal instead. Both
+	// guards must hold on BOTH paths: the allowlist keeps structured
+	// domain updates out, and the memory-type check stays a hard invariant
+	// even if a preset declared fact/playbook eligible — supersession
+	// updates would otherwise loop the subscriber back onto its own output.
+	typeSlug := publishedTypeSlug(event.Payload, state.TypeSlug)
+	if state.IsDelete || state.Data == nil || !p.eligible[typeSlug] || memoryTypeSlugs[typeSlug] {
+		return nil
+	}
+	factCtx, err := factTypeContext(ctx, p.typeRepo)
+	if err != nil {
+		return err
+	}
+	if factCtx == nil {
+		p.logger.Debug(ctx, "consolidation: fact type not installed, skipping episode",
+			"resource", event.AggregateID)
+		return nil
+	}
+	obs := entities.EpisodeObservation{
+		EventIDs:   episodeEventURNs(txEvents, event),
+		ResourceID: event.AggregateID,
+		TypeSlug:   typeSlug,
+		Data:       state.Data,
+	}
+	// The episode key is the published signal's event ID: stable across every
+	// replay of this episode, and distinct per episode of one resource.
+	key := event.ID
+
+	// A plan on record means an earlier attempt got the model's answer but did
+	// not finish writing it. Finish it; the model is not asked again.
+	if raw, ok, err := p.journal.Pending(ctx, key); err != nil {
+		return err
+	} else if ok {
+		plan, err := decodePlan(raw)
 		if err != nil {
+			return fmt.Errorf("consolidation: resume episode %s for %s: %w", key, obs.ResourceID, err)
+		}
+		p.logger.Info(ctx, "consolidation: resuming an episode from its recorded plan",
+			"resource", obs.ResourceID, "facts", len(plan))
+		return p.writePlan(ctx, factCtx, key, plan, obs)
+	}
+
+	related, err := relatedFacts(ctx, p.store, factCtx, obs.ResourceID)
+	if err != nil {
+		return err
+	}
+	if alreadyConsolidated(related, obs.EventIDs) {
+		p.logger.Debug(ctx, "consolidation: episode already consolidated", "resource", obs.ResourceID)
+		return nil
+	}
+	candidates, err := extractWithinLimit(ctx, p.extractor, obs, activeFacts(related), p.extractionLimit, p.logger)
+	if err != nil {
+		return fmt.Errorf("consolidation: extract facts for %s: %w", obs.ResourceID, err)
+	}
+	plan, err := p.planFacts(ctx, factCtx, candidates, obs, related)
+	if err != nil {
+		return err
+	}
+	if len(plan) == 0 {
+		return nil
+	}
+
+	// Re-read just before the first write: another writer — a second process
+	// on the same database, which the at-least-once batch does not exclude —
+	// may have consolidated this episode while the model was answering.
+	fresh, err := relatedFacts(ctx, p.store, factCtx, obs.ResourceID)
+	if err != nil {
+		return err
+	}
+	if alreadyConsolidated(fresh, obs.EventIDs) {
+		p.logger.Info(ctx, "consolidation: episode was consolidated by another writer during the model call; "+
+			"discarding this answer", "resource", obs.ResourceID)
+		return nil
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		return fmt.Errorf("consolidation: marshal plan for %s: %w", obs.ResourceID, err)
+	}
+	// Begin keeps a plan already on record, so two writers of one episode
+	// follow one plan.
+	stored, err := p.journal.Begin(ctx, key, obs.ResourceID, raw)
+	if err != nil {
+		return err
+	}
+	if plan, err = decodePlan(stored); err != nil {
+		return fmt.Errorf("consolidation: read plan for %s: %w", obs.ResourceID, err)
+	}
+	return p.writePlan(ctx, factCtx, key, plan, obs)
+}
+
+// planFacts validates the model's candidates into planned writes. It never
+// trusts the model blindly: an empty statement is dropped, a supersedesId the
+// model was not shown is dropped, confidence is bounded to the schema's [0,1],
+// and a candidate about another entity that already records this episode is
+// dropped (the episode-level replay check only sees facts about the observed
+// resource).
+func (p *consolidationPolicy) planFacts(
+	ctx context.Context,
+	factCtx json.RawMessage,
+	candidates []entities.FactCandidate,
+	obs entities.EpisodeObservation,
+	related []factView,
+) ([]plannedFact, error) {
+	plan := make([]plannedFact, 0, len(candidates))
+	for _, c := range candidates {
+		if strings.TrimSpace(c.Statement) == "" {
+			continue
+		}
+		about := c.About
+		if about == "" {
+			about = obs.ResourceID
+		}
+		if about != obs.ResourceID {
+			other, err := relatedFacts(ctx, p.store, factCtx, about)
+			if err != nil {
+				return nil, err
+			}
+			if alreadyConsolidated(other, obs.EventIDs) {
+				continue
+			}
+		}
+		pf := plannedFact{Statement: c.Statement, About: about}
+		// NaN and negatives fail the > 0 comparison; the ceiling is clamped.
+		// An out-of-range value would fail validation on every retry.
+		if c.Confidence > 0 {
+			pf.Confidence = math.Min(c.Confidence, 1)
+		}
+		if c.SupersedesID != "" {
+			prior := findRelated(related, c.SupersedesID)
+			if prior == nil {
+				// Never trust a URN the model invented — only facts we showed it.
+				p.logger.Warn(ctx, "consolidation: dropping unknown supersedesId",
+					"supersedesId", c.SupersedesID)
+			} else {
+				snapshot, err := json.Marshal(prior.flat)
+				if err != nil {
+					return nil, fmt.Errorf("consolidation: snapshot %s: %w", prior.ID, err)
+				}
+				pf.SupersedesID, pf.SupersedesSnapshot = prior.ID, snapshot
+			}
+		}
+		plan = append(plan, pf)
+	}
+	return plan, nil
+}
+
+// writePlan writes every planned fact not yet written, then clears the plan.
+// A failure leaves the plan on record, so the subscriber's retry — or, after
+// a crash, the replay — resumes it.
+func (p *consolidationPolicy) writePlan(
+	ctx context.Context, factCtx json.RawMessage, key string, plan []plannedFact, obs entities.EpisodeObservation,
+) error {
+	for _, pf := range plan {
+		if err := p.writePlanned(ctx, factCtx, pf, obs); err != nil {
 			return err
 		}
-		state := buildStateFromTransaction(ctx, txEvents, event.AggregateID, event.SequenceNo, logger)
-		// The transaction state's slug is only populated by Resource.Created;
-		// update transactions carry it on the published signal instead. Both
-		// guards must hold on BOTH paths: the allowlist keeps structured
-		// domain updates out, and the memory-type check stays a hard invariant
-		// even if a preset declared fact/playbook eligible — supersession
-		// updates would otherwise loop the subscriber back onto its own output.
-		typeSlug := publishedTypeSlug(event.Payload, state.TypeSlug)
-		if state.IsDelete || state.Data == nil || !eligible[typeSlug] || memoryTypeSlugs[typeSlug] {
+	}
+	return p.journal.Finish(ctx, key)
+}
+
+// writePlanned writes one planned fact through the service pipeline, unless a
+// fact with its statement already derives from this episode. A supersession
+// invalidates the predecessor FIRST, from a fresh read: if the process dies
+// before the new fact commits, the resumed plan finds the predecessor already
+// invalidated and only writes the successor. The successor carries
+// wasRevisionOf, and the fact behavior records Fact.Recorded / Fact.Superseded
+// in the same commit.
+func (p *consolidationPolicy) writePlanned(
+	ctx context.Context, factCtx json.RawMessage, pf plannedFact, obs entities.EpisodeObservation,
+) error {
+	existing, err := relatedFacts(ctx, p.store, factCtx, pf.About)
+	if err != nil {
+		return err
+	}
+	for _, f := range existing {
+		if f.Statement == pf.Statement && alreadyConsolidated([]factView{f}, obs.EventIDs) {
 			return nil
 		}
-		factCtx, err := factTypeContext(ctx, typeRepo)
-		if err != nil {
-			return err
-		}
-		if factCtx == nil {
-			logger.Debug(ctx, "consolidation: fact type not installed, skipping episode",
-				"resource", event.AggregateID)
-			return nil
-		}
-		related, err := relatedFacts(ctx, store, factCtx, event.AggregateID)
-		if err != nil {
-			return err
-		}
-		obs := entities.EpisodeObservation{
-			EventIDs:   episodeEventURNs(txEvents, event),
-			ResourceID: event.AggregateID,
-			TypeSlug:   typeSlug,
-			Data:       state.Data,
-		}
-		if alreadyConsolidated(related, obs.EventIDs) {
-			logger.Debug(ctx, "consolidation: episode already consolidated",
-				"resource", event.AggregateID)
-			return nil
-		}
-		candidates, err := extractWithinLimit(ctx, extractor, obs, activeFacts(related), extractionLimit, logger)
-		if err != nil {
-			return fmt.Errorf("consolidation: extract facts for %s: %w", event.AggregateID, err)
-		}
-		for _, c := range candidates {
-			if err := recordCandidate(ctx, store, factCtx, c, obs, related, logger); err != nil {
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	revisionOf := ""
+	if pf.SupersedesID != "" {
+		priors := existing
+		if pf.About != obs.ResourceID {
+			if priors, err = relatedFacts(ctx, p.store, factCtx, obs.ResourceID); err != nil {
 				return err
 			}
 		}
-		return nil
+		revisionOf, err = p.retirePredecessor(ctx, findRelated(priors, pf.SupersedesID), pf, now)
+		if err != nil {
+			return err
+		}
 	}
+	data := map[string]any{
+		"statement":       pf.Statement,
+		"about":           pf.About,
+		"attributedTo":    consolidationAttribution,
+		"generatedAtTime": now,
+		"wasDerivedFrom":  obs.EventIDs,
+	}
+	if pf.Confidence > 0 {
+		data["confidence"] = pf.Confidence
+	}
+	if revisionOf != "" {
+		data["wasRevisionOf"] = revisionOf
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("consolidation: marshal fact data: %w", err)
+	}
+	if _, err := p.store.Create(ctx, CreateResourceCommand{TypeSlug: "fact", Data: raw}); err != nil {
+		return fmt.Errorf("consolidation: record fact for %s: %w", obs.ResourceID, err)
+	}
+	return nil
+}
+
+// retirePredecessor invalidates the fact a planned fact supersedes, from its
+// fresh state, and returns the ID the successor should name as its revision
+// (empty when there is none to name).
+func (p *consolidationPolicy) retirePredecessor(
+	ctx context.Context, prior *factView, pf plannedFact, now string,
+) (string, error) {
+	switch {
+	case prior == nil:
+		p.logger.Warn(ctx, "consolidation: superseded fact is no longer listed; "+
+			"recording the new fact without a revision link", "supersedesId", pf.SupersedesID)
+		return "", nil
+	case prior.InvalidatedAt != "":
+		// Already retired — by this plan's earlier attempt, or by someone else.
+		return prior.ID, nil
+	case !sameFactProperties(prior.flat, pf.SupersedesSnapshot):
+		// Edited while the model was answering: the model judged a version
+		// that no longer exists, so the edit is not overwritten or retired.
+		p.logger.Warn(ctx, "consolidation: superseded fact changed during the model call; "+
+			"leaving it in place and recording the new fact without a revision link",
+			"supersedesId", pf.SupersedesID)
+		return "", nil
+	default:
+		if err := invalidateFact(ctx, p.store, prior, now); err != nil {
+			return "", err
+		}
+		return prior.ID, nil
+	}
+}
+
+// sameFactProperties reports whether a fact's current properties are the ones
+// snapshotted when the model was asked.
+func sameFactProperties(current map[string]any, snapshot json.RawMessage) bool {
+	var then map[string]any
+	if err := json.Unmarshal(snapshot, &then); err != nil {
+		return false
+	}
+	raw, err := json.Marshal(current)
+	if err != nil {
+		return false
+	}
+	var now map[string]any
+	if err := json.Unmarshal(raw, &now); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(then, now)
+}
+
+func decodePlan(raw []byte) ([]plannedFact, error) {
+	var plan []plannedFact
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return nil, fmt.Errorf("decode consolidation plan: %w", err)
+	}
+	return plan, nil
+}
+
+// memoryConsolidationJournal is an in-process ConsolidationJournal: the
+// fallback when no database journal is wired. It resumes an episode within
+// one process lifetime only.
+type memoryConsolidationJournal struct {
+	mu    sync.Mutex
+	plans map[string][]byte
+}
+
+func newMemoryConsolidationJournal() *memoryConsolidationJournal {
+	return &memoryConsolidationJournal{plans: map[string][]byte{}}
+}
+
+func (m *memoryConsolidationJournal) Begin(_ context.Context, key, _ string, plan []byte) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if stored, ok := m.plans[key]; ok {
+		return stored, nil
+	}
+	m.plans[key] = plan
+	return plan, nil
+}
+
+func (m *memoryConsolidationJournal) Pending(_ context.Context, key string) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	plan, ok := m.plans[key]
+	return plan, ok, nil
+}
+
+func (m *memoryConsolidationJournal) Finish(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.plans, key)
+	return nil
 }
 
 // extractWithinLimit calls the model for one episode, bounded by limit (no
@@ -398,79 +757,6 @@ func episodeEventURNs(txEvents []domain.EventEnvelope[any], published domain.Eve
 		ids = []string{"urn:event:" + published.ID}
 	}
 	return ids
-}
-
-// recordCandidate writes one extracted fact through the service pipeline. When
-// the candidate supersedes an existing fact, the predecessor is invalidated
-// FIRST: if the process dies before the new fact commits, the retry re-runs
-// extraction (dedup hasn't tripped yet) and the invalidation is a no-op the
-// second time. The superseding fact then carries wasRevisionOf, and the fact
-// behavior records Fact.Recorded / Fact.Superseded in the same commit.
-func recordCandidate(
-	ctx context.Context,
-	store factStore,
-	factCtx json.RawMessage,
-	c entities.FactCandidate,
-	obs entities.EpisodeObservation,
-	related []factView,
-	logger entities.Logger,
-) error {
-	if strings.TrimSpace(c.Statement) == "" {
-		return nil
-	}
-	about := c.About
-	if about == "" {
-		about = obs.ResourceID
-	}
-	if about != obs.ResourceID {
-		// The episode-level dedup only sees facts about the observed resource.
-		// A candidate about another entity needs its own replay check, or a
-		// checkpoint reset would re-record it under the other about.
-		other, err := relatedFacts(ctx, store, factCtx, about)
-		if err != nil {
-			return err
-		}
-		if alreadyConsolidated(other, obs.EventIDs) {
-			return nil
-		}
-	}
-	supersedes := findRelated(related, c.SupersedesID)
-	if c.SupersedesID != "" && supersedes == nil {
-		// Never trust a URN the model invented — only facts we showed it.
-		logger.Warn(ctx, "consolidation: dropping unknown supersedesId",
-			"supersedesId", c.SupersedesID)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if supersedes != nil && supersedes.InvalidatedAt == "" {
-		if err := invalidateFact(ctx, store, supersedes, now); err != nil {
-			return err
-		}
-	}
-	data := map[string]any{
-		"statement":       c.Statement,
-		"about":           about,
-		"attributedTo":    consolidationAttribution,
-		"generatedAtTime": now,
-		"wasDerivedFrom":  obs.EventIDs,
-	}
-	// Never trust model-supplied numbers blindly: the fact schema bounds
-	// confidence to [0,1], and an out-of-range value would fail validation on
-	// every retry and stall the subscriber. NaN and negatives fail the > 0
-	// comparison; the ceiling is clamped.
-	if c.Confidence > 0 {
-		data["confidence"] = math.Min(c.Confidence, 1)
-	}
-	if supersedes != nil {
-		data["wasRevisionOf"] = supersedes.ID
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("consolidation: marshal fact data: %w", err)
-	}
-	if _, err := store.Create(ctx, CreateResourceCommand{TypeSlug: "fact", Data: raw}); err != nil {
-		return fmt.Errorf("consolidation: record fact for %s: %w", obs.ResourceID, err)
-	}
-	return nil
 }
 
 // invalidateFact stamps invalidatedAtTime on a superseded fact via a full-data
