@@ -154,6 +154,21 @@ No pericarp change.
 - An extractor that ignores its context and never returns holds its slot forever. Once every slot is
   held, consolidation refuses every episode, and they are parked until the process restarts or the
   calls return; memory and goroutines stay bounded instead of growing with each attempt.
+- On SQLite the batch no longer holds the writer through the model call, so an account can now be
+  erased while one of its notes is in a model call (on Postgres, where the batch never blocked an
+  erasure, this was already so). The drain waits for a group this process runs, but not for one whose
+  checkpoint row another process has left unwritten past `ACCOUNT_ERASURE_DRAIN_STALE_AFTER_SECONDS` (10 minutes), and not under the
+  operator's skip-drain. So the policy reads the episode back from the event store before it records
+  the plan, before each fact write and before the completion marker: when the note's events are gone
+  (erasure deletes them) or its account's erasure has begun (`AccountErasureLocks`), the episode is
+  dropped — nothing more is written, its journal row is removed (`ConsolidationJournal.Discard`), and
+  the handler succeeds. The event store is read, not the read model: a projection can lag the commit
+  the episode came from and would make a live note look gone. The same holds for
+  a parked replay. What is left is the moment between one read-back and the write after it; a fact
+  written in it is not removed, and the plan is discarded at the next read-back.
+- Facts carry no account today: consolidation writes them without an identity, so a fact distilled from
+  a note survives that note's account erasure whenever it was written. That predates this decision and is
+  tracked separately.
 - Account erasure deletes journal rows by every aggregate it erases, not only by the resource rows it
   finds, so a plan for a note whose projection row is already gone goes with that note's events.
 - A fact is written twice only if the process dies between its commit and its mark on the plan AND its

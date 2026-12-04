@@ -149,6 +149,9 @@ type ConsolidationGroupParams struct {
 	// Checkpoints reads the group's durable checkpoint, below which the
 	// journal's completion markers are collected. Absent, markers are kept.
 	Checkpoints subscriptions.CheckpointStore `optional:"true"`
+	// ErasureLocks tells the policy an episode's account is being erased, so
+	// it writes nothing for it. Absent, only the episode's events are read.
+	ErasureLocks repositories.AccountErasureLocks `optional:"true"`
 }
 
 // consolidationGroupName is the consolidation subscriber group's name, and so
@@ -202,7 +205,7 @@ func ProvideConsolidationGroup(p ConsolidationGroupParams) []SubscriberGroup {
 	policy := &consolidationPolicy{
 		eventStore: p.EventStore, extractor: p.Extractor, store: p.Service, typeRepo: p.TypeRepo,
 		eligible: eligible, extractionLimit: p.Config.LLM.ExtractionTimeout(),
-		slots: newExtractionSlots(), journal: journal, logger: p.Logger,
+		slots: newExtractionSlots(), journal: journal, erasures: p.ErasureLocks, logger: p.Logger,
 	}
 	if p.Checkpoints != nil {
 		checkpoints := p.Checkpoints
@@ -278,6 +281,15 @@ func consolidationHandler(
 //     the write; so a resumed plan writes nothing twice.
 //   - A superseded fact is read fresh just before it is invalidated, and is
 //     left alone when it changed during the model call.
+//   - Before the plan is recorded, before each fact write and before the
+//     completion marker, the episode is read back from the event store (the
+//     read model can lag, the events cannot). When its events are gone
+//     (erased with its account) or its account's erasure has begun, the
+//     episode is dropped: nothing more is written, its journal row is
+//     removed, and the handler succeeds. On SQLite the batch no longer
+//     holds the writer through the model call, so an erasure can run during
+//     it; this keeps the answer from recreating the erased account's data,
+//     or leaving a journal row no later erasure can find.
 //   - After its last write the plan is replaced by a completion marker, and a
 //     replay that finds the marker skips the episode without a model call or
 //     a read of the projection. The marker is collected once the group's
@@ -300,7 +312,9 @@ type consolidationPolicy struct {
 	// durable reads the group's committed checkpoint, for collecting the
 	// journal's completion markers. nil keeps them.
 	durable func(ctx context.Context) (int64, error)
-	logger  entities.Logger
+	// erasures reports an account whose erasure has begun. nil skips the check.
+	erasures repositories.AccountErasureLocks
+	logger   entities.Logger
 }
 
 // plannedFact is one fact write planned from the model's answer: the candidate
@@ -357,6 +371,10 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 	// The episode key is the published signal's event ID: stable across every
 	// replay of this episode, and distinct per episode of one resource.
 	key := event.ID
+	src := episodeSource{
+		transactionID: event.TransactionID, resourceID: event.AggregateID,
+		accountID: episodeAccountID(txEvents, event.AggregateID),
+	}
 
 	// A plan on record means an earlier attempt got the model's answer but did
 	// not finish writing it. Finish it; the model is not asked again. A
@@ -374,7 +392,7 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 		}
 		p.logger.Info(ctx, "consolidation: resuming an episode from its recorded plan",
 			"resource", obs.ResourceID, "facts", len(plan))
-		return p.writePlan(ctx, factCtx, key, plan, obs)
+		return p.writePlan(ctx, factCtx, key, plan, obs, src)
 	}
 
 	related, err := relatedFacts(ctx, p.store, factCtx, obs.ResourceID)
@@ -410,6 +428,9 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 			"discarding this answer", "resource", obs.ResourceID)
 		return nil
 	}
+	if live, err := p.sourceLive(ctx, src); err != nil || !live {
+		return err
+	}
 	raw, err := json.Marshal(plan)
 	if err != nil {
 		return fmt.Errorf("consolidation: marshal plan for %s: %w", obs.ResourceID, err)
@@ -426,7 +447,7 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 	if plan, err = decodePlan(stored.Plan); err != nil {
 		return fmt.Errorf("consolidation: read plan for %s: %w", obs.ResourceID, err)
 	}
-	return p.writePlan(ctx, factCtx, key, plan, obs)
+	return p.writePlan(ctx, factCtx, key, plan, obs, src)
 }
 
 // planFacts validates the model's candidates into planned writes. It never
@@ -493,10 +514,16 @@ func (p *consolidationPolicy) planFacts(
 // replay — resumes it.
 func (p *consolidationPolicy) writePlan(
 	ctx context.Context, factCtx json.RawMessage, key string, plan []plannedFact, obs entities.EpisodeObservation,
+	src episodeSource,
 ) error {
 	for i := range plan {
 		if plan[i].Written {
 			continue
+		}
+		if live, err := p.sourceLive(ctx, src); err != nil {
+			return err
+		} else if !live {
+			return p.journal.Discard(ctx, key)
 		}
 		if err := p.writePlanned(ctx, factCtx, plan[i], obs); err != nil {
 			return err
@@ -510,6 +537,11 @@ func (p *consolidationPolicy) writePlan(
 			return err
 		}
 	}
+	if live, err := p.sourceLive(ctx, src); err != nil {
+		return err
+	} else if !live {
+		return p.journal.Discard(ctx, key)
+	}
 	// Collect before Complete: a parked replay's episode is already behind the
 	// checkpoint, so collecting after Complete would take this episode's own
 	// marker before the parked row is cleared.
@@ -517,6 +549,67 @@ func (p *consolidationPolicy) writePlan(
 		return err
 	}
 	return p.journal.Complete(ctx, key)
+}
+
+// episodeSource names where an episode came from: its transaction, its
+// resource and the account the resource was written in.
+type episodeSource struct {
+	transactionID string
+	resourceID    string
+	accountID     string
+}
+
+// episodeAccountID reads the account the episode's resource events were
+// written in, from their payload ("" when none names one).
+func episodeAccountID(txEvents []domain.EventEnvelope[any], resourceID string) string {
+	for _, e := range txEvents {
+		if e.AggregateID != resourceID {
+			continue
+		}
+		switch pl := e.Payload.(type) {
+		case map[string]any:
+			if id, ok := pl["AccountID"].(string); ok && id != "" {
+				return id
+			}
+		case entities.ResourceCreated:
+			if pl.AccountID != "" {
+				return pl.AccountID
+			}
+		}
+	}
+	return ""
+}
+
+// sourceLive reads the episode back and reports whether it may still write:
+// its resource's events are still in the event store — account erasure
+// deletes them — and its account's erasure has not begun. The event store,
+// not the read model, is read: a projection can lag the commit the episode
+// came from, and would make a live episode look gone. It logs the episode it
+// drops.
+func (p *consolidationPolicy) sourceLive(ctx context.Context, src episodeSource) (bool, error) {
+	events, err := p.eventStore.GetEventsByTransactionID(ctx, src.transactionID)
+	if err != nil {
+		return false, fmt.Errorf("consolidation: read back episode of %s before writing: %w", src.resourceID, err)
+	}
+	if !slices.ContainsFunc(events, func(e domain.EventEnvelope[any]) bool {
+		return e.AggregateID == src.resourceID
+	}) {
+		p.logger.Info(ctx, "consolidation: the note's events are gone (its account was erased); "+
+			"dropping its episode", "resource", src.resourceID)
+		return false, nil
+	}
+	if p.erasures != nil && src.accountID != "" {
+		locked, err := p.erasures.IsLocked(ctx, src.accountID)
+		if err != nil {
+			return false, fmt.Errorf("consolidation: read the erasure lock for %s: %w", src.resourceID, err)
+		}
+		if locked {
+			p.logger.Info(ctx, "consolidation: the note's account is being erased; dropping its episode",
+				"resource", src.resourceID)
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // collectCompleted removes the completion markers of episodes the group's
@@ -714,6 +807,13 @@ func (m *memoryConsolidationJournal) Complete(_ context.Context, key string) err
 		e.complete, e.plan = true, nil
 		m.entries[key] = e
 	}
+	return nil
+}
+
+func (m *memoryConsolidationJournal) Discard(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, key)
 	return nil
 }
 

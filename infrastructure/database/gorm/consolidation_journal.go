@@ -163,6 +163,16 @@ func (j *ConsolidationJournal) Complete(ctx context.Context, episodeKey string) 
 	return nil
 }
 
+// Discard removes the episode's row, in flight or complete. Removing a row
+// that is not there is not an error.
+func (j *ConsolidationJournal) Discard(ctx context.Context, episodeKey string) error {
+	err := j.conn(ctx).Where("episode_key = ?", episodeKey).Delete(&ConsolidationPendingEpisode{}).Error
+	if err != nil {
+		return fmt.Errorf("consolidation journal: discard %s: %w", episodeKey, err)
+	}
+	return nil
+}
+
 // Collect removes the completion markers at or before position. Rows still in
 // flight are kept whatever their position.
 func (j *ConsolidationJournal) Collect(ctx context.Context, position int64) error {

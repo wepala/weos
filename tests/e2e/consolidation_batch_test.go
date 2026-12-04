@@ -187,6 +187,9 @@ type consolidationWorld struct {
 	failWrite atomic.Bool
 	failFired atomic.Int32 // fact-write failures the decorator actually injected
 	decorate  bool         // install the failing fact-write decorator at the next boot
+	// populate names extra Fx values a test outside the feature needs from
+	// each boot (the erasure service, the account repository).
+	populate []any
 
 	app         *fx.App
 	workersOn   bool
@@ -771,7 +774,7 @@ func (w *consolidationWorld) boot(workers bool) error {
 			return failingFactWrites{ResourceService: inner, armed: &w.failWrite, fired: &w.failFired}
 		}))
 	}
-	opts = append(opts, fx.Populate(&rs, &rts, &es, &cp, &mgr))
+	opts = append(opts, fx.Populate(append([]any{&rs, &rts, &es, &cp, &mgr}, w.populate...)...))
 	app := fx.New(opts...)
 	startCtx, cancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
 	defer cancel()

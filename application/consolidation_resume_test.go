@@ -328,6 +328,166 @@ func TestConsolidationHandler_ParkedReplayKeepsItsCompletionMarker(t *testing.T)
 	}
 }
 
+// fakeErasureLocks reports the accounts whose erasure has begun.
+type fakeErasureLocks struct {
+	mu     sync.Mutex
+	locked map[string]bool
+}
+
+func (f *fakeErasureLocks) Lock(_ context.Context, accountID, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.locked == nil {
+		f.locked = map[string]bool{}
+	}
+	f.locked[accountID] = true
+	return nil
+}
+
+func (f *fakeErasureLocks) IsLocked(_ context.Context, accountID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.locked[accountID], nil
+}
+
+// erasableEventStore is the episode's event store, whose events an account
+// erasure can delete mid-episode.
+type erasableEventStore struct {
+	*fakeEventStore
+	mu     sync.Mutex
+	erased bool
+}
+
+func (e *erasableEventStore) GetEventsByTransactionID(
+	ctx context.Context, txID string,
+) ([]domain.EventEnvelope[any], error) {
+	e.mu.Lock()
+	erased := e.erased
+	e.mu.Unlock()
+	if erased {
+		return nil, nil
+	}
+	return e.fakeEventStore.GetEventsByTransactionID(ctx, txID)
+}
+
+// erase deletes the episode's events, as account erasure does.
+func (e *erasableEventStore) erase() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.erased = true
+}
+
+// erasureHandler builds a consolidation handler for a note written in account
+// acct-dana, over an erasable event store and an erasure lock reader, for the
+// wm-7gd5hn tests.
+func erasureHandler(
+	t *testing.T, ex entities.FactExtractor, store factStore, journal repositories.ConsolidationJournal,
+	locks repositories.AccountErasureLocks,
+) (func(context.Context, domain.EventEnvelope[any]) error, domain.EventEnvelope[any], *erasableEventStore) {
+	t.Helper()
+	published, tx := episode("note", "urn:note:1", "tx1", "ev1")
+	tx[0].Payload.(map[string]any)["AccountID"] = "acct-dana"
+	events := &erasableEventStore{fakeEventStore: &fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx1": tx}}}
+	return (&consolidationPolicy{
+		eventStore: events, extractor: ex, store: store, typeRepo: factTypeRepo(t), eligible: testEligible(),
+		journal: journal, erasures: locks, logger: noopLogger{},
+	}).handle, published, events
+}
+
+// TestConsolidationHandler_NoteErasedDuringTheModelCallWritesNothing is
+// wm-7gd5hn: the note's account is erased while the model answers. The answer
+// must not record a plan, a fact or a completion marker — nothing could find
+// them again — and the episode succeeds, since there is nothing to retry.
+func TestConsolidationHandler_NoteErasedDuringTheModelCallWritesNothing(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	ex := &hookExtractor{
+		fakeExtractor: fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Dana keeps the key under the planter"}}},
+	}
+	journal := newMemoryConsolidationJournal()
+	h, published, events := erasureHandler(t, ex, store, journal, nil)
+	ex.during = events.erase
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("handler: %v; a dropped episode has nothing to retry", err)
+	}
+	if len(store.created) != 0 {
+		t.Fatalf("facts written for an erased note: %v", store.created)
+	}
+	if e, ok, _ := journal.Lookup(context.Background(), published.ID); ok { //nolint:errcheck // memory journal
+		t.Fatalf("journal entry %+v left for an erased note", e)
+	}
+}
+
+// TestConsolidationHandler_AccountErasureBegunDuringTheModelCallWritesNothing:
+// the erasure has locked the account but not yet removed the note. The
+// episode is dropped as well; the purge that follows removes the note.
+func TestConsolidationHandler_AccountErasureBegunDuringTheModelCallWritesNothing(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	locks := &fakeErasureLocks{}
+	ex := &hookExtractor{
+		fakeExtractor: fakeExtractor{candidates: []entities.FactCandidate{{Statement: "Dana keeps the key under the planter"}}},
+		during: func() {
+			if err := locks.Lock(context.Background(), "acct-dana", "agent-dana"); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	journal := newMemoryConsolidationJournal()
+	h, published, _ := erasureHandler(t, ex, store, journal, locks)
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if len(store.created) != 0 {
+		t.Fatalf("facts written for an account being erased: %v", store.created)
+	}
+	if _, ok, _ := journal.Lookup(context.Background(), published.ID); ok { //nolint:errcheck // memory journal
+		t.Fatal("journal entry left for an account being erased")
+	}
+}
+
+// TestConsolidationHandler_NoteErasedBetweenFactWritesStopsAndDiscardsThePlan:
+// the note goes after the first of two facts is written. The second is not
+// written, and the plan is discarded rather than left in flight or completed.
+func TestConsolidationHandler_NoteErasedBetweenFactWritesStopsAndDiscardsThePlan(t *testing.T) {
+	t.Parallel()
+	store := &erasingFactStore{statefulFactStore: newStatefulFactStore(t), eraseAfterCreate: 1}
+	ex := &fakeExtractor{candidates: []entities.FactCandidate{
+		{Statement: "Dana keeps the key under the planter"},
+		{Statement: "Dana's alarm code is 4417"},
+	}}
+	journal := newMemoryConsolidationJournal()
+	h, published, events := erasureHandler(t, ex, store, journal, nil)
+	store.erase = events.erase
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	if len(store.created) != 1 {
+		t.Fatalf("facts written = %v; want only the one written before the erasure", store.created)
+	}
+	if _, ok, _ := journal.Lookup(context.Background(), published.ID); ok { //nolint:errcheck // memory journal
+		t.Fatal("the plan of an erased note was left in the journal")
+	}
+}
+
+// erasingFactStore runs erase right after the Nth create.
+type erasingFactStore struct {
+	*statefulFactStore
+	eraseAfterCreate int
+	erase            func()
+}
+
+func (e *erasingFactStore) Create(ctx context.Context, cmd CreateResourceCommand) (*entities.Resource, error) {
+	res, err := e.statefulFactStore.Create(ctx, cmd)
+	e.mu.Lock()
+	n := e.creates
+	e.mu.Unlock()
+	if n == e.eraseAfterCreate {
+		e.erase()
+	}
+	return res, err
+}
+
 // TestConsolidationHandler_SupersessionCutAfterInvalidationLandsTheSuccessor:
 // the predecessor is retired, the successor write fails; the retry must write
 // the successor (with its revision link) and not retire the predecessor again.

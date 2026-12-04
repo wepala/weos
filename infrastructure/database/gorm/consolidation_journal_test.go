@@ -99,6 +99,30 @@ func TestConsolidationJournal_CompleteLeavesAMarkerWithoutThePlan(t *testing.T) 
 	}
 }
 
+// TestConsolidationJournal_DiscardRemovesPlansAndMarkers: a dropped episode's
+// row goes whether its plan is in flight or complete, and discarding an
+// unknown episode is not an error.
+func TestConsolidationJournal_DiscardRemovesPlansAndMarkers(t *testing.T) {
+	j := newJournalForTest(t, openGatedTestDB(t))
+	ctx := context.Background()
+	for _, key := range []string{"in-flight", "done"} {
+		if _, err := j.Begin(ctx, key, "urn:note:1", 3, []byte(`[{"statement":"x"}]`)); err != nil {
+			t.Fatalf("begin %s: %v", key, err)
+		}
+	}
+	if err := j.Complete(ctx, "done"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	for _, key := range []string{"in-flight", "done", "never-begun"} {
+		if err := j.Discard(ctx, key); err != nil {
+			t.Fatalf("discard %s: %v", key, err)
+		}
+		if _, ok, err := j.Lookup(ctx, key); err != nil || ok {
+			t.Fatalf("%s still on record after discard (err %v)", key, err)
+		}
+	}
+}
+
 // TestConsolidationJournal_CollectRemovesOnlyMarkersTheCheckpointPassed:
 // Collect removes completion markers at or before the durable checkpoint, and
 // keeps later markers and every plan still in flight.

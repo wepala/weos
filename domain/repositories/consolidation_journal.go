@@ -61,6 +61,10 @@ type ConsolidationJournal interface {
 	// Complete marks the episode complete and drops its plan. Completing an
 	// episode that is not recorded, or already complete, is not an error.
 	Complete(ctx context.Context, episodeKey string) error
+	// Discard removes the episode's entry, plan or marker, when the episode
+	// is dropped because its resource is gone or its account is being erased.
+	// Discarding an episode that is not recorded is not an error.
+	Discard(ctx context.Context, episodeKey string) error
 	// Collect removes the completion markers of episodes at or before
 	// position: the subscriber's durable checkpoint, past which no replay
 	// reaches them. Plans still in flight are never removed.
