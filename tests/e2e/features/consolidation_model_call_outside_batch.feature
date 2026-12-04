@@ -1,4 +1,4 @@
-@wip @epic-wm-56nzax @story-wm-56nzax-5
+@epic-wm-56nzax @story-wm-56nzax-5
 Feature: Memory consolidation calls the model outside its write batch
   As an operator running WeOS on SQLite
   I want memory consolidation to call the model outside the batch that holds the single writer
@@ -27,6 +27,7 @@ Feature: Memory consolidation calls the model outside its write batch
     And that fact records the note's event as its source
     And the "consolidation" checkpoint has advanced past the note's events
 
+  @wip
   Scenario: An episode replayed after a crash records no second fact
     Given the fact extractor answers with the fact "Akeem bases PRs on the v3 branch"
     And a note recording "Akeem opened three PRs against v3 today" has been consolidated
