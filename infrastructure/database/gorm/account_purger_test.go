@@ -602,3 +602,76 @@ func TestAccountPurger_EnumerateLeavesOutAResourceThatMovedOut(t *testing.T) {
 		t.Errorf("Enumerate resource URNs = %v, want %v — a moved resource's graph data is not the account's", urns, want)
 	}
 }
+
+// TestAccountPurger_ConsolidationPlanGoesWhenTheProjectionRowIsMissing: a
+// resource whose projection row is already gone is known only by the events
+// that name the account. Its consolidation plan holds the account's private
+// statements, so erasure removes it with those events; a plan for a resource
+// that moved to another account stays.
+func TestAccountPurger_ConsolidationPlanGoesWhenTheProjectionRowIsMissing(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-quay")
+	f.person("ops", "acct-harbor")
+	// urn:note:gone has events naming acct-harbor and no resources row.
+	f.event("ev-gone", "urn:note:gone", "tx-gone", "acct-harbor")
+	j, err := NewConsolidationJournal(f.db)
+	f.must(err)
+	ctx := context.Background()
+	_, err = j.Begin(ctx, "ev-gone", "urn:note:gone", 1, []byte(`[{"statement":"Harbor's private plan"}]`))
+	f.must(err)
+	_, err = j.Begin(ctx, "ev-other", "urn:note:quay", 2, []byte(`[{"statement":"Quay's plan"}]`))
+	f.must(err)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(ctx, "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if n := f.count("events", "aggregate_id = ?", "urn:note:gone"); n != 0 {
+		t.Fatalf("the resource's events survived (%d); the test needs them erased", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:note:gone"); n != 0 {
+		t.Errorf("a plan for a resource with no projection row survived erasure (%d rows)", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:note:quay"); n != 1 {
+		t.Errorf("another account's plan was deleted (%d rows left)", n)
+	}
+}
+
+// TestAccountPurger_ConsolidationPlansGoWithTheAccount: an in-flight
+// consolidation plan holds statements distilled from the account's notes, so
+// erasure removes it with the account's resources and leaves others' alone.
+func TestAccountPurger_ConsolidationPlansGoWithTheAccount(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-quay")
+	f.person("ops", "acct-harbor")
+	f.person("dock", "acct-quay")
+	f.recipe("urn:recipe:h1", "acct-harbor", "ops")
+	f.recipe("urn:recipe:q1", "acct-quay", "dock")
+	f.event("ev-h1", "urn:recipe:h1", "tx-h1", "acct-harbor")
+	f.event("ev-q1", "urn:recipe:q1", "tx-q1", "acct-quay")
+	j, err := NewConsolidationJournal(f.db)
+	f.must(err)
+	ctx := context.Background()
+	_, err = j.Begin(ctx, "ev-h1", "urn:recipe:h1", 1, []byte(`[{"statement":"Harbor's private plan"}]`))
+	f.must(err)
+	// A completed episode's marker outlives its plan until the checkpoint
+	// passes it; erasure removes it too.
+	_, err = j.Begin(ctx, "ev-h1-done", "urn:recipe:h1", 2, []byte(`[{"statement":"Harbor's finished plan"}]`))
+	f.must(err)
+	f.must(j.Complete(ctx, "ev-h1-done"))
+	_, err = j.Begin(ctx, "ev-q1", "urn:recipe:q1", 3, []byte(`[{"statement":"Quay's plan"}]`))
+	f.must(err)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(ctx, "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:h1"); n != 0 {
+		t.Errorf("the erased account's consolidation plan or completion marker survived (%d rows)", n)
+	}
+	if n := f.count(consolidationJournalTable, "resource_id = ?", "urn:recipe:q1"); n != 1 {
+		t.Errorf("another account's consolidation plan was deleted (%d rows left)", n)
+	}
+}

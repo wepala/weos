@@ -589,6 +589,35 @@ type LLMConfig struct {
 	// GeminiModel is the Gemini model ID to use.
 	// Default: DefaultGeminiModel
 	GeminiModel string
+
+	// FactExtractionTimeout (CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS) bounds
+	// one memory-consolidation model call (FactExtractor.ExtractFacts). A call
+	// that outruns it is abandoned and fails the episode, which the subscriber
+	// retries and then parks — so a hung model cannot hold the consolidation
+	// subscriber for ever. Zero or less means DefaultFactExtractionTimeout.
+	FactExtractionTimeout time.Duration
+
+	// FactExtractionTimeoutIgnored holds a CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS
+	// value that was not a positive whole number of seconds a time.Duration
+	// holds; FactExtractionTimeout kept its value. The consolidation group logs
+	// it once at boot, because the config is loaded before any logger exists.
+	FactExtractionTimeoutIgnored string
+}
+
+// DefaultFactExtractionTimeout is the bound on one consolidation model call
+// when CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS is not set. It sits well past
+// a healthy extraction (seconds) and below DefaultEventDispatchTimeout, so
+// even where a model call still shares a write transaction with other work a
+// hung call is abandoned before a projection queued behind it is cut off.
+const DefaultFactExtractionTimeout = 2 * time.Minute
+
+// ExtractionTimeout returns the bound on one consolidation model call:
+// FactExtractionTimeout when positive, DefaultFactExtractionTimeout otherwise.
+func (l LLMConfig) ExtractionTimeout() time.Duration {
+	if l.FactExtractionTimeout > 0 {
+		return l.FactExtractionTimeout
+	}
+	return DefaultFactExtractionTimeout
 }
 
 // ServerConfig holds configuration for the HTTP server.
@@ -635,7 +664,8 @@ func Default() Config {
 		},
 		SessionSecret: DefaultSessionSecret,
 		LLM: LLMConfig{
-			GeminiModel: DefaultGeminiModel,
+			GeminiModel:           DefaultGeminiModel,
+			FactExtractionTimeout: DefaultFactExtractionTimeout,
 		},
 		OAuth: OAuthConfig{
 			DynamicRegistration: false,
@@ -767,6 +797,18 @@ func (c *Config) LoadFromEnvironment() {
 
 	if model := os.Getenv("GEMINI_MODEL"); model != "" {
 		c.LLM.GeminiModel = model
+	}
+
+	// A positive number of seconds sets the bound; anything else keeps the
+	// current value. There is deliberately no "off": an unbounded model call
+	// is what this bound exists to prevent.
+	if v := os.Getenv("CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS"); v != "" {
+		c.LLM.FactExtractionTimeoutIgnored = ""
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 && int64(n) <= maxDispatchTimeoutSeconds {
+			c.LLM.FactExtractionTimeout = time.Duration(n) * time.Second
+		} else {
+			c.LLM.FactExtractionTimeoutIgnored = v
+		}
 	}
 
 	if clientID := os.Getenv("GOOGLE_CLIENT_ID"); clientID != "" {

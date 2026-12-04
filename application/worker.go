@@ -67,7 +67,35 @@ type SubscriberGroup struct {
 	// expensive handler like consolidation, silently falling back to a
 	// full-history replay is worse than sitting out one process lifetime.
 	StartAtHead bool
+	// Checkpoint chooses how the group's batches hold their checkpoint. The
+	// zero value, CheckpointInBatch, is every group's default.
+	Checkpoint CheckpointMode
+	// ReportParked, when set, is called once at Start with the group's parked
+	// events, if it has any, so the group can say what they mean and how to
+	// recover them. nil logs one generic warning with the count instead.
+	ReportParked func(ctx context.Context, parked []subscriptions.ParkedEvent)
 }
+
+// CheckpointMode is how a subscriber group's batch holds its checkpoint.
+type CheckpointMode int
+
+const (
+	// CheckpointInBatch runs each batch inside one database transaction from
+	// acquire to commit: handler writes that join it (TxFromContext) commit
+	// atomically with the checkpoint advance — exactly-once for them. On
+	// SQLite that transaction holds the in-process write gate for the whole
+	// batch, so every other writer waits for the batch's handlers to finish.
+	CheckpointInBatch CheckpointMode = iota
+	// CheckpointAtLeastOnce opens no transaction around the handlers: their
+	// writes take their own short transactions and the checkpoint advance is
+	// one short write after them. A crash between the two replays the batch,
+	// so only a handler that is idempotent on its own may choose it. It exists
+	// for a handler that waits on something slow — an LLM call — and must not
+	// hold SQLite's one writer while it waits (wm-56nzax.5). It applies on
+	// SQLite only; Postgres has no one-writer gate, and its row-locked store
+	// is what coordinates replicas, so a Postgres group keeps CheckpointInBatch.
+	CheckpointAtLeastOnce
+)
 
 // WakeSource hands out wake channels so idle subscribers react to new commits
 // instead of waiting out the poll interval. Each subscriber gets its own
@@ -94,14 +122,18 @@ type EnsureCheckpointFunc func(ctx context.Context, subscriber string, position 
 type Manager struct {
 	eventStore  domain.EventStore
 	checkpoints subscriptions.CheckpointStore
-	parking     subscriptions.ParkingLot
-	notifier    WakeSource // in-process notifier; used for the SQLite wake path
-	ensure      EnsureCheckpointFunc
-	cfg         config.WorkerConfig
-	postgres    bool
-	dsn         string
-	logger      entities.Logger
-	slog        *slog.Logger
+	atLeastOnce subscriptions.CheckpointStore // CheckpointAtLeastOnce groups on SQLite
+	// atLeastOnceParking replaces parking for CheckpointAtLeastOnce groups on
+	// SQLite: its Replay runs the handler outside a write transaction.
+	atLeastOnceParking subscriptions.ParkingLot
+	parking            subscriptions.ParkingLot
+	notifier           WakeSource // in-process notifier; used for the SQLite wake path
+	ensure             EnsureCheckpointFunc
+	cfg                config.WorkerConfig
+	postgres           bool
+	dsn                string
+	logger             entities.Logger
+	slog               *slog.Logger
 
 	groups         []SubscriberGroup
 	byName         map[string]SubscriberGroup
@@ -118,11 +150,20 @@ type Manager struct {
 type ManagerParams struct {
 	EventStore  domain.EventStore
 	Checkpoints subscriptions.CheckpointStore
-	Parking     subscriptions.ParkingLot
-	Notifier    WakeSource
-	Config      config.Config
-	Logger      entities.Logger
-	Groups      []SubscriberGroup
+	// AtLeastOnceCheckpoints backs CheckpointAtLeastOnce groups on SQLite. It
+	// must share the Checkpoints store's table, so position, lag and reset
+	// read the same row either way. nil leaves such a group on Checkpoints,
+	// with a warning when it is built.
+	AtLeastOnceCheckpoints subscriptions.CheckpointStore
+	// AtLeastOnceParking is the parking lot for those same groups: its Replay
+	// runs the handler outside a write transaction. nil leaves them on Parking,
+	// whose Replay holds the SQLite writer for the whole handler.
+	AtLeastOnceParking subscriptions.ParkingLot
+	Parking            subscriptions.ParkingLot
+	Notifier           WakeSource
+	Config             config.Config
+	Logger             entities.Logger
+	Groups             []SubscriberGroup
 	// RebuildOnStart names groups whose checkpoint is reset (and projection
 	// truncated) before the workers launch — the OXIGRAPH_REBUILD path, now
 	// expressed as a checkpoint reset so there is one replay mechanism.
@@ -154,19 +195,21 @@ func NewManager(p ManagerParams) (*Manager, error) {
 		logger = noopWorkerLogger{}
 	}
 	return &Manager{
-		eventStore:     p.EventStore,
-		checkpoints:    p.Checkpoints,
-		parking:        p.Parking,
-		notifier:       p.Notifier,
-		ensure:         p.EnsureCheckpoint,
-		cfg:            p.Config.Worker,
-		postgres:       p.Config.IsPostgres(),
-		dsn:            p.Config.DatabaseDSN,
-		logger:         logger,
-		slog:           subscriberSlog(logger),
-		groups:         p.Groups,
-		byName:         byName,
-		rebuildOnStart: p.RebuildOnStart,
+		eventStore:         p.EventStore,
+		checkpoints:        p.Checkpoints,
+		atLeastOnce:        p.AtLeastOnceCheckpoints,
+		atLeastOnceParking: p.AtLeastOnceParking,
+		parking:            p.Parking,
+		notifier:           p.Notifier,
+		ensure:             p.EnsureCheckpoint,
+		cfg:                p.Config.Worker,
+		postgres:           p.Config.IsPostgres(),
+		dsn:                p.Config.DatabaseDSN,
+		logger:             logger,
+		slog:               subscriberSlog(logger),
+		groups:             p.Groups,
+		byName:             byName,
+		rebuildOnStart:     p.RebuildOnStart,
 	}, nil
 }
 
@@ -203,7 +246,30 @@ func (m *Manager) buildSubscriber(g SubscriberGroup, wake <-chan struct{}) (*sub
 	if wake != nil {
 		opts = append(opts, subscriptions.WithWakeSignal(wake))
 	}
-	return subscriptions.NewSubscriber(g.Name, m.eventStore, m.checkpoints, recoverHandler(g.Handler), opts...)
+	checkpoints := m.checkpointsFor(g)
+	if m.atLeastOnce != nil && checkpoints == m.atLeastOnce && m.atLeastOnceParking != nil {
+		// Later options win: this replaces the base parking lot for the group.
+		opts = append(opts, subscriptions.WithParkingLot(m.atLeastOnceParking))
+	}
+	return subscriptions.NewSubscriber(g.Name, m.eventStore, checkpoints, recoverHandler(g.Handler), opts...)
+}
+
+// checkpointsFor picks the checkpoint store a group's subscriber runs on: the
+// at-least-once store for a CheckpointAtLeastOnce group on SQLite, the
+// batch-transaction store otherwise. Both read and write the same
+// subscriber_checkpoints row, so switching a group between them moves nothing.
+func (m *Manager) checkpointsFor(g SubscriberGroup) subscriptions.CheckpointStore {
+	if g.Checkpoint != CheckpointAtLeastOnce || m.postgres {
+		return m.checkpoints
+	}
+	if m.atLeastOnce == nil {
+		m.logger.Warn(context.Background(),
+			"worker: no at-least-once checkpoint store wired; group keeps the batch transaction, "+
+				"so its handlers hold the SQLite writer while they run",
+			"subscriber", g.Name)
+		return m.checkpoints
+	}
+	return m.atLeastOnce
 }
 
 // recoverHandler converts a handler panic into an error so the subscriber's
@@ -343,6 +409,8 @@ func (m *Manager) Start(_ context.Context) error {
 		}
 	}
 
+	m.reportParked(runCtx, skip)
+
 	wake := m.startWakeSource(runCtx)
 
 	for _, g := range m.groups {
@@ -380,6 +448,41 @@ func (m *Manager) Start(_ context.Context) error {
 	m.logger.Info(runCtx, "worker: background subscribers started",
 		"groups", m.Names(), "postgres", m.postgres)
 	return nil
+}
+
+// reportParked tells the operator, once per start, about each launched group's
+// parked events — events nothing will process again until someone runs
+// `worker parked replay`. Nothing is replayed automatically: a parked event
+// failed every retry, and replaying it unasked at every boot would repeat the
+// failure (for consolidation, another full model-call time limit per event).
+func (m *Manager) reportParked(ctx context.Context, skip map[string]bool) {
+	if m.parking == nil {
+		return
+	}
+	for _, g := range m.groups {
+		if skip[g.Name] {
+			continue
+		}
+		sub, err := m.buildSubscriber(g, nil)
+		if err != nil {
+			m.logger.Error(ctx, "worker: could not read parked events", "subscriber", g.Name, "error", err)
+			continue
+		}
+		parked, err := sub.ListParked(ctx)
+		if err != nil {
+			m.logger.Error(ctx, "worker: could not read parked events", "subscriber", g.Name, "error", err)
+			continue
+		}
+		if len(parked) == 0 {
+			continue
+		}
+		if g.ReportParked != nil {
+			g.ReportParked(ctx, parked)
+			continue
+		}
+		m.logger.Warn(ctx, "worker: parked events await replay; list them with `weos worker parked list`",
+			"subscriber", g.Name, "count", len(parked))
+	}
 }
 
 // initStartAtHeadGroups creates the checkpoint row at the current feed head

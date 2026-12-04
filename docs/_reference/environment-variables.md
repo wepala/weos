@@ -81,6 +81,7 @@ The variable does not yet cover the MCP tools (`/api/mcp`) or the role and sideb
 |----------|------|---------|-------------|
 | `GEMINI_API_KEY` | string | | Google Gemini API key |
 | `GEMINI_MODEL` | string | `gemini-3.8-flash` | Gemini model identifier |
+| `CONSOLIDATION_EXTRACTION_TIMEOUT_SECONDS` | integer seconds | `120` | Time limit on one memory-consolidation model call (fact extraction). A call that outruns it is abandoned and logged (`consolidation: fact extraction timed out`) against the note; the consolidation subscriber retries the note and then parks it for `weos worker parked replay consolidation <event-id>`. Every worker start logs one WARN with how many notes are parked and how many timed out; they are not replayed automatically. On SQLite the call runs outside any write transaction, so it never holds the one writer — on a parked replay too. Only a positive whole number of seconds is read; any other value (`0`, `-5`, `2m`) keeps the default and logs one WARN at boot naming it and the limit applied. There is no "off". |
 
 ## Feature Flags
 
