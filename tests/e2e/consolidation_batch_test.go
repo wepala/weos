@@ -200,7 +200,10 @@ type consolidationWorld struct {
 	headBeforeNote int64
 	noteHead       int64
 	whenAt         time.Time
-	createErr      error
+	// callsBeforeReplay is the note's model-call count when the crash is
+	// simulated, so the replay's own calls can be told apart.
+	callsBeforeReplay int
+	createErr         error
 }
 
 func initConsolidationBatchScenario(sc *godog.ScenarioContext) {
@@ -240,7 +243,7 @@ func initConsolidationBatchScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^exactly one fact states "([^"]*)"$`, w.exactlyOneFact)
 	sc.Step(`^that fact records the note's event as its source$`, w.factRecordsNoteEvent)
 	sc.Step(`^the "([^"]*)" checkpoint has advanced past the note's events$`, w.checkpointAdvancedPastNote)
-	sc.Step(`^the fact extractor has been called twice for that note$`, w.extractorCalledTwice)
+	sc.Step(`^the fact extractor is not called again for that note$`, w.extractorNotCalledAgain)
 	sc.Step(`^an extraction-timeout failure is logged for that note within (\d+) seconds$`, w.timeoutLoggedWithin)
 	sc.Step(`^no fact is recorded from that note$`, w.noFactFromNote)
 	sc.Step(`^the note "([^"]*)" is parked for replay$`, w.noteParked)
@@ -377,6 +380,7 @@ func (w *consolidationWorld) checkpointNeverAdvanced(subscriber string) error {
 	if err := w.boot(false); err != nil {
 		return err
 	}
+	w.callsBeforeReplay = w.extractor.callsFor(w.noteID)
 	return w.checkpoints.Reset(context.Background(), subscriber, w.headBeforeNote)
 }
 
@@ -533,9 +537,15 @@ func (w *consolidationWorld) checkpointAdvancedPastNote(subscriber string) error
 	return w.waitCheckpointOf(subscriber, w.noteHead, 60*time.Second)
 }
 
-func (w *consolidationWorld) extractorCalledTwice() error {
-	if n := w.extractor.callsFor(w.noteID); n != 2 {
-		return fmt.Errorf("the fact extractor was called %d times for the note; want 2", n)
+// extractorNotCalledAgain: the replay found the note's fact already derived
+// from its event and skipped the episode without a model call.
+func (w *consolidationWorld) extractorNotCalledAgain() error {
+	if w.callsBeforeReplay == 0 {
+		return fmt.Errorf("the note was never sent to the model before the replay")
+	}
+	if n := w.extractor.callsFor(w.noteID); n != w.callsBeforeReplay {
+		return fmt.Errorf("the fact extractor was called %d times for the note on replay; want 0",
+			n-w.callsBeforeReplay)
 	}
 	return nil
 }

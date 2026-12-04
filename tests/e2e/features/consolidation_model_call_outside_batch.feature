@@ -27,14 +27,13 @@ Feature: Memory consolidation calls the model outside its write batch
     And that fact records the note's event as its source
     And the "consolidation" checkpoint has advanced past the note's events
 
-  @wip
   Scenario: An episode replayed after a crash records no second fact
     Given the fact extractor answers with the fact "Akeem bases PRs on the v3 branch"
     And a note recording "Akeem opened three PRs against v3 today" has been consolidated
     And the "consolidation" checkpoint was never advanced past that note
     When consolidation runs again from its recorded checkpoint
-    Then the fact extractor has been called twice for that note
-    And exactly one fact states "Akeem bases PRs on the v3 branch"
+    Then exactly one fact states "Akeem bases PRs on the v3 branch"
+    And the fact extractor is not called again for that note
 
   Scenario: A model call that outruns its time limit is abandoned
     Given fact extraction is limited to 3 seconds
