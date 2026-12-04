@@ -69,8 +69,12 @@ Copied from decision point 4 of the approved design record.
      (`repositories.ConsolidationJournal`, table `consolidation_pending_episodes`) just before the
      first write and removed just after the last. A retry or a replay that finds a plan finishes it
      from the journal, **without a second model call**.
-   - Each planned fact is written only if no fact with its statement already derives from the episode
-     (`prov:wasDerivedFrom`), read fresh just before the write — so a resumed plan writes nothing twice.
+   - Each planned fact is marked written on the recorded plan as soon as its write returns
+     (`ConsolidationJournal.Advance`), and a resumed plan skips a marked fact without reading the read
+     model, which can lag a committed write (a projection dispatch failure does not fail the commit).
+     An unmarked fact is written only if no fact with its statement already derives from the episode
+     (`prov:wasDerivedFrom`), read fresh just before the write — the fallback for a write that committed
+     in the instant before its mark.
    - The fact a planned fact supersedes is read fresh just before it is invalidated, and invalidated
      from that fresh state; if it changed while the model was answering, it is left alone and the new
      fact is recorded without a revision link (logged).
@@ -118,6 +122,12 @@ No pericarp change.
   replay without a model call.
 - A failed handler attempt's earlier writes are not rolled back; the plan is what makes the next
   attempt finish them instead of skipping them.
+- A fact is written twice only if the process dies between its commit and its mark on the plan AND its
+  projection did not land; closing that needs a caller-chosen resource ID on create, which the resource
+  service does not take today.
+- The invalidation of a superseded fact is a full-replace update from a read taken just before it; an
+  edit that commits between that read and the update is overwritten. Closing that needs an expected
+  version on the update command.
 - Two processes on one SQLite file are still outside the design: the fresh re-check and the shared
   plan narrow the window for a duplicate fact to the moment between one writer's fresh read and its
   write, but do not close it.

@@ -106,6 +106,17 @@ func (j *ConsolidationJournal) Pending(ctx context.Context, episodeKey string) (
 	return []byte(rows[0].Plan), true, nil
 }
 
+// Advance replaces the episode's plan with one that marks the writes landed so
+// far. Updating a plan that is not there is not an error.
+func (j *ConsolidationJournal) Advance(ctx context.Context, episodeKey string, plan []byte) error {
+	err := j.db.WithContext(ctx).Model(&ConsolidationPendingEpisode{}).
+		Where("episode_key = ?", episodeKey).Update("plan", string(plan)).Error
+	if err != nil {
+		return fmt.Errorf("consolidation journal: advance plan for %s: %w", episodeKey, err)
+	}
+	return nil
+}
+
 // Finish removes the episode's plan. Removing a plan that is not there is not
 // an error: a retried Finish after a lost reply must succeed.
 func (j *ConsolidationJournal) Finish(ctx context.Context, episodeKey string) error {

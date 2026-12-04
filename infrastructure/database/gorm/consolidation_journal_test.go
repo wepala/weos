@@ -55,3 +55,32 @@ func TestConsolidationJournal_BeginKeepsTheFirstPlan(t *testing.T) {
 		t.Fatalf("pending after finish: ok=%v err=%v", ok, err)
 	}
 }
+
+// TestConsolidationJournal_AdvanceReplacesThePlanOnRecord: Advance records a
+// plan's progress over the plan on record, and is a no-op once it is gone.
+func TestConsolidationJournal_AdvanceReplacesThePlanOnRecord(t *testing.T) {
+	db := openGatedTestDB(t)
+	j, err := NewConsolidationJournal(db)
+	if err != nil {
+		t.Fatalf("new journal: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := j.Begin(ctx, "ev1-pub", "urn:note:1", []byte(`[{"statement":"first"}]`)); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := j.Advance(ctx, "ev1-pub", []byte(`[{"statement":"first","written":true}]`)); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	if plan, ok, err := j.Pending(ctx, "ev1-pub"); err != nil || !ok || string(plan) != `[{"statement":"first","written":true}]` {
+		t.Fatalf("pending after advance = %s, %v, %v", plan, ok, err)
+	}
+	if err := j.Finish(ctx, "ev1-pub"); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if err := j.Advance(ctx, "ev1-pub", []byte(`[]`)); err != nil {
+		t.Fatalf("advance after finish: %v", err)
+	}
+	if _, ok, err := j.Pending(ctx, "ev1-pub"); err != nil || ok {
+		t.Fatalf("advance after finish re-created the plan: ok=%v err=%v", ok, err)
+	}
+}

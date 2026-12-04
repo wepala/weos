@@ -244,6 +244,10 @@ type plannedFact struct {
 	// so a change made during the call can be detected before it is retired.
 	SupersedesID       string          `json:"supersedesId,omitempty"`
 	SupersedesSnapshot json.RawMessage `json:"supersedesSnapshot,omitempty"`
+	// Written is set, and the plan re-recorded, as soon as this fact's write
+	// returns. A resumed plan skips it without reading the projection, which
+	// can lag a committed write (a dispatch failure does not fail the commit).
+	Written bool `json:"written,omitempty"`
 }
 
 func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnvelope[any]) error {
@@ -403,13 +407,26 @@ func (p *consolidationPolicy) planFacts(
 }
 
 // writePlan writes every planned fact not yet written, then clears the plan.
-// A failure leaves the plan on record, so the subscriber's retry — or, after
-// a crash, the replay — resumes it.
+// Each write is marked on the recorded plan as soon as it returns, so a resumed
+// plan never depends on the projection alone to see it. A failure leaves the
+// plan on record, so the subscriber's retry — or, after a crash, the replay —
+// resumes it.
 func (p *consolidationPolicy) writePlan(
 	ctx context.Context, factCtx json.RawMessage, key string, plan []plannedFact, obs entities.EpisodeObservation,
 ) error {
-	for _, pf := range plan {
-		if err := p.writePlanned(ctx, factCtx, pf, obs); err != nil {
+	for i := range plan {
+		if plan[i].Written {
+			continue
+		}
+		if err := p.writePlanned(ctx, factCtx, plan[i], obs); err != nil {
+			return err
+		}
+		plan[i].Written = true
+		raw, err := json.Marshal(plan)
+		if err != nil {
+			return fmt.Errorf("consolidation: marshal plan progress for %s: %w", obs.ResourceID, err)
+		}
+		if err := p.journal.Advance(ctx, key, raw); err != nil {
 			return err
 		}
 	}
@@ -417,7 +434,8 @@ func (p *consolidationPolicy) writePlan(
 }
 
 // writePlanned writes one planned fact through the service pipeline, unless a
-// fact with its statement already derives from this episode. A supersession
+// fact with its statement already derives from this episode (the fallback for
+// a write that committed but was not yet marked on the plan). A supersession
 // invalidates the predecessor FIRST, from a fresh read: if the process dies
 // before the new fact commits, the resumed plan finds the predecessor already
 // invalidated and only writes the successor. The successor carries
@@ -556,6 +574,15 @@ func (m *memoryConsolidationJournal) Pending(_ context.Context, key string) ([]b
 	return plan, ok, nil
 }
 
+func (m *memoryConsolidationJournal) Advance(_ context.Context, key string, plan []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.plans[key]; ok {
+		m.plans[key] = plan
+	}
+	return nil
+}
+
 func (m *memoryConsolidationJournal) Finish(_ context.Context, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -608,7 +635,10 @@ func extractWithinLimit(
 	}
 	select {
 	case r := <-done:
-		if r.err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		// An answer that lands at the limit is discarded whether or not it
+		// succeeded: when both cases are ready, select picks one at random,
+		// and the limit must not depend on that pick.
+		if ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return nil, timedOut()
 		}
 		return r.candidates, r.err

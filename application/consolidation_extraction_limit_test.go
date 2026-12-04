@@ -50,6 +50,17 @@ func (politeExtractor) ExtractFacts(
 	return nil, ctx.Err()
 }
 
+// lateSuccessExtractor answers successfully the moment its context ends, so
+// its answer and the limit are ready at the same time.
+type lateSuccessExtractor struct{}
+
+func (lateSuccessExtractor) ExtractFacts(
+	ctx context.Context, _ entities.EpisodeObservation, _ []entities.ExistingFact,
+) ([]entities.FactCandidate, error) {
+	<-ctx.Done()
+	return []entities.FactCandidate{{Statement: "answered at the limit"}}, nil
+}
+
 type panickingExtractor struct{}
 
 func (panickingExtractor) ExtractFacts(
@@ -101,6 +112,21 @@ func TestExtractWithinLimit_FastAnswerPassesThrough(t *testing.T) {
 		entities.EpisodeObservation{}, nil, time.Second, &capturingLogger{}); err == nil ||
 		errors.Is(err, ErrFactExtractionTimeout) {
 		t.Fatalf("a model error must surface as itself, got %v", err)
+	}
+}
+
+// TestExtractWithinLimit_SuccessAtTheLimitIsATimeout pins the contract that a
+// successful answer landing as the limit expires is discarded. The select race
+// behind it (both cases ready, one picked at random) cannot be forced on
+// demand, so this guards the contract rather than reproducing the race.
+func TestExtractWithinLimit_SuccessAtTheLimitIsATimeout(t *testing.T) {
+	t.Parallel()
+	for i := range 50 {
+		got, err := extractWithinLimit(context.Background(), lateSuccessExtractor{},
+			entities.EpisodeObservation{ResourceID: "urn:note:1"}, nil, time.Millisecond, &capturingLogger{})
+		if !errors.Is(err, ErrFactExtractionTimeout) || got != nil {
+			t.Fatalf("attempt %d: candidates=%v err=%v; want no candidates and ErrFactExtractionTimeout", i, got, err)
+		}
 	}
 }
 

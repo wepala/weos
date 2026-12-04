@@ -39,6 +39,9 @@ type statefulFactStore struct {
 	flats      map[string]map[string]any       // keyed by fact ID
 	creates    int
 	failCreate int
+	// hideCreate names the 1-based Create call that commits but never reaches
+	// the read model, as when a projection dispatch fails after the commit.
+	hideCreate int
 	updates    []UpdateResourceCommand
 	created    []map[string]any
 }
@@ -80,6 +83,9 @@ func (s *statefulFactStore) Create(_ context.Context, cmd CreateResourceCommand)
 	s.mu.Lock()
 	s.created = append(s.created, flat)
 	s.mu.Unlock()
+	if n == s.hideCreate {
+		return nil, nil
+	}
 	s.put(fmt.Sprintf("urn:fact:new-%d", n), flat)
 	return nil, nil
 }
@@ -176,6 +182,36 @@ func TestConsolidationHandler_EpisodeCutBetweenWritesFinishesOnRetry(t *testing.
 	}
 	if n := len(store.statements("urn:note:1")); n != 2 || ex.calls != 1 {
 		t.Fatalf("replay of a complete episode wrote facts=%d, model calls=%d; want 2 and 1", n, ex.calls)
+	}
+}
+
+// TestConsolidationHandler_ResumeDoesNotRewriteAFactTheReadModelMissed: the
+// first fact commits but its projection never lands, and the second write
+// fails. The retry must not write the first fact again: the plan, not the
+// lagging read model, records that it was written.
+func TestConsolidationHandler_ResumeDoesNotRewriteAFactTheReadModelMissed(t *testing.T) {
+	t.Parallel()
+	store := newStatefulFactStore(t)
+	store.hideCreate = 1
+	store.failCreate = 2
+	ex := &fakeExtractor{candidates: []entities.FactCandidate{
+		{Statement: "Akeem bases PRs on the v3 branch"},
+		{Statement: "Akeem reviews the ledger on Fridays"},
+	}}
+	h, published := noteHandler(t, ex, store)
+
+	if err := h(context.Background(), published); err == nil {
+		t.Fatal("the first attempt must fail when the second fact write fails")
+	}
+	if err := h(context.Background(), published); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	counts := map[any]int{}
+	for _, c := range store.created {
+		counts[c["statement"]]++
+	}
+	if len(store.created) != 2 || counts["Akeem bases PRs on the v3 branch"] != 1 {
+		t.Fatalf("facts written = %v; want each planned fact written once", store.created)
 	}
 }
 

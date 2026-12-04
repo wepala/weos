@@ -36,6 +36,9 @@ type ConsolidationJournal interface {
 	Begin(ctx context.Context, episodeKey, resourceID string, plan []byte) ([]byte, error)
 	// Pending returns the episode's recorded plan, and false when none is.
 	Pending(ctx context.Context, episodeKey string) ([]byte, bool, error)
+	// Advance replaces the episode's recorded plan with plan, which marks the
+	// writes that have landed so far. It does nothing when no plan is recorded.
+	Advance(ctx context.Context, episodeKey string, plan []byte) error
 	// Finish removes the episode's plan once every write in it has landed.
 	Finish(ctx context.Context, episodeKey string) error
 }
