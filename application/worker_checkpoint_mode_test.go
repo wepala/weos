@@ -177,6 +177,9 @@ func TestManager_ReportsParkedEventsAtStart(t *testing.T) {
 	if err := m.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Stop only once both subscribers' first checkpoint write has landed:
+	// pericarp does not wait for it when Stop cancels the Acquire.
+	env.waitCheckpointRows(t, "consolidation", "display-values")
 	stopManager(t, m)
 
 	if v, ok := logger.field(parkedEpisodesMessage, "parked"); !ok || v != 2 {

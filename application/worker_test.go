@@ -59,6 +59,24 @@ func newWorkerTestEnv(t testing.TB) *workerTestEnv {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sqlite pool: %v", err)
+	}
+	// Close the database before the temp dir is removed (cleanups run last
+	// registered, first run; t.TempDir registered its removal above). A stopped
+	// Manager has drained its own goroutines, but pericarp's
+	// GormCheckpointStore.Acquire runs its first-use checkpoint INSERT in a
+	// detached singleflight goroutine and returns on cancellation without
+	// waiting for it — so a Manager stopped right after Start can leave that
+	// INSERT in flight. Unclosed, it would reopen the deleted database file
+	// mid-removal ("directory not empty", "no such table"). sql.DB.Close waits
+	// for queries already running and refuses new ones (wm-wpwjk9).
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close sqlite: %v", err)
+		}
+	})
 
 	eventStore, err := infrastructure.NewGormEventStore(db)
 	if err != nil {
@@ -105,6 +123,30 @@ func (e *workerTestEnv) appendEventsTo(t testing.TB, store domain.EventStore, st
 		if err := store.Append(context.Background(), aggID, 0, env); err != nil {
 			t.Fatalf("append event %d: %v", pos, err)
 		}
+	}
+}
+
+// waitCheckpointRows waits until each named subscriber has its checkpoint row.
+// Every subscriber over env.checkpoints writes its row on its first Acquire, in
+// a pericarp goroutine that outlives an Acquire canceled by Stop. Once the row
+// is there that write is done, so a Manager stopped after this wait leaves no
+// write behind it (wm-wpwjk9).
+func (e *workerTestEnv) waitCheckpointRows(t testing.TB, subscribers ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var n int64
+		if err := e.db.Table("subscriber_checkpoints").Where("subscriber IN ?", subscribers).
+			Count(&n).Error; err != nil {
+			t.Fatalf("count checkpoint rows: %v", err)
+		}
+		if n == int64(len(subscribers)) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d checkpoint rows written before the deadline", n, len(subscribers))
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
