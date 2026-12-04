@@ -25,6 +25,27 @@ event append, and the synchronous projection behind it. A projection that waits 
 until the next write or a reproject
 ([A Synchronous Projection Runs Detached …]({% link decisions/synchronous-projection-detached-and-bounded.md %})).
 
+## Options Evaluated
+
+Copied from decision point 4 of the approved design record.
+
+- **4A. Consolidation commits its checkpoint at-least-once, outside a long transaction (SQLite).** The
+  group's batch opens no transaction around the handlers; the handler's fact writes take their own
+  short transactions, and the checkpoint advance is one short write at the end. A crash between the
+  two replays the episode, which the handler already skips when a fact records its source events.
+  Postgres keeps the batch store. *Good:* the writer is never held across a model call; core-only, no
+  pericarp tag. *Bad:* an episode replayed after a crash may call the model twice; this group's mode
+  differs from every other group's.
+- **4B. pericarp: a "prepare" phase outside the batch.** Read the batch, call a prepare hook (the
+  model) before `Acquire`, then apply inside the transaction, discarding the preparation if the
+  checkpoint moved. *Good:* generic for any slow subscriber. *Bad:* a pericarp feature, tag and bump,
+  for one handler today.
+- **4C. Measure and show it safe.** Batch size 1 for the group and a time limit on `ExtractFacts`
+  below the dispatch timeout. *Good:* the smallest change. *Bad:* every write still stalls for up to
+  one model call while one runs.
+
+**Chosen: 4A**, with 4C's time limit kept as item 4 below.
+
 ## Decision
 
 1. **A per-group checkpoint mode.** `SubscriberGroup.Checkpoint` is `CheckpointInBatch` (the zero value,

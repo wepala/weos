@@ -128,8 +128,8 @@ func TestAtLeastOnceCheckpoint_ResetWinsOverInFlightBatch(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "moved during the batch") {
 		t.Fatalf("commit after reset = %v; want the moved-checkpoint error", err)
 	}
-	if pos, _ := store.Position(ctx, "consolidation"); pos != 0 {
-		t.Fatalf("position = %d; the reset to 0 was overwritten", pos)
+	if pos, err := store.Position(ctx, "consolidation"); err != nil || pos != 0 {
+		t.Fatalf("position = %d (err=%v); the reset to 0 was overwritten", pos, err)
 	}
 	if _, ok, err := store.Acquire(ctx, "consolidation"); err != nil || !ok {
 		t.Fatalf("a failed commit left the subscriber held: ok=%v err=%v", ok, err)
