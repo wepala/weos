@@ -20,7 +20,7 @@ by its property name. After it, a namespace change is a preset edit plus a repro
 ## Before you start
 
 - Stop the server. Both commands below run against the database directly.
-- Back up the database. The rollback is restoring the backup — the migration appends,
+- Back up the database (on SQLite, copy it as [Back up and restore a SQLite database]({% link _howto/configure-database.md %}) says: `weos.db` alone is not a backup). The rollback is restoring the backup — the migration appends,
   deletes and renumbers nothing, but it does rewrite event payloads in place.
 
 ## 1. Count what is still IRI-keyed

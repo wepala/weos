@@ -294,14 +294,17 @@ func queryUnescapeOrRaw(s string) string {
 // path. Background workers add concurrent writers (batch transactions plus the
 // request-path appends), and SQLite allows only one writer at a time:
 //
-//   - journal_mode(WAL) lets the workers' feed reads run concurrently with a
-//     write transaction instead of blocking on it.
 //   - busy_timeout makes a writer wait for the lock instead of failing
 //     immediately with "database is locked". It is generous (15s) because a
 //     background subscriber's write can queue behind another subscriber
 //     whose handler is LLM-latency-bound (memory consolidation extracts
 //     facts via a model call between reads and its write) — 5s left the
 //     checkpoint write timing out under that load.
+//   - journal_mode(WAL) lets the workers' feed reads run concurrently with a
+//     write transaction instead of blocking on it.
+//   - journal_size_limit(67108864) truncates the -wal file back to 64 MiB when
+//     it is reset. Core never checkpoints explicitly, so without a limit a WAL
+//     that grew once behind a long reader keeps that size on disk.
 //   - _txlock=immediate takes the write lock at BEGIN so concurrent writers
 //     serialize cleanly via busy_timeout rather than erroring on a deferred
 //     lock upgrade mid-transaction.
@@ -313,58 +316,78 @@ func queryUnescapeOrRaw(s string) string {
 //
 // A pragma the caller already set is preserved, but only a real setting counts:
 // a `_pragma` parameter the driver will run for that pragma name, or a
-// non-empty `_txlock` parameter, read from the query the way the driver reads
-// it (sqliteDriverParams). The pragma's name anywhere else does not count — not
-// in the path, not in a fragment, and not in the cgo driver's
+// non-empty first `_txlock` parameter, read from the query the way the driver
+// reads it (sqliteDriverQuery). The pragma's name anywhere else does not count —
+// not in the path, not in a fragment, and not in the cgo driver's
 // `_journal_mode=WAL&_busy_timeout=5000`, which this driver ignores. Matching
 // the name as a substring once let exactly that cgo-style DSN open in
 // rollback-journal mode with the driver's default timeout. Every parameter the
 // caller passed is kept.
+//
+// Order matters. The driver runs its own `pragma BUSY_TIMEOUT(5000)` first and
+// then every `_pragma` value in query order. Switching a rollback-journal file
+// to WAL needs the file's exclusive lock, so a journal_mode pragma that runs
+// before the busy timeout waits only 5000 ms for a reader, and the open fails
+// with SQLITE_BUSY after that. So the busy timeout goes first in the query:
+// core's, or the caller's own, moved ahead of the caller's other parameters. A
+// caller's busy_timeout parameter that carries a "#" is left where it is,
+// because moving it would move the fragment and cut the URI parameters after
+// it off from SQLite. The other parameters keep their order, and core's other
+// additions go after them.
 func sqliteDSNWithWorkerPragmas(dsn string) string {
 	if IsSQLiteMemoryDSN(dsn) {
 		return dsn
 	}
-	params := sqliteDriverParams(dsn)
+	base, query := sqliteDriverQuery(dsn)
+	var front, rest []string
 	set := map[string]bool{}
-	for _, v := range params["_pragma"] {
-		set[sqlitePragmaName(v)] = true
-	}
-	var add []string
-	for _, p := range []struct{ name, param string }{
-		{"journal_mode", "_pragma=journal_mode(WAL)"},
-		{"busy_timeout", "_pragma=busy_timeout(15000)"},
-	} {
-		if !set[p.name] {
-			add = append(add, p.param)
+	txlock, txlockSeen := "", false
+	for _, param := range strings.Split(query, "&") {
+		if param == "" {
+			continue
 		}
+		key, value, _ := strings.Cut(param, "=")
+		key, value = queryUnescapeOrRaw(key), queryUnescapeOrRaw(value)
+		switch {
+		case key == "_pragma":
+			name := sqlitePragmaName(value)
+			set[name] = true
+			if name == "busy_timeout" && !strings.Contains(param, "#") {
+				front = append(front, param)
+				continue
+			}
+		case key == "_txlock" && !txlockSeen:
+			// The driver reads only the first _txlock value.
+			txlock, txlockSeen = value, true
+		}
+		rest = append(rest, param)
 	}
-	if params.Get("_txlock") == "" {
-		add = append(add, "_txlock=immediate")
+	if !set["busy_timeout"] {
+		front = append(front, "_pragma=busy_timeout(15000)")
 	}
-	if len(add) == 0 {
-		return dsn
+	if !set["journal_mode"] {
+		rest = append(rest, "_pragma=journal_mode(WAL)")
 	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
+	if !set["journal_size_limit"] {
+		rest = append(rest, "_pragma=journal_size_limit(67108864)")
 	}
-	return dsn + sep + strings.Join(add, "&")
+	if txlock == "" {
+		rest = append(rest, "_txlock=immediate")
+	}
+	return base + "?" + strings.Join(append(front, rest...), "&")
 }
 
-// sqliteDriverParams parses the query parameters of a SQLite DSN exactly as the
-// glebarez/go-sqlite driver does when it opens a connection: everything after
-// the first "?" (when that "?" is not the first character), decoded with
-// url.ParseQuery. The driver does not stop at a "#", so neither does this. A
-// malformed escape makes the driver refuse the DSN at open; here the parameters
-// parsed before it are still returned, which is all a caller needs to decide
-// what to add.
-func sqliteDriverParams(dsn string) url.Values {
+// sqliteDriverQuery splits a SQLite DSN where the glebarez/go-sqlite driver
+// splits it when it opens a connection: at the first "?", when that "?" is not
+// the first character. The driver decodes everything after it with
+// url.ParseQuery for its own parameters and does not stop at a "#", so neither
+// does this. With no such "?", the query is empty and base is the whole DSN.
+func sqliteDriverQuery(dsn string) (base, query string) {
 	pos := strings.IndexByte(dsn, '?')
 	if pos < 1 {
-		return url.Values{}
+		return dsn, ""
 	}
-	params, _ := url.ParseQuery(dsn[pos+1:])
-	return params
+	return dsn[:pos], dsn[pos+1:]
 }
 
 // sqlitePragmaName is the lower-case name of the pragma a `_pragma` value sets.
