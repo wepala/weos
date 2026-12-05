@@ -207,6 +207,7 @@ logger.Info(ctx, "user created", "userID", user.ID, "email", email)
 | SPA Middleware | `api/middleware/static.go` |
 | DB Provider | `infrastructure/database/gorm/provider.go` |
 | ProjectionManager | `infrastructure/database/gorm/projection_manager.go` |
+| Resource write batch (`WriteBatch`) | `application/resource_batch.go`, `infrastructure/database/gorm/write_transactor.go` |
 | Logger | `infrastructure/logging/zap_logger.go` |
 | Event Dispatcher | `infrastructure/events/dispatcher_provider.go` |
 | Identity | `pkg/identity/identity.go` |
@@ -280,6 +281,7 @@ Messages are accumulated per-request by the `Messages()` middleware and automati
 4. **Config passed to Module** — each entry point creates Config and passes to Module
 5. **Services own UnitOfWork lifecycle** — create, track, commit/rollback
 6. **Dependencies point inward** — API → Application → Domain ← Infrastructure
+7. **A write made inside a transaction joins it** — a repository write goes through its `writeDB(ctx)` helper, which uses the transaction on the context (`subscriptions.TxFromContext`) when there is one: a subscriber's batch or a `WriteBatch` chunk. On SQLite a write on the pooled handle would wait for that transaction's own lock.
 
 ## CI
 
