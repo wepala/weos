@@ -65,6 +65,36 @@ func NewResourceServiceForTest(
 	}
 }
 
+// NewResourceServiceForTestWithBatches creates a ResourceService whose
+// WriteBatch runs in chunked store transactions through batches (see
+// ResourceBatchWriter). Pass nil for batches to get the one-by-one fallback,
+// which is what NewResourceServiceForTest gives.
+func NewResourceServiceForTestWithBatches(
+	repo repositories.ResourceRepository,
+	typeRepo repositories.ResourceTypeRepository,
+	tripleRepo repositories.TripleRepository,
+	eventStore domain.EventStore,
+	dispatcher *domain.EventDispatcher,
+	logger entities.Logger,
+	behaviors ResourceBehaviorRegistry,
+	batches repositories.WriteTransactor,
+) ResourceService {
+	if behaviors == nil {
+		behaviors = make(ResourceBehaviorRegistry)
+	}
+	return &resourceService{
+		repo:         repo,
+		typeRepo:     typeRepo,
+		tripleRepo:   tripleRepo,
+		eventStore:   eventStore,
+		dispatcher:   dispatcher,
+		logger:       logger,
+		behaviors:    behaviors,
+		behaviorMeta: make(BehaviorMetaRegistry),
+		batches:      batches,
+	}
+}
+
 // NewResourceServiceForTestWithSettings creates a ResourceService with
 // behavior settings support for tests that need account-scoped behavior config.
 func NewResourceServiceForTestWithSettings(

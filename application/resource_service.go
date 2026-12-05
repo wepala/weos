@@ -80,6 +80,9 @@ type resourceService struct {
 	behaviorMeta     BehaviorMetaRegistry
 	behaviorSettings repositories.BehaviorSettingsRepository
 	linkRegistry     *LinkRegistry
+	// batches opens the store transaction a WriteBatch chunk runs in. It is
+	// optional: without it WriteBatch writes one by one (resource_batch.go).
+	batches repositories.WriteTransactor
 }
 
 // referencePropsFor returns the merged list of schema-declared and
@@ -231,7 +234,8 @@ func ProvideResourceService(params struct {
 	Behaviors        ResourceBehaviorRegistry
 	BehaviorMeta     BehaviorMetaRegistry
 	BehaviorSettings repositories.BehaviorSettingsRepository
-	LinkRegistry     *LinkRegistry `optional:"true"`
+	LinkRegistry     *LinkRegistry                `optional:"true"`
+	Batches          repositories.WriteTransactor `optional:"true"`
 }) ResourceService {
 	return &resourceService{
 		repo:             params.Repo,
@@ -246,6 +250,7 @@ func ProvideResourceService(params struct {
 		behaviorMeta:     params.BehaviorMeta,
 		behaviorSettings: params.BehaviorSettings,
 		linkRegistry:     params.LinkRegistry,
+		batches:          params.Batches,
 	}
 }
 
@@ -324,7 +329,7 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("behavior BeforeCreateCommit rejected: %w", err)
 	}
 
-	uow := esapp.NewSimpleUnitOfWork(s.eventStore, s.dispatcher)
+	uow := esapp.NewSimpleUnitOfWork(s.commitTargets(ctx))
 	if err := uow.Track(entity); err != nil {
 		return nil, fmt.Errorf("failed to track resource: %w", err)
 	}
@@ -332,11 +337,13 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("failed to commit resource: %w", err)
 	}
 
-	if err := behavior.AfterCreate(ctx, entity); err != nil {
-		s.logger.Error(ctx, "behavior AfterCreate failed", "id", entity.GetID(), "error", err)
-	}
-
-	s.logger.Info(ctx, "resource created", "id", entity.GetID(), "type", cmd.TypeSlug)
+	// Inside a WriteBatch chunk this runs once the chunk has committed.
+	s.afterCommit(ctx, func(ctx context.Context) {
+		if err := behavior.AfterCreate(ctx, entity); err != nil {
+			s.logger.Error(ctx, "behavior AfterCreate failed", "id", entity.GetID(), "error", err)
+		}
+		s.logger.Info(ctx, "resource created", "id", entity.GetID(), "type", cmd.TypeSlug)
+	})
 	return entity, nil
 }
 
@@ -581,11 +588,13 @@ func (s *resourceService) Update(
 	}
 	entity, behavior := attempt.entity, attempt.behavior
 
-	if err := behavior.AfterUpdate(attemptCtx, entity); err != nil {
-		s.logger.Error(ctx, "behavior AfterUpdate failed", "id", entity.GetID(), "error", err)
-	}
-
-	s.logger.Info(ctx, "resource updated", "id", entity.GetID())
+	// Inside a WriteBatch chunk this runs once the chunk has committed.
+	s.afterCommit(attemptCtx, func(ctx context.Context) {
+		if err := behavior.AfterUpdate(ctx, entity); err != nil {
+			s.logger.Error(ctx, "behavior AfterUpdate failed", "id", entity.GetID(), "error", err)
+		}
+		s.logger.Info(ctx, "resource updated", "id", entity.GetID())
+	})
 	return entity, nil
 }
 
@@ -726,11 +735,13 @@ func (s *resourceService) Delete(
 		return err
 	}
 
-	if err := attempt.behavior.AfterDelete(ctx, attempt.entity); err != nil {
-		s.logger.Error(ctx, "behavior AfterDelete failed", "id", attempt.entity.GetID(), "error", err)
-	}
-
-	s.logger.Info(ctx, "resource deleted", "id", cmd.ID)
+	// Inside a WriteBatch chunk this runs once the chunk has committed.
+	s.afterCommit(ctx, func(ctx context.Context) {
+		if err := attempt.behavior.AfterDelete(ctx, attempt.entity); err != nil {
+			s.logger.Error(ctx, "behavior AfterDelete failed", "id", attempt.entity.GetID(), "error", err)
+		}
+		s.logger.Info(ctx, "resource deleted", "id", cmd.ID)
+	})
 	return nil
 }
 
@@ -830,7 +841,7 @@ func (s *resourceService) stageDelete(ctx context.Context, entity *entities.Reso
 // commitResource commits entity's recorded events in a unit of work. what
 // names the write in the error ("resource update", "resource deletion").
 func (s *resourceService) commitResource(ctx context.Context, entity *entities.Resource, what string) error {
-	uow := esapp.NewSimpleUnitOfWork(s.eventStore, s.dispatcher)
+	uow := esapp.NewSimpleUnitOfWork(s.commitTargets(ctx))
 	if err := uow.Track(entity); err != nil {
 		return fmt.Errorf("failed to track resource: %w", err)
 	}

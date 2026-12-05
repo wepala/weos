@@ -32,6 +32,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	gormprov "github.com/wepala/weos/v3/infrastructure/database/gorm"
 	"github.com/wepala/weos/v3/internal/config"
 
 	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
@@ -49,8 +50,10 @@ import (
 // opens it (core's own pragmas, the write gate), through the real resource
 // service and the real synchronous projection handlers. It does so twice:
 //
-//   - one by one, which is what every caller does today;
-//   - in batches, through whatever batchBenchWriter the build provides.
+//   - one by one: a ResourceService call per resource, each committing and
+//     projecting on its own;
+//   - in batches: the same calls inside WriteBatch (resource_batch.go), which
+//     puts a chunk's event appends and its projections in one transaction.
 //
 // and records CPU-seconds per resource (user+sys, from getrusage) beside the
 // wall time. CPU is the number that matters on a small shared-core host, where
@@ -71,6 +74,9 @@ import (
 //	WEOS_BATCH_BENCH_CHUNK=100      writes per batch
 //	WEOS_BATCH_BENCH_RUNS=3         runs per path
 //	WEOS_BATCH_BENCH_LOG_LEVEL=info the server's default; info logs every projection
+//	WEOS_BATCH_BENCH_SERVER=1       run on the server's assembly (application.Module)
+//	WEOS_BATCH_BENCH_SUBSCRIBERS=1  …with its background subscriber groups running,
+//	                                and each phase measured until they have caught up
 //	WEOS_BATCH_BENCH_PROFILE_DIR=…  write a CPU profile per path and phase
 //	WEOS_BATCH_BENCH_JSON=…         write the results as JSON
 
@@ -133,7 +139,16 @@ type batchBenchEnv struct {
 	projMgr    repositories.ProjectionManager
 	logger     entities.Logger
 	hooks      *benchBehavior
-	svc        ResourceService
+	// batches is the server's own transactor for the database.
+	batches repositories.WriteTransactor
+	// svc is the writer the paths write through: the resource service as the
+	// server wires it, which offers batches. In the server assembly
+	// (newServerBenchEnv) it is the writer a behavior is handed,
+	// BehaviorServices.Writer.
+	svc ResourceWriter
+	// drain waits until the background subscribers have read the whole event
+	// feed. It does nothing in an environment that runs none.
+	drain func(tb testing.TB)
 
 	// labels maps every generated identifier to a stable name, so two runs
 	// with different random identifiers can be compared.
@@ -148,10 +163,16 @@ func newBatchBenchEnv(tb testing.TB, logLevel string) *batchBenchEnv {
 	tb.Helper()
 	// A bare path: core adds its own pragmas (busy_timeout, WAL, immediate
 	// transactions) and installs the write gate, as it does for the server.
-	dsn := filepath.Join(tb.TempDir(), "batch_bench.db")
+	return newBatchBenchEnvOn(tb, logLevel, filepath.Join(tb.TempDir(), "batch_bench.db"))
+}
+
+// newBatchBenchEnvOn is newBatchBenchEnv on the database dsn names: a SQLite
+// file, or a PostgreSQL database.
+func newBatchBenchEnvOn(tb testing.TB, logLevel, dsn string) *batchBenchEnv {
+	tb.Helper()
 
 	var rt ReprojectRuntime
-	env := &batchBenchEnv{hooks: &benchBehavior{}, labels: map[string]string{}}
+	env := &batchBenchEnv{hooks: &benchBehavior{}, labels: map[string]string{}, drain: func(testing.TB) {}}
 	app := fx.New(
 		fx.NopLogger,
 		ReprojectModule(config.Config{DatabaseDSN: dsn, LogLevel: logLevel}),
@@ -172,19 +193,120 @@ func newBatchBenchEnv(tb testing.TB, logLevel string) *batchBenchEnv {
 	})
 	env.store, env.dispatcher, env.logger = rt.EventStore, rt.Dispatcher, rt.Logger
 
-	var mode string
-	if err := env.db.Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil {
-		tb.Fatalf("read journal mode: %v", err)
-	}
-	if !strings.EqualFold(mode, "wal") {
-		tb.Fatalf("journal mode = %q, want wal: the harness must run on the pragmas the server applies", mode)
+	if !config.IsPostgresDSN(dsn) {
+		var mode string
+		if err := env.db.Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil {
+			tb.Fatalf("read journal mode: %v", err)
+		}
+		if !strings.EqualFold(mode, "wal") {
+			tb.Fatalf("journal mode = %q, want wal: the harness must run on the pragmas the server applies", mode)
+		}
 	}
 
-	env.svc = NewResourceServiceForTest(env.repo, env.typeRepo, env.tripleRepo, env.store, env.dispatcher,
-		env.logger, ResourceBehaviorRegistry{benchChildSlug: env.hooks})
+	env.batches = gormprov.NewWriteTransactor(env.db, dsn, nil)
+	if !env.batches.Available() {
+		tb.Fatal("the write transactor is not available on this database")
+	}
+	env.svc = env.serviceWith(env.batches)
 	env.seedTypes(tb)
 	env.seedParents(tb)
 	return env
+}
+
+// newServerBenchEnv is the same workload on the SERVER's own assembly
+// (application.Module) instead of the narrow projection stack: the resource
+// service fx builds, the notifying event store, and — when workers is set —
+// the background subscriber groups running in process (display values, event
+// references, the lexical index), as `serve` runs them. The paths write
+// through BehaviorServices.Writer, captured by a preset's behavior factory,
+// which is the writer a preset has.
+func newServerBenchEnv(tb testing.TB, logLevel string, workers bool) *batchBenchEnv {
+	tb.Helper()
+	cfg := config.Default()
+	cfg.DatabaseDSN = filepath.Join(tb.TempDir(), "batch_bench_server.db")
+	cfg.LogLevel = logLevel
+	cfg.Storage.LocalPath = tb.TempDir()
+	cfg.Worker.RunInProcess = workers
+
+	env := &batchBenchEnv{hooks: &benchBehavior{}, labels: map[string]string{}, drain: func(testing.TB) {}}
+	registry := NewPresetRegistry()
+	registry.MustAdd(PresetDefinition{
+		Name: "batch-bench",
+		Behaviors: map[string]BehaviorFactory{
+			benchChildSlug: func(services BehaviorServices) entities.ResourceBehavior {
+				env.svc = services.Writer
+				return env.hooks
+			},
+		},
+	})
+	var manager *Manager
+	app := fx.New(
+		fx.NopLogger,
+		Module(cfg, registry),
+		fx.Populate(&env.db, &env.repo, &env.typeRepo, &env.tripleRepo, &env.projMgr, &env.batches),
+		fx.Populate(&env.store, &env.dispatcher, &env.logger, &manager),
+	)
+	startCtx, cancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
+	defer cancel()
+	if err := app.Start(startCtx); err != nil {
+		tb.Fatalf("start the server assembly: %v", err)
+	}
+	tb.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
+		defer stopCancel()
+		if err := app.Stop(stopCtx); err != nil {
+			tb.Logf("stop the server assembly: %v", err)
+		}
+	})
+	if env.svc == nil {
+		tb.Fatal("the preset's behavior factory was not handed a writer")
+	}
+	if workers {
+		env.drain = func(tb testing.TB) { env.waitForSubscribers(tb, manager.Names()) }
+	}
+	env.seedTypes(tb)
+	env.seedParents(tb)
+	env.drain(tb)
+	return env
+}
+
+// waitForSubscribers returns once every named subscriber group's checkpoint
+// has reached the head of the event feed.
+func (e *batchBenchEnv) waitForSubscribers(tb testing.TB, groups []string) {
+	tb.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		var head int64
+		if err := e.db.Raw("SELECT COALESCE(MAX(position), 0) FROM events").Scan(&head).Error; err != nil {
+			tb.Fatalf("read the feed head: %v", err)
+		}
+		var caughtUp int64
+		if err := e.db.Raw("SELECT COUNT(*) FROM subscriber_checkpoints WHERE subscriber IN ? AND position >= ?",
+			groups, head).Scan(&caughtUp).Error; err != nil {
+			tb.Fatalf("read the subscriber checkpoints: %v", err)
+		}
+		if int(caughtUp) == len(groups) {
+			return
+		}
+		if time.Now().After(deadline) {
+			tb.Fatalf("background subscribers did not reach the feed head %d: %d of %d caught up", head, caughtUp, len(groups))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// serviceWith returns a resource service over the environment whose batches
+// run through batches (nil: no batch capability in the store).
+func (e *batchBenchEnv) serviceWith(batches repositories.WriteTransactor) ResourceService {
+	return NewResourceServiceForTestWithBatches(e.repo, e.typeRepo, e.tripleRepo, e.store, e.dispatcher,
+		e.logger, ResourceBehaviorRegistry{benchChildSlug: e.hooks}, batches)
+}
+
+// serviceWithBehavior returns a batch-capable resource service whose child
+// type runs behavior instead of the counting hooks.
+func (e *batchBenchEnv) serviceWithBehavior(behavior entities.ResourceBehavior) ResourceService {
+	return NewResourceServiceForTestWithBatches(e.repo, e.typeRepo, e.tripleRepo, e.store, e.dispatcher,
+		e.logger, ResourceBehaviorRegistry{benchChildSlug: behavior}, e.batches)
 }
 
 func (e *batchBenchEnv) seedTypes(tb testing.TB) {
@@ -293,6 +415,57 @@ func (oneByOneWriter) remove(tb testing.TB, e *batchBenchEnv, ids []string) {
 		if err := e.svc.Delete(context.Background(), DeleteResourceCommand{ID: id}); err != nil {
 			tb.Fatalf("delete child %d: %v", i, err)
 		}
+	}
+}
+
+// batchedWriter is the batch scope: the same service calls as oneByOneWriter,
+// made inside WriteBatch in chunks of chunk items.
+type batchedWriter struct {
+	chunk int
+}
+
+func newBatchedBenchWriter(chunk int) batchBenchWriter {
+	return batchedWriter{chunk: chunk}
+}
+
+func (w batchedWriter) fill(tb testing.TB, e *batchBenchEnv, n int) []string {
+	tb.Helper()
+	ids := make([]string, n)
+	res, err := WriteBatch(context.Background(), e.svc, n,
+		func(ctx context.Context, writer ResourceWriter, i int) error {
+			created, err := writer.Create(ctx, e.childCommand(i))
+			if err != nil {
+				return err
+			}
+			ids[i] = created.GetID()
+			return nil
+		}, WithBatchChunkSize(w.chunk))
+	if err != nil {
+		tb.Fatalf("batched fill: %v", err)
+	}
+	w.checkBatched(tb, res, n)
+	return ids
+}
+
+func (w batchedWriter) remove(tb testing.TB, e *batchBenchEnv, ids []string) {
+	tb.Helper()
+	res, err := WriteBatch(context.Background(), e.svc, len(ids),
+		func(ctx context.Context, writer ResourceWriter, i int) error {
+			return writer.Delete(ctx, DeleteResourceCommand{ID: ids[i]})
+		}, WithBatchChunkSize(w.chunk))
+	if err != nil {
+		tb.Fatalf("batched delete: %v", err)
+	}
+	w.checkBatched(tb, res, len(ids))
+}
+
+// checkBatched fails the run if the writes did not go through chunked
+// transactions: a measurement of the fallback would say nothing.
+func (w batchedWriter) checkBatched(tb testing.TB, res BatchResult, n int) {
+	tb.Helper()
+	wantChunks := (n + w.chunk - 1) / w.chunk
+	if !res.Batched || res.Written != n || res.Chunks != wantChunks {
+		tb.Fatalf("batch result = %+v, want %d items in %d chunked transactions", res, n, wantChunks)
 	}
 }
 
@@ -536,15 +709,31 @@ func measurePhase(tb testing.TB, n int, profilePath string, work func()) benchPh
 	}
 }
 
-func runBatchBench(
-	tb testing.TB, path string, w batchBenchWriter, n int, logLevel, profileDir string,
-) benchRun {
+// benchSetup says which environment a run uses.
+type benchSetup struct {
+	logLevel   string
+	profileDir string
+	// server runs the workload on the server's assembly instead of the narrow
+	// projection stack, and subscribers runs its background subscriber groups
+	// too. A phase's cost then includes the subscribers' work on its events:
+	// it is measured until they have read them all.
+	server, subscribers bool
+}
+
+func runBatchBench(tb testing.TB, path string, w batchBenchWriter, n int, setup benchSetup) benchRun {
 	tb.Helper()
-	e := newBatchBenchEnv(tb, logLevel)
-	// The server installs these for every unit of work: a failed projection
-	// goes to the logger, and each event's dispatch is bounded.
-	previous := InstallDispatchDefaults(config.Default(), e.logger)
-	defer esapp.SetDispatchDefaults(previous)
+	var e *batchBenchEnv
+	if setup.server {
+		// The module installs the dispatch defaults itself.
+		e = newServerBenchEnv(tb, setup.logLevel, setup.subscribers)
+	} else {
+		e = newBatchBenchEnv(tb, setup.logLevel)
+		// The server installs these for every unit of work: a failed
+		// projection goes to the logger, and each event's dispatch is bounded.
+		previous := InstallDispatchDefaults(config.Default(), e.logger)
+		defer esapp.SetDispatchDefaults(previous)
+	}
+	profileDir := setup.profileDir
 
 	profile := func(phase string) string {
 		if profileDir == "" {
@@ -554,12 +743,12 @@ func runBatchBench(
 	}
 	run := benchRun{Path: path, N: n}
 	var ids []string
-	run.Fill = measurePhase(tb, n, profile("fill"), func() { ids = w.fill(tb, e, n) })
+	run.Fill = measurePhase(tb, n, profile("fill"), func() { ids = w.fill(tb, e, n); e.drain(tb) })
 	if len(ids) != n {
 		tb.Fatalf("%s: fill returned %d identifiers, want %d", path, len(ids), n)
 	}
 	run.afterFill = e.state(tb, ids)
-	run.Delete = measurePhase(tb, n, profile("delete"), func() { w.remove(tb, e, ids) })
+	run.Delete = measurePhase(tb, n, profile("delete"), func() { w.remove(tb, e, ids); e.drain(tb) })
 	run.afterDelete = e.state(tb, ids)
 	return run
 }
@@ -600,12 +789,26 @@ func assertFilledAndEmptied(tb testing.TB, run benchRun) {
 // two full batches and a short one.
 func TestBatchedWritesLeaveTheStateOneByOneWritesLeave(t *testing.T) {
 	const n, chunk = 25, 10
-	single := runBatchBench(t, "one-by-one", oneByOneWriter{}, n, "error", "")
-	batched := runBatchBench(t, "batched", newBatchedBenchWriter(chunk), n, "error", "")
-	assertFilledAndEmptied(t, single)
-	assertFilledAndEmptied(t, batched)
-	diffStates(t, "after the fill", single.afterFill, batched.afterFill)
-	diffStates(t, "after the delete", single.afterDelete, batched.afterDelete)
+	for _, tc := range []struct {
+		name  string
+		setup benchSetup
+	}{
+		{"the projection stack", benchSetup{logLevel: "error"}},
+		// The server's own assembly, written through BehaviorServices.Writer:
+		// fx wires the transactor into the resource service, and the writer a
+		// preset is handed offers the batch.
+		{"the server assembly", benchSetup{logLevel: "error", server: true}},
+		{"the server assembly with its background subscribers", benchSetup{logLevel: "error", server: true, subscribers: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			single := runBatchBench(t, "one-by-one", oneByOneWriter{}, n, tc.setup)
+			batched := runBatchBench(t, "batched", newBatchedBenchWriter(chunk), n, tc.setup)
+			assertFilledAndEmptied(t, single)
+			assertFilledAndEmptied(t, batched)
+			diffStates(t, "after the fill", single.afterFill, batched.afterFill)
+			diffStates(t, "after the delete", single.afterDelete, batched.afterDelete)
+		})
+	}
 }
 
 func benchEnvInt(name string, fallback int) int {
@@ -628,6 +831,8 @@ func TestBatchScopeCPU(t *testing.T) {
 	if logLevel == "" {
 		logLevel = "info"
 	}
+	subscribers := os.Getenv("WEOS_BATCH_BENCH_SUBSCRIBERS") != ""
+	server := subscribers || os.Getenv("WEOS_BATCH_BENCH_SERVER") != ""
 	profileDir := os.Getenv("WEOS_BATCH_BENCH_PROFILE_DIR")
 	if profileDir != "" {
 		if err := os.MkdirAll(profileDir, 0o750); err != nil {
@@ -644,8 +849,9 @@ func TestBatchScopeCPU(t *testing.T) {
 		if i == 0 {
 			dir = profileDir
 		}
-		s := runBatchBench(t, "one-by-one", oneByOneWriter{}, n, logLevel, dir)
-		b := runBatchBench(t, "batched", newBatchedBenchWriter(chunk), n, logLevel, dir)
+		setup := benchSetup{logLevel: logLevel, profileDir: dir, server: server, subscribers: subscribers}
+		s := runBatchBench(t, "one-by-one", oneByOneWriter{}, n, setup)
+		b := runBatchBench(t, "batched", newBatchedBenchWriter(chunk), n, setup)
 		assertFilledAndEmptied(t, s)
 		assertFilledAndEmptied(t, b)
 		diffStates(t, "after the fill", s.afterFill, b.afterFill)
@@ -671,6 +877,7 @@ func TestBatchScopeCPU(t *testing.T) {
 	}
 	summary := map[string]any{
 		"n": n, "chunk": chunk, "runs": runs, "log_level": logLevel,
+		"server_assembly": server, "background_subscribers": subscribers,
 		"cpu_s_per_resource_before_fill":   mean(single, fillCPU),
 		"cpu_s_per_resource_after_fill":    mean(batched, fillCPU),
 		"cpu_s_per_resource_before_delete": mean(single, delCPU),
@@ -680,7 +887,8 @@ func TestBatchScopeCPU(t *testing.T) {
 		"runs_detail":                      all,
 	}
 
-	t.Logf("n=%d chunk=%d runs=%d log_level=%s", n, chunk, runs, logLevel)
+	t.Logf("n=%d chunk=%d runs=%d log_level=%s server_assembly=%v background_subscribers=%v",
+		n, chunk, runs, logLevel, server, subscribers)
 	t.Logf("%-11s %-6s %14s %14s", "path", "phase", "cpu ms/res", "wall ms/res")
 	for _, r := range all {
 		t.Logf("%-11s %-6s %14.3f %14.3f", r.Path, "fill", 1000*r.Fill.CPUPerResource, 1000*r.Fill.WallPerResource)

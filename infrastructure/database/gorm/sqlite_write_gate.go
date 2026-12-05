@@ -57,10 +57,15 @@ import (
 //
 // Invariant for subscriber handlers: writes made while a batch transaction is
 // open must join it via subscriptions.TxFromContext (see the writeDB helpers
-// on projectionManager and ResourceRepository). A handler write that opens a
-// fresh transaction instead bypasses the gate (see BeginTx) and contends with
-// its own batch inside SQLite — a bounded busy_timeout failure rather than a
-// wedge, but still a failure.
+// on projectionManager, ResourceRepository and TripleRepository). A handler
+// write that opens a fresh transaction instead bypasses the gate (see BeginTx)
+// and contends with its own batch inside SQLite — a bounded busy_timeout
+// failure rather than a wedge, but still a failure.
+//
+// The same invariant holds for a resource write batch (WriteTransactor,
+// write_transactor.go): its chunk takes the gate once, at Begin, holds it
+// until the chunk commits, and every write of the chunk — event appends and
+// projection writes alike — joins that one transaction.
 
 const (
 	// sqliteBusyCode is SQLite's primary result code for "database is locked"
