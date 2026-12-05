@@ -16,13 +16,16 @@
 package gorm
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/wepala/weos/v3/domain/entities"
 	weosmodels "github.com/wepala/weos/v3/infrastructure/models"
 	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/internal/oauth"
@@ -73,6 +76,7 @@ type GormDBResult struct {
 func ProvideGormDB(params struct {
 	fx.In
 	Config config.Config
+	Logger entities.Logger `optional:"true"`
 }) (GormDBResult, error) {
 	dsn := params.Config.DatabaseDSN
 	db, err := gorm.Open(DialectorForDSN(dsn), gormConfig())
@@ -84,6 +88,7 @@ func ProvideGormDB(params struct {
 	if err != nil {
 		return GormDBResult{}, fmt.Errorf("failed to get underlying sql.DB: %w", err)
 	}
+	logSQLiteJournalMode(context.Background(), db, dsn, params.Logger)
 
 	// Configure the connection pool per dialect. PostgreSQL has real MVCC
 	// concurrency and keeps its large pool. SQLite keeps a small pool for
@@ -142,7 +147,7 @@ func DialectorForDSN(dsn string) gorm.Dialector {
 		return postgres.Open(dsn)
 	}
 	augmented := sqliteDSNWithWorkerPragmas(dsn)
-	if strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory") {
+	if IsSQLiteMemoryDSN(dsn) {
 		// In-memory databases are single-connection and unique per DSN;
 		// keying a shared gate on ":memory:" would serialize unrelated test
 		// databases against each other. Skip the gate, same as the pragmas.
@@ -259,10 +264,14 @@ func sqliteReadOnlyDSN(dsn string) string {
 	var params []string
 	for _, param := range strings.Split(query, "&") {
 		key, value, _ := strings.Cut(param, "=")
+		// The driver decodes its own parameters (_pragma, _txlock) the way
+		// url.ParseQuery does, so they are judged decoded, and a journal_mode
+		// pragma is recognized the way sqliteDSNWithWorkerPragmas recognizes it.
+		driverKey := queryUnescapeOrRaw(key)
 		switch {
-		case param == "", key == "mode", key == "_txlock":
+		case param == "", key == "mode", driverKey == "_txlock":
 			continue
-		case key == "_pragma" && strings.HasPrefix(strings.ToLower(value), "journal_mode"):
+		case driverKey == "_pragma" && sqlitePragmaName(queryUnescapeOrRaw(value)) == "journal_mode":
 			continue
 		}
 		params = append(params, param)
@@ -271,19 +280,31 @@ func sqliteReadOnlyDSN(dsn string) string {
 	return name + "?" + strings.Join(params, "&")
 }
 
+// queryUnescapeOrRaw decodes one query key or value the way url.ParseQuery
+// does, and returns it as it is when the escape is malformed.
+func queryUnescapeOrRaw(s string) string {
+	if decoded, err := url.QueryUnescape(s); err == nil {
+		return decoded
+	}
+	return s
+}
+
 // sqliteDSNWithWorkerPragmas augments a file-based SQLite DSN with the pragmas
 // the background subscriber runtime needs to coexist with the synchronous write
 // path. Background workers add concurrent writers (batch transactions plus the
 // request-path appends), and SQLite allows only one writer at a time:
 //
-//   - journal_mode(WAL) lets the workers' feed reads run concurrently with a
-//     write transaction instead of blocking on it.
 //   - busy_timeout makes a writer wait for the lock instead of failing
 //     immediately with "database is locked". It is generous (15s) because a
 //     background subscriber's write can queue behind another subscriber
 //     whose handler is LLM-latency-bound (memory consolidation extracts
 //     facts via a model call between reads and its write) — 5s left the
 //     checkpoint write timing out under that load.
+//   - journal_mode(WAL) lets the workers' feed reads run concurrently with a
+//     write transaction instead of blocking on it.
+//   - journal_size_limit(67108864) truncates the -wal file back to 64 MiB when
+//     it is reset. Core never checkpoints explicitly, so without a limit a WAL
+//     that grew once behind a long reader keeps that size on disk.
 //   - _txlock=immediate takes the write lock at BEGIN so concurrent writers
 //     serialize cleanly via busy_timeout rather than erroring on a deferred
 //     lock upgrade mid-transaction.
@@ -291,27 +312,134 @@ func sqliteReadOnlyDSN(dsn string) string {
 // Pragmas use the glebarez/modernc DSN form — repeated
 // `_pragma=name(value)` query parameters — not the cgo driver's `_name=value`
 // form. In-memory databases (tests) are left untouched — WAL is not meaningful
-// there and they are single-connection. Any pragma the caller already set in
-// the DSN is preserved.
+// there and they are single-connection.
+//
+// A pragma the caller already set is preserved, but only a real setting counts:
+// a `_pragma` parameter the driver will run for that pragma name, or a
+// non-empty first `_txlock` parameter, read from the query the way the driver
+// reads it (sqliteDriverQuery). The pragma's name anywhere else does not count —
+// not in the path, not in a fragment, and not in the cgo driver's
+// `_journal_mode=WAL&_busy_timeout=5000`, which this driver ignores. Matching
+// the name as a substring once let exactly that cgo-style DSN open in
+// rollback-journal mode with the driver's default timeout. Every parameter the
+// caller passed is kept.
+//
+// Order matters. The driver runs its own `pragma BUSY_TIMEOUT(5000)` first and
+// then every `_pragma` value in query order. Switching a rollback-journal file
+// to WAL needs the file's exclusive lock, so a journal_mode pragma that runs
+// before the busy timeout waits only 5000 ms for a reader, and the open fails
+// with SQLITE_BUSY after that. So the busy timeout goes first in the query:
+// core's, or the caller's own, moved ahead of the caller's other parameters. A
+// caller's busy_timeout parameter that carries a "#" is left where it is,
+// because moving it would move the fragment and cut the URI parameters after
+// it off from SQLite. The other parameters keep their order, and core's other
+// additions go after them.
 func sqliteDSNWithWorkerPragmas(dsn string) string {
-	if strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory") {
+	if IsSQLiteMemoryDSN(dsn) {
 		return dsn
 	}
-	pragmas := []struct{ key, param string }{
-		{"journal_mode", "_pragma=journal_mode(WAL)"},
-		{"busy_timeout", "_pragma=busy_timeout(15000)"},
-		{"_txlock", "_txlock=immediate"},
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	for _, p := range pragmas {
-		if strings.Contains(dsn, p.key) {
+	base, query := sqliteDriverQuery(dsn)
+	var front, rest []string
+	set := map[string]bool{}
+	txlock, txlockSeen := "", false
+	for _, param := range strings.Split(query, "&") {
+		if param == "" {
 			continue
 		}
-		dsn += sep + p.param
-		sep = "&"
+		key, value, _ := strings.Cut(param, "=")
+		key, value = queryUnescapeOrRaw(key), queryUnescapeOrRaw(value)
+		switch {
+		case key == "_pragma":
+			name := sqlitePragmaName(value)
+			set[name] = true
+			if name == "busy_timeout" && !strings.Contains(param, "#") {
+				front = append(front, param)
+				continue
+			}
+		case key == "_txlock" && !txlockSeen:
+			// The driver reads only the first _txlock value.
+			txlock, txlockSeen = value, true
+		}
+		rest = append(rest, param)
 	}
-	return dsn
+	if !set["busy_timeout"] {
+		front = append(front, "_pragma=busy_timeout(15000)")
+	}
+	if !set["journal_mode"] {
+		rest = append(rest, "_pragma=journal_mode(WAL)")
+	}
+	if !set["journal_size_limit"] {
+		rest = append(rest, "_pragma=journal_size_limit(67108864)")
+	}
+	if txlock == "" {
+		rest = append(rest, "_txlock=immediate")
+	}
+	return base + "?" + strings.Join(append(front, rest...), "&")
+}
+
+// sqliteDriverQuery splits a SQLite DSN where the glebarez/go-sqlite driver
+// splits it when it opens a connection: at the first "?", when that "?" is not
+// the first character. The driver decodes everything after it with
+// url.ParseQuery for its own parameters and does not stop at a "#", so neither
+// does this. With no such "?", the query is empty and base is the whole DSN.
+func sqliteDriverQuery(dsn string) (base, query string) {
+	pos := strings.IndexByte(dsn, '?')
+	if pos < 1 {
+		return dsn, ""
+	}
+	return dsn[:pos], dsn[pos+1:]
+}
+
+// sqlitePragmaName is the lower-case name of the pragma a `_pragma` value sets.
+// The driver runs each value as "pragma <value>", so "journal_mode(WAL)",
+// "JOURNAL_MODE=wal" and "main.journal_mode(WAL)" all set journal_mode: the
+// name ends at "(", "=", ";" or a space, a schema prefix is dropped, and SQLite
+// matches pragma names case-insensitively.
+func sqlitePragmaName(value string) string {
+	name := strings.TrimSpace(value)
+	if i := strings.IndexAny(name, "(=; \t\r\n"); i >= 0 {
+		name = name[:i]
+	}
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		name = name[i+1:]
+	}
+	return strings.ToLower(strings.Trim(name, "\"'`[]"))
+}
+
+// logSQLiteJournalMode reads the journal mode a file-based SQLite database
+// actually runs in and logs it once: info when it is wal, WARN naming the mode
+// when it is anything else. Without WAL a reader blocks the writer's commit and
+// every write pays the rollback journal's file I/O, and before this check that
+// state was silent. PostgreSQL and in-memory databases are not checked. A nil
+// logger writes to stderr, never stdout (stdout carries the MCP stdio protocol).
+func logSQLiteJournalMode(ctx context.Context, db *gorm.DB, dsn string, logger entities.Logger) {
+	if config.IsPostgresDSN(dsn) || IsSQLiteMemoryDSN(dsn) {
+		return
+	}
+	file := SQLiteFileName(dsn)
+	var mode string
+	err := db.WithContext(ctx).Raw("PRAGMA journal_mode").Scan(&mode).Error
+	mode = strings.ToLower(mode)
+	switch {
+	case err != nil:
+		const msg = "sqlite journal mode could not be read; the database may not be in WAL mode"
+		if logger == nil {
+			fmt.Fprintf(os.Stderr, "weos: %s (database %s): %v\n", msg, file, err)
+			return
+		}
+		logger.Warn(ctx, msg, "database", file, "error", err)
+	case mode == "wal":
+		if logger == nil {
+			return
+		}
+		logger.Info(ctx, "sqlite journal mode", "journal_mode", mode, "database", file)
+	default:
+		const msg = "sqlite journal mode is not wal: readers block the writer and every write pays " +
+			"rollback-journal I/O; set it with _pragma=journal_mode(WAL) or remove the DSN's journal_mode pragma"
+		if logger == nil {
+			fmt.Fprintf(os.Stderr, "weos: %s (journal_mode=%s, database %s)\n", msg, mode, file)
+			return
+		}
+		logger.Warn(ctx, msg, "journal_mode", mode, "database", file)
+	}
 }

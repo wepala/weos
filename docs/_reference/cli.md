@@ -265,7 +265,7 @@ the membership's `created_at`, which every role save rewrites, so it is when the
 written. The command prints no email address or name. A warning on standard error says when the
 account has no recorded history, because every membership no invite explains is then listed.
 
-**Removing a row.** Back up the database, then run this against the same database, with the account id
+**Removing a row.** Back up the database (on SQLite, copy it as [Back up and restore a SQLite database]({% link _howto/configure-database.md %}) says: `weos.db` alone is not a backup), then run this against the same database, with the account id
 and the agent id the command printed:
 
 ```sql
@@ -348,7 +348,7 @@ with the first query.
    nothing.
 2. Preview first: run with no flag. Read the account name, the list of resources and the agent's
    accounts.
-3. Stop the instance, and back up the database. A run with `--write` opens the store directly, and a
+3. Stop the instance, and back up the database (on SQLite, copy it as [Back up and restore a SQLite database]({% link _howto/configure-database.md %}) says: `weos.db` alone is not a backup). A run with `--write` opens the store directly, and a
    serving instance competes with it for the database (on SQLite, for the write lock).
 4. Add `--write` and run again (with `--confirm-account` when the preview said the agent is in more
    than one account). The command prints the account before it writes.
@@ -505,7 +505,7 @@ SELECT agent_id FROM credentials WHERE email = '<address>';
    opens the database read-only and starts nothing, so it writes nothing.
 2. Preview first: run with no flag. Read both account names, the member, invitation and upload counts
    of the `--from` account (all must be 0), the creators of its resources and the counts per type.
-3. Stop the instance for the real run, and back up the database. A run with `--write` opens the store
+3. Stop the instance for the real run, and back up the database (on SQLite, copy it as [Back up and restore a SQLite database]({% link _howto/configure-database.md %}) says: `weos.db` alone is not a backup). A run with `--write` opens the store
    directly, and a serving instance competes with it for the database (on SQLite, for the write lock).
 4. Add `--write` and run again. The command names both accounts before it writes, and prints its
    progress every 100 resources and when each type is done. A run stopped part-way is safe to re-run.
