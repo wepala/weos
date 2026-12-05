@@ -132,7 +132,9 @@ type SMTPConfig struct {
 // which may be populated from environment variables, command flags, or other sources.
 type Config struct {
 	// DatabaseDSN is the database connection string.
-	// For SQLite: "weos.db" or "file:weos.db?cache=shared&_foreign_keys=1"
+	// For SQLite: "weos.db" or "file:weos.db?_pragma=busy_timeout(30000)". The
+	// pure-Go driver reads pragmas only as _pragma=name(value); the cgo driver's
+	// _journal_mode=WAL or _foreign_keys=1 is ignored.
 	// For PostgreSQL: "host=localhost user=postgres password=postgres dbname=weos port=5432 sslmode=disable"
 	DatabaseDSN string
 

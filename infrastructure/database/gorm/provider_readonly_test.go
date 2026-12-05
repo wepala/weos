@@ -44,6 +44,13 @@ func TestSQLiteReadOnlyDSN(t *testing.T) {
 			"file:/data/weos.db?_pragma=busy_timeout(15000)&mode=ro",
 		},
 		{"file:/data/weos.db?_pragma=JOURNAL_MODE%28WAL%29", "file:/data/weos.db?mode=ro"},
+		// wm-9rdaer: a journal_mode pragma is recognized the way the worker
+		// pragmas recognize it — schema-qualified, as an assignment, or with an
+		// encoded key — and a pragma that only starts with the same letters is kept.
+		{"/data/weos.db?_pragma=main.journal_mode=WAL", "file:/data/weos.db?mode=ro"},
+		{"/data/weos.db?%5Fpragma=journal_mode(WAL)&%5Ftxlock=immediate", "file:/data/weos.db?mode=ro"},
+		{"/data/weos.db?_pragma=journal_size_limit(1048576)", "file:/data/weos.db?_pragma=journal_size_limit(1048576)&mode=ro"},
+		{"/data/weos.db?_journal_mode=WAL&_busy_timeout=5000", "file:/data/weos.db?_journal_mode=WAL&_busy_timeout=5000&mode=ro"},
 		{":memory:", ":memory:"},
 		{"file:audit?mode=memory&cache=shared", "file:audit?mode=memory&cache=shared"},
 		{"file::memory:?cache=shared", "file::memory:?cache=shared"},

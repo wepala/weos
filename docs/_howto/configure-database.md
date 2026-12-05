@@ -26,8 +26,10 @@ DATABASE_DSN=/path/to/my.db weos serve
 SQLite with query parameters:
 
 ```bash
-DATABASE_DSN="file:weos.db?cache=shared&_foreign_keys=1" weos serve
+DATABASE_DSN="file:weos.db?_pragma=busy_timeout(30000)" weos serve
 ```
+
+WeOS uses a pure-Go SQLite driver, which reads a pragma only in the form `_pragma=name(value)`. On a file database WeOS adds `_pragma=journal_mode(WAL)`, `_pragma=busy_timeout(15000)` and `_txlock=immediate` itself, unless the DSN already sets that pragma (or `_txlock`) in this form. The cgo driver's form — `_journal_mode=WAL`, `_busy_timeout=5000`, `_foreign_keys=1` — is ignored by this driver. Versions before this fix also skipped their own WAL and busy-timeout pragmas when a DSN held that form, so the database ran in rollback-journal mode. The old form is now harmless, but it still does nothing: remove it, or use a bare path. At boot WeOS logs the journal mode the database runs in, and logs a WARN when it is not `wal`.
 
 ## PostgreSQL
 
