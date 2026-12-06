@@ -581,6 +581,12 @@ func (s *resourceService) Update(
 		// computed by the caller from the stale row, and committing it over
 		// the healed row would undo what the heal applied. The conflict is
 		// returned; see resource_heal.go.
+		if b := writeBatchFrom(ctx); b != nil {
+			// Inside a WriteBatch chunk a heal would join the chunk's
+			// transaction and be rolled back with this failed item. The chunk
+			// heals the row once it has rolled back (healChunkConflicts).
+			return nil, b.conflicted(cmd.ID, attempt.loadedSeq, err)
+		}
 		return nil, s.healForRetry(ctx, cmd.ID, attempt, err)
 	}
 	if err != nil {
@@ -719,6 +725,13 @@ func (s *resourceService) Delete(
 		// so it may restart once from the load; see resource_heal.go. A
 		// conflict a BeforeDelete cascade returns is a child's, and is
 		// returned unchanged below.
+		if b := writeBatchFrom(ctx); b != nil {
+			// Inside a WriteBatch chunk there is no heal and no restart: the
+			// heal would be rolled back with the chunk, and the restart's load
+			// would not see it. The chunk heals the row once it has rolled
+			// back (healChunkConflicts), and the caller retries the batch.
+			return b.conflicted(cmd.ID, attempt.loadedSeq, err)
+		}
 		if healErr := s.healForRestart(ctx, cmd.ID, attempt, err); healErr != nil {
 			return healErr
 		}

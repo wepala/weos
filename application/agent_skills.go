@@ -202,11 +202,15 @@ func ParseSkillDefinition(id string, data json.RawMessage) (entities.SkillDefini
 // resource is published or deleted, so skill changes take effect without a
 // restart. Handlers are idempotent (MarkDirty is a flag flip) per the event
 // replay constraint.
+//
+// The flag is flipped through AfterWriteCommit: inside a WriteBatch chunk the
+// event is dispatched before the chunk commits, and a registry marked dirty
+// then could reload — and cache — the skills from before the commit.
 func subscribeSkillRegistry(d *domain.EventDispatcher, registry *SkillRegistry) error {
 	if err := domain.Subscribe(d, "Resource.Published",
-		func(_ context.Context, env domain.EventEnvelope[entities.ResourcePublished]) error {
+		func(ctx context.Context, env domain.EventEnvelope[entities.ResourcePublished]) error {
 			if strings.HasPrefix(env.AggregateID, agentSkillURNPrefix) {
-				registry.MarkDirty()
+				AfterWriteCommit(ctx, registry.MarkDirty)
 			}
 			return nil
 		},
@@ -214,9 +218,9 @@ func subscribeSkillRegistry(d *domain.EventDispatcher, registry *SkillRegistry) 
 		return err
 	}
 	return domain.Subscribe(d, "Resource.Deleted",
-		func(_ context.Context, env domain.EventEnvelope[entities.ResourceDeleted]) error {
+		func(ctx context.Context, env domain.EventEnvelope[entities.ResourceDeleted]) error {
 			if strings.HasPrefix(env.AggregateID, agentSkillURNPrefix) {
-				registry.MarkDirty()
+				AfterWriteCommit(ctx, registry.MarkDirty)
 			}
 			return nil
 		},

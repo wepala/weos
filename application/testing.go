@@ -69,6 +69,11 @@ func NewResourceServiceForTest(
 // WriteBatch runs in chunked store transactions through batches (see
 // ResourceBatchWriter). Pass nil for batches to get the one-by-one fallback,
 // which is what NewResourceServiceForTest gives.
+//
+// batches MUST be built on the database handle eventStore and the
+// repositories are built on. Nothing checks it. With an event store on
+// another handle the appends do not join the chunk's transaction: a chunk
+// that rolls back leaves its events behind.
 func NewResourceServiceForTestWithBatches(
 	repo repositories.ResourceRepository,
 	typeRepo repositories.ResourceTypeRepository,

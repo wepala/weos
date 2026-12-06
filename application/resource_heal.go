@@ -71,6 +71,19 @@ import (
 //
 // The restart never heals, so a second conflict is returned and there is no
 // third attempt.
+//
+// Inside a WriteBatch chunk (resource_batch.go) neither write heals in line. A
+// heal made there would write through the chunk's transaction, and the
+// conflict fails the chunk, so the heal would be rolled back with it and every
+// retry would meet the same stale row. Update and Delete return the conflict
+// and the chunk records the resource (writeBatch.conflicted). Once the chunk's
+// transaction has ended, the chunk heals each recorded resource outside it
+// (healChunkConflicts), and the *BatchError lists the ones whose row was behind
+// the store and is now repaired (BatchError.Repaired). So in a batch a Delete
+// of a stale row does not restart by itself: like an Update, it succeeds on the
+// caller's retry of the batch. When the repair applied a deletion another
+// request recorded, the error also wraps repositories.ErrNotFound for that
+// resource — for an Update and for a Delete alike, since nothing restarts.
 
 // healWarningMessage is the one warning a heal logs, with the aggregate id, the
 // row's version, the store's version and what the write did next ("then"), so
@@ -226,4 +239,41 @@ func (s *resourceService) healForRestart(ctx context.Context, id string, attempt
 // projection had been lost. It is still a not-found error.
 func deletedByAnotherRequest(id string, notFound error) error {
 	return fmt.Errorf("resource %q was deleted by another request: %w", id, notFound)
+}
+
+// healChunkConflicts heals the resources whose write conflicted on its own
+// commit inside the chunk b, after the chunk's transaction has ended. ctx is
+// the context WriteBatch was called with: it carries no transaction, so the
+// repair commits on its own and stays whatever became of the chunk.
+//
+// It returns the resources whose row was behind the event store and is now
+// repaired, and an error joining what else the caller must know: a heal that
+// failed, and a repair that applied a deletion another request recorded. A
+// resource whose row was already current — a real concurrent writer, or a
+// second write to one resource inside the chunk — is neither.
+func (s *resourceService) healChunkConflicts(ctx context.Context, b *writeBatch) ([]string, error) {
+	var repaired []string
+	var errs []error
+	seen := make(map[string]bool, len(b.conflicts))
+	for _, c := range b.conflicts {
+		if seen[c.id] {
+			continue
+		}
+		seen[c.id] = true
+		res, err := s.healAggregate(ctx, c.id, c.loadedSeq)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("heal the stale row of %s after the chunk ended: %w", c.id, err))
+			continue
+		}
+		if res.dispatched == 0 {
+			continue
+		}
+		s.logger.Warn(ctx, healWarningMessage, "id", c.id, "rowVersion", res.rowSeq, "storeVersion", res.storeSeq,
+			"then", "reported the repair in the batch's error for the caller to retry")
+		repaired = append(repaired, c.id)
+		if res.deleted {
+			errs = append(errs, deletedByAnotherRequest(c.id, repositories.ErrNotFound))
+		}
+	}
+	return repaired, errors.Join(errs...)
 }

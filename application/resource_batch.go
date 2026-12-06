@@ -20,6 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wepala/weos/v3/domain/repositories"
 
 	esapp "github.com/akeemphilbert/pericarp/pkg/eventsourcing/application"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -29,7 +34,9 @@ import (
 // DefaultBatchChunkSize is how many items of a batch share one store
 // transaction unless WithBatchChunkSize says otherwise. A chunk holds the
 // store's writer for its whole length — on SQLite that is the one writer of
-// the database — so it is kept short: every other write waits for it.
+// the database — so it is kept short: every other write waits for it. A store
+// with a limit of its own lowers it (repositories.WriteGroupLimiter: 64 on
+// PostgreSQL).
 const DefaultBatchChunkSize = 100
 
 // BatchItemFunc writes one item of a batch. It is called once per item, in
@@ -52,7 +59,8 @@ type batchOptions struct {
 }
 
 // WithBatchChunkSize sets how many items share one store transaction. A size
-// below one keeps DefaultBatchChunkSize.
+// below one keeps DefaultBatchChunkSize. A size above the store's own limit,
+// where it has one, is lowered to that limit.
 func WithBatchChunkSize(size int) BatchOption {
 	return func(o *batchOptions) {
 		if size >= 1 {
@@ -86,8 +94,9 @@ type BatchError struct {
 	// First and Last are the first and last item of that chunk.
 	First, Last int
 	// Item is the item that failed: the one whose write returned the error,
-	// or the one whose event a projection handler failed on. It is -1 when no
-	// single item failed — the chunk's transaction could not begin or commit.
+	// or the one whose event could not be projected — a handler failed on it,
+	// or it could not be encoded. It is -1 when no single item failed — the
+	// chunk's transaction could not begin or commit.
 	Item int
 	// Committed is the number of items written and committed before the
 	// failure: items 0..Committed-1. Nothing after them is written when
@@ -99,6 +108,13 @@ type BatchError struct {
 	// one by one, and an item that makes several writes may have committed
 	// some of them before it failed.
 	Batched bool
+	// Repaired lists the resources whose write conflicted in the failed chunk
+	// because their read row was behind the event store, and whose row was
+	// repaired AFTER the chunk rolled back, in a transaction of its own: the
+	// repair is committed. A retry of the batch then loads the repaired row.
+	// It is empty when the items were written one by one: there the write
+	// itself repairs the row, and Err says so.
+	Repaired []string
 	// Err is the cause.
 	Err error
 }
@@ -112,9 +128,14 @@ func (e *BatchError) Error() string {
 		return fmt.Sprintf("batch write failed %s, written one by one: %v; items before %d are written",
 			where, e.Err, e.Committed)
 	}
-	return fmt.Sprintf("batch write failed in chunk %d (items %d to %d) %s: %v; "+
+	msg := fmt.Sprintf("batch write failed in chunk %d (items %d to %d) %s: %v; "+
 		"the chunk was rolled back and items before %d are written",
 		e.Chunk, e.First, e.Last, where, e.Err, e.Committed)
+	if len(e.Repaired) > 0 {
+		msg += fmt.Sprintf("; after the rollback the read row of %s, which was behind the event store, "+
+			"was repaired: retry from item %d", strings.Join(e.Repaired, ", "), e.Committed)
+	}
+	return msg
 }
 
 func (e *BatchError) Unwrap() error { return e.Err }
@@ -151,13 +172,19 @@ func (e *BatchError) Unwrap() error { return e.Err }
 //
 // If anything in a chunk fails — a write, a Before hook, schema validation, a
 // projection handler, the commit — the whole chunk is rolled back: its
-// events, resource rows, projection rows and triples. None of it was ever
-// visible to another connection, so a background subscriber never sees an
-// event of a rolled-back chunk, and no After hook runs for it. Chunks that
+// events, resource rows, projection rows and triples. None of those rows was
+// ever visible to another connection, so a background subscriber never sees
+// an event of a rolled-back chunk, and no After hook runs for it. Chunks that
 // committed earlier STAY committed: WriteBatch is atomic per chunk, not per
 // batch. The error is a *BatchError naming the chunk and the item, and
 // BatchResult.Written says how many items are written; the caller decides
 // whether to retry the rest or take the written ones back.
+//
+// A process that dies inside a batch returns no error to anyone: the chunks
+// it committed stay, and the open one is rolled back by the database. A
+// caller that must finish the batch later has to be able to tell what is
+// written — skip those items on the retry, or make writes that are safe to
+// repeat.
 //
 // This differs from a single write on purpose. One by one, a projection
 // handler that fails is logged and the write stands, with its read model
@@ -166,6 +193,20 @@ func (e *BatchError) Unwrap() error { return e.Err }
 // An entity a failed chunk's writes returned is spent: its events were
 // cleared when it was appended, and the append was rolled back. Load it again
 // before another write.
+//
+// # A stale read row
+//
+// An Update or a Delete whose own commit conflicts may have loaded a read row
+// that a lost projection left behind the event store. One by one the service
+// repairs that row as part of the write (resource_heal.go). Inside a chunk it
+// cannot: the repair would join the chunk's transaction and be rolled back
+// with the failed item. So the write returns the conflict — errors.Is(err,
+// domain.ErrConcurrencyConflict) holds — the chunk rolls back, and THEN the
+// row is repaired, in a transaction of its own. BatchError.Repaired lists the
+// resources repaired that way; build the batch again from the repaired rows
+// and retry it. A conflict on a row that was not stale — another writer, or a
+// second write to one resource in the chunk — repairs nothing and lists
+// nothing.
 //
 // # A read inside a batch does not see the batch's own writes
 //
@@ -193,18 +234,46 @@ func (e *BatchError) Unwrap() error { return e.Err }
 // the database; the handlers this module registers keep to that.
 //
 // On SQLite a chunk goes through the write gate once and holds the database's
-// one writer until it commits. Other writers queue between chunks, and readers
-// are not blocked. On PostgreSQL a failed statement aborts the chunk's
-// transaction, which is the same outcome: the chunk rolls back.
+// one writer until it commits: through every item's Before hooks, validation
+// and append, and then through the dispatch pass. Other writers of the same
+// process queue between chunks, and readers are not blocked. Only the dispatch
+// pass is bounded in time, by the dispatch timeout applied to each event in
+// turn; the item phase has no bound, so a slow Before hook holds the writer
+// for its duration times the chunk size. Another PROCESS writing to the same
+// file does not queue at the gate: it waits SQLite's busy timeout (15 s as
+// this module opens the file) and fails if the chunk is still open. Each
+// chunk logs its size and duration; where chunks run long, lower the chunk
+// size.
+//
+// Every write made inside a chunk must use the chunk's transaction — a Before
+// hook's and a synchronous handler's too. The resource service and the
+// resource, projection and triple repositories do, given the chunk's ctx. A
+// write that opens a transaction of its own on the shared handle waits for
+// the lock its own chunk holds: under the chunk's ctx until the busy timeout,
+// then it fails.
+//
+// # Synchronous handlers
+//
+// One by one a synchronous handler runs after its event's commit. Inside a
+// chunk it runs before the commit, and the chunk may still roll back. A
+// handler's effect outside the database — a cache dropped, a registry marked
+// dirty — must go through AfterWriteCommit, which holds it until the chunk
+// has committed. A handler must not write a resource through the resource
+// service: inside a chunk nothing would project that write's events, and the
+// chunk is failed.
 //
 // # When the store cannot batch
 //
 // WriteBatch then writes one by one and says so (BatchResult.Batched is
 // false): when the service has no repositories.WriteTransactor, when the
 // store reports it cannot group writes (an in-memory SQLite database, a SQLite
-// file that is not in WAL mode), and when ctx already carries a transaction —
-// a subscriber's batch, or an enclosing WriteBatch chunk, which the writes
-// then join and commit or roll back with.
+// file that is not in WAL mode, a handle opened with PrepareStmt), and when
+// ctx already carries a transaction — a subscriber's batch, or an enclosing
+// WriteBatch chunk, which the writes then join and commit or roll back with.
+//
+// On PostgreSQL a chunk is capped at 64 items, and a failed statement is
+// expected to abort the chunk's transaction, which is the same outcome: the
+// chunk rolls back. No test run has executed a batch on PostgreSQL.
 type ResourceBatchWriter interface {
 	WriteBatch(ctx context.Context, n int, write BatchItemFunc, opts ...BatchOption) (BatchResult, error)
 }
@@ -285,6 +354,31 @@ type writeBatch struct {
 	// afterCommit are the After hooks of the chunk's writes, run in order once
 	// the chunk has committed.
 	afterCommit []func()
+	// effects are the in-memory effects the chunk's synchronous handlers asked
+	// to run once the chunk has committed (AfterWriteCommit). One event's
+	// handlers run in parallel, so effectsMu guards the slice.
+	effectsMu sync.Mutex
+	effects   []func()
+	// conflicts are the resources whose Update or Delete conflicted on its own
+	// commit in this chunk. Their read row may be stale; the chunk heals them
+	// once its transaction has ended (healChunkConflicts).
+	conflicts []chunkConflict
+}
+
+// chunkConflict is one write of a chunk that conflicted on its own commit:
+// the resource, and the version its row held when the write loaded it.
+type chunkConflict struct {
+	id        string
+	loadedSeq int
+}
+
+// conflicted records that the write of id conflicted on its own commit and
+// returns the error the write ends with. It claims no repair: none has been
+// made, and whether one is made is known only once the chunk has ended.
+// errors.Is(err, domain.ErrConcurrencyConflict) holds.
+func (b *writeBatch) conflicted(id string, loadedSeq int, conflict error) error {
+	b.conflicts = append(b.conflicts, chunkConflict{id: id, loadedSeq: loadedSeq})
+	return fmt.Errorf("resource %q: the write conflicted with the event store inside a batch chunk: %w", id, conflict)
 }
 
 type writeBatchKey struct{}
@@ -358,6 +452,31 @@ func (s *resourceService) afterCommit(ctx context.Context, fn func(ctx context.C
 	fn(ctx)
 }
 
+// AfterWriteCommit runs fn once the write whose event a synchronous handler
+// is handling is committed. It is for a handler's effects OUTSIDE the
+// database: dropping a cache, marking an in-memory registry dirty.
+//
+// Outside a WriteBatch chunk an event is dispatched after its commit, so fn
+// runs at once. Inside a chunk the events are dispatched BEFORE the commit, in
+// the chunk's transaction: an effect made there would be made for writes no
+// other connection can see yet — a cache dropped then and filled again before
+// the commit holds the old state for good — and for a chunk that rolls back.
+// So fn is kept and run after the chunk's commit, before the chunk's After
+// hooks, and never if the chunk rolls back. Pass the handler's own ctx.
+//
+// A handler's database writes need none of this: made through a repository
+// under the handler's ctx they join the chunk's transaction, and commit or
+// roll back with it.
+func AfterWriteCommit(ctx context.Context, fn func()) {
+	if b := writeBatchFrom(ctx); b != nil {
+		b.effectsMu.Lock()
+		b.effects = append(b.effects, fn)
+		b.effectsMu.Unlock()
+		return
+	}
+	fn()
+}
+
 // batchTransactionEvents returns the events of transactionID when the chunk
 // open on ctx appended them. The Resource.Published handler reads a write's
 // events by transaction id; a store read does not see a chunk's uncommitted
@@ -374,28 +493,43 @@ func batchTransactionEvents(ctx context.Context, transactionID string) ([]domain
 // indexTransactions groups the chunk's events by transaction id with each
 // payload as the event store returns it — decoded from its JSON into
 // map[string]any — so a handler builds the same state from them as it builds
-// from a store read.
-func (b *writeBatch) indexTransactions() error {
+// from a store read. On a payload that cannot be encoded it returns the item
+// whose event it is.
+func (b *writeBatch) indexTransactions() (int, error) {
 	b.transactions = make(map[string][]domain.EventEnvelope[any])
-	for _, env := range b.events {
+	for i, env := range b.events {
 		raw, err := json.Marshal(env.Payload)
 		if err != nil {
-			return fmt.Errorf("encode the %s payload of %s: %w", env.EventType, env.AggregateID, err)
+			return b.eventItem[i], fmt.Errorf("encode the %s payload of %s: %w", env.EventType, env.AggregateID, err)
 		}
 		var payload map[string]any
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return fmt.Errorf("decode the %s payload of %s: %w", env.EventType, env.AggregateID, err)
+			return b.eventItem[i], fmt.Errorf("decode the %s payload of %s: %w", env.EventType, env.AggregateID, err)
 		}
 		env.Payload = payload
 		b.transactions[env.TransactionID] = append(b.transactions[env.TransactionID], env)
 	}
-	return nil
+	return -1, nil
 }
 
 // canBatch reports whether a batch on ctx can run in chunked transactions.
 func (s *resourceService) canBatch(ctx context.Context) bool {
 	return !isNilInterface(s.batches) && s.batches.Available() &&
 		writeBatchFrom(ctx) == nil && subscriptions.TxFromContext(ctx) == nil
+}
+
+// chunkSizeFor returns the chunk size a batch runs with: the size asked for,
+// lowered to the store's own limit when it has one
+// (repositories.WriteGroupLimiter — 64 on PostgreSQL).
+func (s *resourceService) chunkSizeFor(asked int) int {
+	limiter, ok := s.batches.(repositories.WriteGroupLimiter)
+	if !ok {
+		return asked
+	}
+	if limit := limiter.MaxGroupWrites(); limit > 0 && asked > limit {
+		return limit
+	}
+	return asked
 }
 
 // WriteBatch implements ResourceBatchWriter.
@@ -414,6 +548,7 @@ func (s *resourceService) WriteBatch(
 			opt(&o)
 		}
 	}
+	o.chunkSize = s.chunkSizeFor(o.chunkSize)
 	result := BatchResult{Batched: true}
 	for first := 0; first < n; first += o.chunkSize {
 		last := min(first+o.chunkSize, n) - 1
@@ -427,10 +562,12 @@ func (s *resourceService) WriteBatch(
 }
 
 // writeChunk writes items first..last in one store transaction, projects
-// their events in it, commits, and then runs their After hooks.
+// their events in it, commits, and then runs what waited for the commit: the
+// handlers' in-memory effects, then the writes' After hooks.
 func (s *resourceService) writeChunk(ctx context.Context, chunk, first, last int, write BatchItemFunc) error {
 	b := &writeBatch{}
 	failed := -1
+	started := time.Now()
 	err := s.batches.InTransaction(ctx, func(txCtx context.Context) error {
 		chunkCtx := context.WithValue(txCtx, writeBatchKey{}, b)
 		for i := first; i <= last; i++ {
@@ -444,16 +581,48 @@ func (s *resourceService) writeChunk(ctx context.Context, chunk, first, last int
 		failed = item
 		return err
 	})
+	// The transaction has ended. A write that conflicted in it may have met a
+	// stale row; the repair runs now, outside the transaction, so it commits
+	// whether the chunk did or not (resource_heal.go).
+	repaired, healErr := s.healChunkConflicts(ctx, b)
+	// One line per chunk: a chunk holds the store's writer for its whole
+	// length, so its size and duration are what an operator needs to see when
+	// other writes wait (and to choose a smaller WithBatchChunkSize).
+	fields := []any{
+		"chunk", chunk, "items", last - first + 1, "events", len(b.events),
+		"durationMs", time.Since(started).Milliseconds(),
+	}
 	if err != nil {
-		return &BatchError{
-			Chunk: chunk, First: first, Last: last, Item: failed, Committed: first, Batched: true, Err: err,
+		if healErr != nil {
+			err = errors.Join(err, healErr)
 		}
+		s.logger.Warn(ctx, "write batch chunk rolled back", append(fields, "item", failed, "error", err)...)
+		return &BatchError{
+			Chunk: chunk, First: first, Last: last, Item: failed, Committed: first, Batched: true,
+			Repaired: repaired, Err: err,
+		}
+	}
+	s.logger.Info(ctx, "write batch chunk committed", fields...)
+	if healErr != nil {
+		// The item function did not return the conflict, so the chunk
+		// committed without that write; there is no error to carry this.
+		s.logger.Warn(ctx, "a write conflicted inside a committed batch chunk", "chunk", chunk, "error", healErr)
+	}
+	for _, effect := range b.effects {
+		effect()
 	}
 	for _, after := range b.afterCommit {
 		after()
 	}
 	return nil
 }
+
+// errWriteDuringProjection is the cause of a chunk failed because a
+// synchronous handler wrote through the resource service during the chunk's
+// dispatch pass.
+var errWriteDuringProjection = errors.New(
+	"a synchronous handler wrote a resource during the chunk's projection pass; " +
+		"the events of that write would be stored and never projected")
 
 // projectChunk dispatches the chunk's events once, in append order, to the
 // synchronous projection handlers, under the chunk's context so their writes
@@ -462,29 +631,50 @@ func (s *resourceService) writeChunk(ctx context.Context, chunk, first, last int
 // The first failure stops the pass and is returned with the item whose event
 // it was.
 //
-// The pass is bounded by the dispatch timeout the server sets for a single
-// event's projection (EVENT_DISPATCH_TIMEOUT_SECONDS), applied here to the
-// whole chunk: a handler that hangs must not hold the writer for ever. It
-// runs under the caller's context — unlike a single write's dispatch, it is
-// inside the transaction, so a caller that goes away rolls the chunk back
-// instead of leaving a stored event unprojected.
+// Each event's dispatch is bounded by the dispatch timeout the server sets
+// for a single event's projection (EVENT_DISPATCH_TIMEOUT_SECONDS) — the same
+// bound, per event, that a single write's dispatch has: a handler that hangs
+// must not hold the writer for ever, and a chunk of many events is not cut off
+// by a bound sized for one. So the pass as a whole may take up to that timeout
+// times the chunk's event count. It runs under the caller's context — unlike a
+// single write's dispatch, it is inside the transaction, so a caller that goes
+// away rolls the chunk back instead of leaving a stored event unprojected.
+//
+// A handler must not write through the resource service here: that write's
+// events would join the transaction after the pass had sized itself, and
+// nothing would project them. Such a chunk is failed.
 func (s *resourceService) projectChunk(ctx context.Context, b *writeBatch) (int, error) {
 	if s.dispatcher == nil || len(b.events) == 0 {
 		return -1, nil
 	}
-	if err := b.indexTransactions(); err != nil {
-		return -1, err
+	if item, err := b.indexTransactions(); err != nil {
+		return item, err
 	}
-	if timeout := esapp.CurrentDispatchDefaults().Timeout; timeout > 0 {
+	timeout := esapp.CurrentDispatchDefaults().Timeout
+	total := len(b.events)
+	for i := range total {
+		env := b.events[i]
+		err := s.dispatchChunkEvent(ctx, env, timeout)
+		if err != nil {
+			return b.eventItem[i], fmt.Errorf("project %s of %s: %w", env.EventType, env.AggregateID, err)
+		}
+		if grown := len(b.events) - total; grown > 0 {
+			return b.eventItem[i], fmt.Errorf("project %s of %s (%d more event(s) appended): %w",
+				env.EventType, env.AggregateID, grown, errWriteDuringProjection)
+		}
+	}
+	return -1, nil
+}
+
+// dispatchChunkEvent dispatches one event of a chunk, bounded by timeout when
+// it is positive.
+func (s *resourceService) dispatchChunkEvent(
+	ctx context.Context, env domain.EventEnvelope[any], timeout time.Duration,
+) error {
+	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	for i := range b.events {
-		env := b.events[i]
-		if err := s.dispatcher.Dispatch(ctx, env); err != nil {
-			return b.eventItem[i], fmt.Errorf("project %s of %s: %w", env.EventType, env.AggregateID, err)
-		}
-	}
-	return -1, nil
+	return s.dispatcher.Dispatch(ctx, env)
 }
