@@ -233,6 +233,51 @@ func TestWriteBatch_TheDispatchTimeoutBoundsEachEventOfAChunk(t *testing.T) {
 		}
 		assertChunkLeftNothing(t, e, hooks)
 	})
+
+	// The dispatcher waits for every handler, so a handler that does not stop
+	// at its context's end still returns — and may return nil. Its event has
+	// outlasted the bound all the same, and the chunk must not commit on it.
+	// The handler here returns only once its context has ended, so no sleep
+	// decides the test.
+	t.Run("a handler that outlasts the bound and returns nil fails the chunk", func(t *testing.T) {
+		e := newBatchBenchEnv(t, "error")
+		hooks := &afterCounter{}
+		svc := e.serviceWithBehavior(hooks)
+		withDispatchTimeout(t, timeout)
+		var slowOn atomic.Value
+		slowOn.Store("")
+		var outlasted atomic.Int64
+		if err := domain.Subscribe(e.dispatcher, "Resource.Published",
+			func(ctx context.Context, env domain.EventEnvelope[entities.ResourcePublished]) error {
+				if env.AggregateID == slowOn.Load().(string) {
+					<-ctx.Done()
+					outlasted.Add(1)
+				}
+				return nil
+			}); err != nil {
+			t.Fatalf("subscribe the slow handler: %v", err)
+		}
+		res, err := WriteBatch(context.Background(), svc, 4,
+			func(ctx context.Context, w ResourceWriter, i int) error {
+				created, err := w.Create(ctx, e.childCommand(i))
+				if err == nil && i == 2 {
+					slowOn.Store(created.GetID())
+				}
+				return err
+			})
+		if outlasted.Load() != 1 {
+			t.Fatalf("the slow handler outlasted its bound %d times, want 1: the test proves nothing", outlasted.Load())
+		}
+		var batchErr *BatchError
+		if !errors.As(err, &batchErr) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err %v (result %+v), want a *BatchError wrapping context.DeadlineExceeded", err, res)
+		}
+		if batchErr.Item != 2 || res.Written != 0 {
+			t.Errorf("BatchError.Item = %d, result %+v; want item 2, whose event outlasted the bound, and nothing written",
+				batchErr.Item, res)
+		}
+		assertChunkLeftNothing(t, e, hooks)
+	})
 }
 
 // skillReadingTransactor reads the skill registry inside the chunk's

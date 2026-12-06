@@ -90,7 +90,9 @@ Copied from decision point 3 of the approved design record.
    would wait for the chunk's own lock. Then one commit. The dispatch timeout
    (`EVENT_DISPATCH_TIMEOUT_SECONDS`) stays what it is documented to be, the bound on **one** event's
    projection: the pass applies it to each event in turn, never to the chunk as a whole. A handler cut
-   off by it fails the chunk.
+   off by it fails the chunk. So does an event whose handlers return after the bound has passed,
+   whatever they return: the dispatcher waits for a handler that ignores its context, the pass checks
+   the bound again once the handlers are back, and a chunk never commits on an event that outlasted it.
 4. **The handler that reads its transaction back is answered by the chunk.** `Resource.Published`
    builds the row from the events of the write's transaction, read from the event store. A store read
    does not see uncommitted appends, so inside a chunk the handler takes them from the chunk, in the
@@ -163,7 +165,9 @@ Copied from decision point 3 of the approved design record.
   hands the same handle to the event store — a `PrepareStmt` session would not be joined.
 - **The chunk size limits that wait; it does not bound it in time.** The writer is held for the whole
   chunk: every item's type lookup, Before hooks, schema validation and append, and then the dispatch
-  pass. Only the dispatch pass has a time bound, and that bound is per event. The item phase has none:
+  pass. Only the dispatch pass has a time bound, and that bound is per event; it stops a handler that
+  honors its context, and a handler that does not holds the writer until it returns (its event then
+  fails the chunk). The item phase has none:
   a Before hook that is slow — one that calls a network service, say — holds the writer for its
   duration times the chunk size, and the caller of the batch does not choose the hooks, the resource
   type does. Each chunk logs one line (`write batch chunk committed`, or `rolled back` at warn) with

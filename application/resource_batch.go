@@ -238,8 +238,10 @@ func (e *BatchError) Unwrap() error { return e.Err }
 // and append, and then through the dispatch pass. Other writers of the same
 // process queue between chunks, and readers are not blocked. Only the dispatch
 // pass is bounded in time, by the dispatch timeout applied to each event in
-// turn; the item phase has no bound, so a slow Before hook holds the writer
-// for its duration times the chunk size. Another PROCESS writing to the same
+// turn: an event whose handlers have not returned within it fails the chunk,
+// and a handler that ignores its ctx is waited for first. The item phase has
+// no bound, so a slow Before hook holds the writer for its duration times the
+// chunk size. Another PROCESS writing to the same
 // file does not queue at the gate: it waits SQLite's busy timeout (15 s as
 // this module opens the file) and fails if the chunk is still open. Each
 // chunk logs its size and duration; where chunks run long, lower the chunk
@@ -673,6 +675,12 @@ var errWriteDuringProjection = errors.New(
 // single write's dispatch, it is inside the transaction, so a caller that goes
 // away rolls the chunk back instead of leaving a stored event unprojected.
 //
+// The bound reaches a handler through its context, so it stops only a handler
+// that honors its ctx; the dispatcher waits for one that does not, and the
+// writer is held until it returns. An event whose handlers return after the
+// bound has passed fails the chunk all the same, whatever they returned
+// (dispatchChunkEvent): a chunk never commits on an event that outlasted it.
+//
 // A handler must not write through the resource service here: that write's
 // events would join the transaction after the pass had sized itself, and
 // nothing would project them. Such a chunk is failed.
@@ -701,13 +709,29 @@ func (s *resourceService) projectChunk(ctx context.Context, b *writeBatch) (int,
 
 // dispatchChunkEvent dispatches one event of a chunk, bounded by timeout when
 // it is positive.
+//
+// The dispatcher waits for every handler, and a handler that does not stop
+// when its context ends can still return nil afterwards. That is not a
+// projection made within the bound, so the context is checked once the
+// handlers have returned: an event that outlasted its timeout, or whose caller
+// went away while it was projected, is an error, and the chunk rolls back.
 func (s *resourceService) dispatchChunkEvent(
 	ctx context.Context, env domain.EventEnvelope[any], timeout time.Duration,
 ) error {
+	dispatchCtx := ctx
 	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		dispatchCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	return s.dispatcher.Dispatch(ctx, env)
+	if err := s.dispatcher.Dispatch(dispatchCtx, env); err != nil {
+		return err
+	}
+	if err := dispatchCtx.Err(); err != nil {
+		if ctx.Err() == nil {
+			return fmt.Errorf("its handlers returned after the dispatch timeout of %s had passed: %w", timeout, err)
+		}
+		return fmt.Errorf("the caller's context ended while its handlers ran: %w", err)
+	}
+	return nil
 }
