@@ -65,8 +65,9 @@ import (
 // harness asserts that after the fill and again after the delete, with the
 // random identifiers and the timestamps normalized away.
 //
-// The comparison always runs, at a small size, as an ordinary test. The
-// measurement is opt-in:
+// The comparison always runs, at a small size, as an ordinary test (its
+// server-assembly variants are skipped under -short). The measurement is
+// opt-in:
 //
 //	WEOS_BATCH_BENCH=1 go test ./application -run TestBatchScopeCPU -v
 //
@@ -788,7 +789,8 @@ func assertFilledAndEmptied(tb testing.TB, run benchRun) {
 // TestBatchedWritesLeaveTheStateOneByOneWritesLeave is the honesty check of
 // the measurement, and it always runs: a batched fill and delete must leave
 // exactly what the one-by-one path leaves. 25 writes in batches of 10 cover
-// two full batches and a short one.
+// two full batches and a short one. The two server-assembly variants are
+// skipped under -short; the projection-stack variant never is.
 func TestBatchedWritesLeaveTheStateOneByOneWritesLeave(t *testing.T) {
 	const n, chunk = 25, 10
 	for _, tc := range []struct {
@@ -803,6 +805,12 @@ func TestBatchedWritesLeaveTheStateOneByOneWritesLeave(t *testing.T) {
 		{"the server assembly with its background subscribers", benchSetup{logLevel: "error", server: true, subscribers: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.setup.server && testing.Short() {
+				// Starting the server's whole assembly twice costs seconds
+				// under -race. CI and `make test` run without -short, so they
+				// still run these.
+				t.Skip("the server-assembly comparison is skipped in -short mode")
+			}
 			single := runBatchBench(t, "one-by-one", oneByOneWriter{}, n, tc.setup)
 			batched := runBatchBench(t, "batched", newBatchedBenchWriter(chunk), n, tc.setup)
 			assertFilledAndEmptied(t, single)
