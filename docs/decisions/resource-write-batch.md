@@ -116,9 +116,23 @@ Copied from decision point 3 of the approved design record.
    no transactor, on an in-memory SQLite database and on a SQLite file that is not in WAL mode (there a
    read on another connection can wait for the chunk's own write lock), on a database handle opened
    with `PrepareStmt` (pericarp would not join its transaction, so a rolled-back chunk would leave its
-   events behind), and when the context is already inside a chunk, which the writes then join. The
-   transactor's provider logs one line at boot saying whether batches are available on the configured
-   database, and why.
+   events behind), on a handle whose connection pool allows one connection, and when the context is
+   already inside a chunk, which the writes then join. The transactor's provider logs one line at boot
+   saying whether batches are available on the configured database, and why.
+
+   **A pool of one connection gets no chunk.** A chunk holds one connection from its begin to its
+   commit, and reads do not join it (point 4 and Consequences): each write's type lookup asks the pool
+   for another connection. On a pool whose limit is one, that read waits for the connection its own
+   chunk holds — until the context ends, and without end under a context that has no deadline. A test
+   on a WAL file with the pool set to one connection showed the first item's type lookup wait out its
+   whole 20-second deadline and the chunk roll back. The pool's limit can be set at any time, so the
+   transactor reads it each time it is asked (`Available`), at the start of every `WriteBatch` call,
+   not once at boot: a pool narrowed later gets one-by-one writes, and the boot line is the answer at
+   boot only. Core's own provider sets the pool to 10 connections on SQLite and 100 on PostgreSQL, so
+   this fallback is for a handle an assembly opened or resized itself. The check is for a limit of one
+   only. On SQLite that is enough: the write gate lets one chunk run at a time, and a writer queued at
+   the gate holds no connection. On PostgreSQL nothing limits how many chunks are open at once, and
+   this decision does not size the pool against them.
 
    **A transaction that is not a chunk's is refused.** A context that carries a store transaction with
    no chunk — a subscriber's batch, or one a caller attached — gets `ErrWriteBatchInTransaction` from

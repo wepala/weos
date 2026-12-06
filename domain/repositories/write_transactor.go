@@ -33,8 +33,12 @@ type WriteTransactor interface {
 	// transaction while the group still reads through the store's ordinary
 	// handle. A store that cannot — an in-memory SQLite database, or a SQLite
 	// file that is not in WAL mode, where such a read would wait for the
-	// group's own write lock — answers false, and the caller writes one by
-	// one instead.
+	// group's own write lock; or a connection pool that allows one
+	// connection, where it would wait for the connection the group holds —
+	// answers false, and the caller writes one by one instead.
+	//
+	// The answer can change while the store is open: ask before each group of
+	// writes, and do not keep it.
 	Available() bool
 
 	// InTransaction begins one transaction, calls fn with a context that

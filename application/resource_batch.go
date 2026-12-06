@@ -269,9 +269,16 @@ func (e *BatchError) Unwrap() error { return e.Err }
 // WriteBatch then writes one by one and says so (BatchResult.Batched is
 // false): when the service has no repositories.WriteTransactor, when the
 // store reports it cannot group writes (an in-memory SQLite database, a SQLite
-// file that is not in WAL mode, a handle opened with PrepareStmt), and when
-// ctx is already inside a WriteBatch chunk: the writes then join that chunk,
-// and commit or roll back with it.
+// file that is not in WAL mode, a handle opened with PrepareStmt, a
+// connection pool that allows one connection), and when ctx is already inside
+// a WriteBatch chunk: the writes then join that chunk, and commit or roll back
+// with it.
+//
+// A chunk holds one database connection until it commits, and every write in
+// it reads through the pool beside it — its type lookup is the first read.
+// On a pool of one connection that read would wait for the chunk's own
+// connection for as long as ctx lives, so such a pool gets no chunk. The
+// store is asked at the start of every WriteBatch call.
 //
 // # A transaction that is not a chunk's
 //

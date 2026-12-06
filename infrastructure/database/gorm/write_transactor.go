@@ -59,9 +59,11 @@ const PostgresMaxGroupWrites = 64
 // PrepareStmt (a PrepareStmt session wraps the pool, and would not be
 // joined) and hands the same handle to the event store.
 type WriteTransactor struct {
-	db        *gorm.DB
+	db *gorm.DB
+	// available is canGroupWrites' answer for the store, taken once. Available
+	// also reads the pool's limit, each time it is asked.
 	available bool
-	// reason says why the transactor is available or not, for the boot log.
+	// reason says why available is what it is, for the boot log.
 	reason string
 	// maxWrites is the most writes one group should hold, or 0 for no limit.
 	maxWrites int
@@ -90,6 +92,10 @@ type WriteTransactor struct {
 // ordinary handle could block itself until the busy timeout. Nor is it
 // available on a handle opened with PrepareStmt, whose transactions the event
 // store does not join (see canGroupWrites).
+//
+// Nor is it available while db's pool allows one connection (hasPoolOfOne).
+// That is not decided here: the pool's limit can be set at any time, so
+// Available and Reason read it each time they are asked.
 func NewWriteTransactor(db *gorm.DB, dsn string, notify func()) *WriteTransactor {
 	available, reason := canGroupWrites(db, dsn)
 	t := &WriteTransactor{db: db, available: available, reason: reason, notify: notify}
@@ -100,7 +106,8 @@ func NewWriteTransactor(db *gorm.DB, dsn string, notify func()) *WriteTransactor
 }
 
 // canGroupWrites reports whether a group of writes can share one transaction
-// on db, and the reason for its answer.
+// on db, and the reason for its answer. It judges what does not change while
+// the handle is open; the size of the pool is hasPoolOfOne's.
 func canGroupWrites(db *gorm.DB, dsn string) (bool, string) {
 	if db == nil {
 		return false, "there is no database handle"
@@ -129,10 +136,40 @@ func canGroupWrites(db *gorm.DB, dsn string) (bool, string) {
 	return true, "a SQLite file in WAL mode"
 }
 
-// Reason says why the transactor is available, or why it is not.
+// reasonPoolOfOne is why a handle whose pool allows one connection gets no
+// groups.
+const reasonPoolOfOne = "the database pool allows one connection: a group would hold it, " +
+	"and a read through the pool inside the group would wait for it"
+
+// hasPoolOfOne reports whether db's pool allows one open connection, as it is
+// set now. A group holds one connection from its Begin to its commit, and the
+// writes inside it read through the pool: the resource type lookup of a
+// Create is the first. On a pool of one connection that read waits for the
+// connection its own group holds, until its context ends, and without end
+// under a context that has no deadline. A pool with no limit (0) or with two
+// or more has a connection for it. A handle whose pool cannot be read is not
+// judged by it.
+func hasPoolOfOne(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB == nil {
+		// The handle is not on a *sql.DB pool, so there is no limit to read:
+		// the store's kind alone decides, as it did before the pool was read.
+		return false
+	}
+	return sqlDB.Stats().MaxOpenConnections == 1
+}
+
+// Reason says why the transactor is available, or why it is not, as Available
+// answers now.
 func (t *WriteTransactor) Reason() string {
 	if t == nil {
 		return "there is no write transactor"
+	}
+	if t.available && hasPoolOfOne(t.db) {
+		return reasonPoolOfOne
 	}
 	return t.reason
 }
@@ -146,8 +183,13 @@ func (t *WriteTransactor) MaxGroupWrites() int {
 	return t.maxWrites
 }
 
-// Available implements repositories.WriteTransactor.
-func (t *WriteTransactor) Available() bool { return t != nil && t.available }
+// Available implements repositories.WriteTransactor. The store's kind was
+// judged when the transactor was built; the pool's limit is read on every
+// call, so a pool narrowed to one connection later gets no group, and one
+// widened again gets them back.
+func (t *WriteTransactor) Available() bool {
+	return t != nil && t.available && !hasPoolOfOne(t.db)
+}
 
 // InTransaction implements repositories.WriteTransactor.
 func (t *WriteTransactor) InTransaction(ctx context.Context, fn func(txCtx context.Context) error) error {
@@ -177,6 +219,8 @@ type WriteTransactorResult struct {
 // ProvideWriteTransactor provides the WriteTransactor for the configured
 // database, and logs once whether write batches are available on it and why:
 // where they are not, WriteBatch writes one by one and nothing else says so.
+// The line is the answer at boot: a pool narrowed to one connection after it
+// changes the answer (WriteTransactor.Available) and writes no second line.
 // The notifier and the logger are optional: an assembly with no background
 // subscriber runtime has no notifier.
 func ProvideWriteTransactor(params struct {

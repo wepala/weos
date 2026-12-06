@@ -276,7 +276,8 @@ func TestWriteTransactor_WakesSubscribersAfterACommitOnly(t *testing.T) {
 
 // TestWriteTransactor_Availability: available on a SQLite file in WAL mode;
 // not on an in-memory database, and not on a file in a rollback-journal mode,
-// where a read on another connection can wait for the group's own lock.
+// where a read on another connection can wait for the group's own lock; and
+// not while the pool allows one connection, which the group itself would hold.
 func TestWriteTransactor_Availability(t *testing.T) {
 	open := func(t *testing.T, dsn string) *gorm.DB {
 		t.Helper()
@@ -336,6 +337,45 @@ func TestWriteTransactor_Availability(t *testing.T) {
 			t.Errorf("Reason() = %q, want it to name PrepareStmt", tr.Reason())
 		}
 	})
+	// A group holds one connection, and the writes inside it read through the
+	// pool. The pool's limit can be set at any time, so it is read each time
+	// the transactor is asked, not once when it is built.
+	t.Run("a pool of one connection", func(t *testing.T) {
+		dsn := filepath.Join(t.TempDir(), "one_connection.db")
+		db := open(t, dsn)
+		pool, err := db.DB()
+		if err != nil {
+			t.Fatalf("get the pool: %v", err)
+		}
+		expect := func(t *testing.T, tr *WriteTransactor, want bool, reason string) {
+			t.Helper()
+			if got := tr.Available(); got != want {
+				t.Errorf("Available() = %v, want %v", got, want)
+			}
+			if !strings.Contains(tr.Reason(), reason) {
+				t.Errorf("Reason() = %q, want it to say %q", tr.Reason(), reason)
+			}
+		}
+		pool.SetMaxOpenConns(1)
+		built := NewWriteTransactor(db, dsn, nil)
+		expect(t, built, false, "one connection")
+		pool.SetMaxOpenConns(2)
+		expect(t, built, true, "WAL mode")
+		pool.SetMaxOpenConns(1)
+		expect(t, built, false, "one connection")
+		pool.SetMaxOpenConns(0) // no limit
+		expect(t, built, true, "WAL mode")
+
+		// A store that cannot group for another reason keeps that reason: the
+		// size of its pool is not what stops it.
+		memory := open(t, ":memory:")
+		memoryPool, err := memory.DB()
+		if err != nil {
+			t.Fatalf("get the in-memory pool: %v", err)
+		}
+		memoryPool.SetMaxOpenConns(1)
+		expect(t, NewWriteTransactor(memory, ":memory:", nil), false, "in-memory")
+	})
 	if (*WriteTransactor)(nil).Available() {
 		t.Error("a nil transactor reports itself available")
 	}
@@ -389,12 +429,18 @@ func TestWriteTransactor_APostgresGroupIsCapped(t *testing.T) {
 // transactions, with the reason — without it a batch that falls back to
 // one-by-one writes is silent.
 func TestProvideWriteTransactor_LogsWhetherBatchesAreAvailable(t *testing.T) {
-	provide := func(t *testing.T, dsn string) *fieldLogger {
+	// maxOpen is the pool's limit when the provider runs; 0 is no limit.
+	provide := func(t *testing.T, dsn string, maxOpen int) *fieldLogger {
 		t.Helper()
 		db, err := gorm.Open(DialectorForDSN(dsn), gormConfig())
 		if err != nil {
 			t.Fatalf("open %q: %v", dsn, err)
 		}
+		pool, err := db.DB()
+		if err != nil {
+			t.Fatalf("get the pool of %q: %v", dsn, err)
+		}
+		pool.SetMaxOpenConns(maxOpen)
 		logger := &fieldLogger{}
 		params := struct {
 			fx.In
@@ -410,7 +456,7 @@ func TestProvideWriteTransactor_LogsWhetherBatchesAreAvailable(t *testing.T) {
 	}
 
 	t.Run("available", func(t *testing.T) {
-		logger := provide(t, filepath.Join(t.TempDir(), "wal.db"))
+		logger := provide(t, filepath.Join(t.TempDir(), "wal.db"), 0)
 		lines := logger.find("info", "resource write batches are available", nil)
 		if len(lines) != 1 {
 			t.Fatalf("%d boot lines saying batches are available, want 1: %+v", len(lines), logger.entries)
@@ -420,13 +466,26 @@ func TestProvideWriteTransactor_LogsWhetherBatchesAreAvailable(t *testing.T) {
 		}
 	})
 	t.Run("not available", func(t *testing.T) {
-		logger := provide(t, ":memory:")
+		logger := provide(t, ":memory:", 0)
 		lines := logger.find("info", "resource write batches are not available", nil)
 		if len(lines) != 1 {
 			t.Fatalf("%d boot lines saying batches are not available, want 1: %+v", len(lines), logger.entries)
 		}
 		if reason, _ := lines[0].fields["reason"].(string); !strings.Contains(reason, "in-memory") {
 			t.Errorf("the line's reason = %q, want it to name the in-memory database", reason)
+		}
+	})
+	t.Run("not available on a pool of one connection", func(t *testing.T) {
+		logger := provide(t, filepath.Join(t.TempDir(), "one_connection.db"), 1)
+		lines := logger.find("info", "resource write batches are not available", nil)
+		if len(lines) != 1 {
+			t.Fatalf("%d boot lines saying batches are not available, want 1: %+v", len(lines), logger.entries)
+		}
+		if reason, _ := lines[0].fields["reason"].(string); !strings.Contains(reason, "one connection") {
+			t.Errorf("the line's reason = %q, want it to name the pool of one connection", reason)
+		}
+		if said := logger.find("info", "resource write batches are available", nil); len(said) != 0 {
+			t.Errorf("the boot log also says batches are available: %+v", said)
 		}
 	})
 	t.Run("no logger", func(t *testing.T) {

@@ -325,7 +325,8 @@ contract):
   `WithBatchChunkSize`.
 
 `WriteBatch` works with any `ResourceWriter`. When the writer or the database
-cannot batch (a test fake, an in-memory SQLite database), it makes the same
+cannot batch (a test fake, an in-memory SQLite database, a database handle
+whose connection pool is limited to one connection), it makes the same
 writes one by one and reports `BatchResult.Batched == false`, so the hook needs
 no second code path. The server logs one line at start-up saying whether write
 batches are available on its database, and each chunk logs its size and

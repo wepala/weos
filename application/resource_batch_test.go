@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	gormprov "github.com/wepala/weos/v3/infrastructure/database/gorm"
 	"github.com/wepala/weos/v3/internal/testpg"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -463,6 +465,111 @@ func TestWriteBatch_FallsBackToOneByOneWhenNotOffered(t *testing.T) {
 		}
 		if got := len(e.state(t, ids[:3]).Resources); got != 3 {
 			t.Errorf("%d resource rows after the failure, want the 3 written before it", got)
+		}
+	})
+}
+
+// TestWriteBatch_APoolOfOneConnectionWritesOneByOne: on a handle whose pool
+// allows one connection, a chunk would hold that connection, and the first
+// write's type lookup — a read through the pool — would wait for it until its
+// ctx ends. The transactor reports such a pool as one that cannot batch, so
+// the batch is written one by one and leaves what one-by-one writes leave. The
+// pool is read on every batch: one narrowed after the transactor was built is
+// seen too, and one widened again gets its chunks back.
+func TestWriteBatch_APoolOfOneConnectionWritesOneByOne(t *testing.T) {
+	const n, chunk = 3, 2
+	// A healthy batch of three items ends in milliseconds. The ctx is what
+	// ends a write that waits for its own chunk's connection, and the wait
+	// below is for a read that would ignore it: a deadlock fails this test
+	// instead of hanging the suite.
+	const itemsDeadline, hung = 20 * time.Second, time.Minute
+	fill := func(t *testing.T, e *batchBenchEnv, w ResourceWriter) ([]string, BatchResult) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), itemsDeadline)
+		defer cancel()
+		type outcome struct {
+			res BatchResult
+			err error
+		}
+		ids := make([]string, n)
+		done := make(chan outcome, 1)
+		go func() {
+			res, err := WriteBatch(ctx, w, n,
+				func(ctx context.Context, w ResourceWriter, i int) error {
+					created, err := w.Create(ctx, e.childCommand(i))
+					if err != nil {
+						return err
+					}
+					ids[i] = created.GetID()
+					return nil
+				}, WithBatchChunkSize(chunk))
+			done <- outcome{res, err}
+		}()
+		select {
+		case got := <-done:
+			if got.err != nil {
+				t.Fatalf("WriteBatch: %v (result %+v)", got.err, got.res)
+			}
+			return ids, got.res
+		case <-time.After(hung):
+			t.Fatalf("WriteBatch did not return within %s", hung)
+			return nil, BatchResult{}
+		}
+	}
+	cases := []struct {
+		name string
+		// narrowFirst sets the pool's limit before the transactor is built,
+		// as a handle that was opened that way; otherwise after it.
+		narrowFirst bool
+	}{
+		{"the pool allows one connection when the transactor is built", true},
+		{"the pool is narrowed to one connection after the transactor is built", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			single := newBatchBenchEnv(t, "error")
+			want := single.state(t, oneByOneWriter{}.fill(t, single, n))
+
+			dsn := filepath.Join(t.TempDir(), "one_connection.db")
+			e := newBatchBenchEnvOn(t, "error", dsn)
+			pool, err := e.db.DB()
+			if err != nil {
+				t.Fatalf("get the pool: %v", err)
+			}
+			if tc.narrowFirst {
+				pool.SetMaxOpenConns(1)
+			}
+			transactor := gormprov.NewWriteTransactor(e.db, dsn, nil)
+			pool.SetMaxOpenConns(1)
+
+			ids, res := fill(t, e, e.serviceWith(transactor))
+			if res.Batched || res.Written != n || res.Chunks != 0 {
+				t.Errorf("result = %+v, want %d written one by one (not batched, no chunk)", res, n)
+			}
+			diffStates(t, "after the fill", want, e.state(t, ids))
+			if transactor.Available() {
+				t.Error("the transactor reports a pool of one connection as able to batch")
+			}
+			if !strings.Contains(transactor.Reason(), "one connection") {
+				t.Errorf("Reason() = %q, want it to name the pool of one connection", transactor.Reason())
+			}
+		})
+	}
+
+	t.Run("a pool widened again batches", func(t *testing.T) {
+		dsn := filepath.Join(t.TempDir(), "widened.db")
+		e := newBatchBenchEnvOn(t, "error", dsn)
+		pool, err := e.db.DB()
+		if err != nil {
+			t.Fatalf("get the pool: %v", err)
+		}
+		pool.SetMaxOpenConns(1)
+		transactor := gormprov.NewWriteTransactor(e.db, dsn, nil)
+		pool.SetMaxOpenConns(10)
+
+		_, res := fill(t, e, e.serviceWith(transactor))
+		if !res.Batched || res.Written != n || res.Chunks != 2 {
+			t.Errorf("result = %+v, want %d written in 2 batched chunks", res, n)
 		}
 	})
 }
