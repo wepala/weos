@@ -331,6 +331,13 @@ no second code path. The server logs one line at start-up saying whether write
 batches are available on its database, and each chunk logs its size and
 duration.
 
+`WriteBatch` refuses a context that carries a database transaction it did not
+open — the context a background subscriber's handler runs under, or one you
+attached a transaction to yourself. It returns `ErrWriteBatchInTransaction`
+and writes nothing: a resource written under such a transaction would get its
+events and no resource row. Call it under a context without that transaction.
+A batch started inside another batch is fine: its writes join the open chunk.
+
 #### A synchronous event handler and a batch
 
 One by one, a synchronous handler runs after its event is committed. Inside a

@@ -114,9 +114,19 @@ Copied from decision point 3 of the approved design record.
    no transactor, on an in-memory SQLite database and on a SQLite file that is not in WAL mode (there a
    read on another connection can wait for the chunk's own write lock), on a database handle opened
    with `PrepareStmt` (pericarp would not join its transaction, so a rolled-back chunk would leave its
-   events behind), and when the context already carries a transaction — a subscriber's batch, or an
-   enclosing chunk, which the writes then join. The transactor's provider logs one line at boot saying
-   whether batches are available on the configured database, and why.
+   events behind), and when the context is already inside a chunk, which the writes then join. The
+   transactor's provider logs one line at boot saying whether batches are available on the configured
+   database, and why.
+
+   **A transaction that is not a chunk's is refused.** A context that carries a store transaction with
+   no chunk — a subscriber's batch, or one a caller attached — gets `ErrWriteBatchInTransaction` from
+   `WriteBatch` before the item function is called, through any writer. A write under such a context
+   joins the transaction, but only a chunk answers for its own uncommitted events (point 4): the
+   `Resource.Published` handler reads them on another connection, finds none and writes no row, and the
+   After hook runs before the commit. The first version of this decision listed that context among the
+   one-by-one cases; a test showed three creates leave 18 events and no resource row. A single
+   `Create`, `Update` or `Delete` under such a context takes the same path as before this decision and
+   has the same fault; this decision does not change it.
 9. **A stale read row is repaired after the chunk, not inside it.** An `Update` or `Delete` whose own
    commit conflicts may have loaded a row a lost projection left behind the event store; one by one,
    the service reprojects that resource (the stale-row heal) and the caller's retry — or, for a

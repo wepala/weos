@@ -268,8 +268,24 @@ func (e *BatchError) Unwrap() error { return e.Err }
 // false): when the service has no repositories.WriteTransactor, when the
 // store reports it cannot group writes (an in-memory SQLite database, a SQLite
 // file that is not in WAL mode, a handle opened with PrepareStmt), and when
-// ctx already carries a transaction — a subscriber's batch, or an enclosing
-// WriteBatch chunk, which the writes then join and commit or roll back with.
+// ctx is already inside a WriteBatch chunk: the writes then join that chunk,
+// and commit or roll back with it.
+//
+// # A transaction that is not a chunk's
+//
+// WriteBatch refuses a ctx that carries a store transaction which is not a
+// WriteBatch chunk's — a subscriber's batch, or one a caller attached with
+// subscriptions.ContextWithTx. It returns ErrWriteBatchInTransaction before
+// the item function is called, through any writer, and writes nothing. A
+// write made under such a context joins the transaction, but nothing answers
+// for its uncommitted events the way a chunk does: the Resource.Published
+// handler reads them on another connection, finds none and writes no resource
+// row, and the After hook runs before the transaction commits. Call WriteBatch
+// under a context without that transaction.
+//
+// The refusal is WriteBatch's alone. A single Create, Update or Delete under
+// such a context is what it was before batches existed, and has that fault:
+// do not make one there either.
 //
 // On PostgreSQL a chunk is capped at 64 items, and a failed statement is
 // expected to abort the chunk's transaction, which is the same outcome: the
@@ -288,7 +304,7 @@ func WriteBatch(
 	if isNilInterface(w) {
 		return BatchResult{}, errors.New("WriteBatch: nil ResourceWriter")
 	}
-	if err := validateBatchCall(n, write); err != nil {
+	if err := validateBatchCall(ctx, n, write); err != nil {
 		return BatchResult{}, err
 	}
 	if batcher, ok := w.(ResourceBatchWriter); ok {
@@ -297,12 +313,27 @@ func WriteBatch(
 	return writeOneByOne(ctx, w, n, write)
 }
 
-func validateBatchCall(n int, write BatchItemFunc) error {
+// ErrWriteBatchInTransaction is returned by WriteBatch when ctx carries a
+// store transaction that is not a WriteBatch chunk's. Nothing is written. See
+// "A transaction that is not a chunk's" on ResourceBatchWriter.
+var ErrWriteBatchInTransaction = errors.New(
+	"WriteBatch: the context carries a store transaction that is not a WriteBatch chunk's " +
+		"(a subscriber's batch, or one the caller attached); a resource write under it " +
+		"would commit its events with no resource row and run its After hooks before the commit; " +
+		"call WriteBatch under a context without that transaction")
+
+func validateBatchCall(ctx context.Context, n int, write BatchItemFunc) error {
 	if write == nil {
 		return errors.New("WriteBatch: nil item function")
 	}
 	if n < 0 {
 		return fmt.Errorf("WriteBatch: negative item count %d", n)
+	}
+	// A chunk's ctx carries the chunk beside its transaction, and a batch made
+	// under it joins that chunk. A transaction with no chunk is somebody
+	// else's: refuse it here, before anything is written.
+	if writeBatchFrom(ctx) == nil && subscriptions.TxFromContext(ctx) != nil {
+		return ErrWriteBatchInTransaction
 	}
 	return nil
 }
@@ -512,7 +543,9 @@ func (b *writeBatch) indexTransactions() (int, error) {
 	return -1, nil
 }
 
-// canBatch reports whether a batch on ctx can run in chunked transactions.
+// canBatch reports whether a batch on ctx can run in chunked transactions. A
+// ctx inside a chunk cannot: its batch joins that chunk. (A transaction that
+// is not a chunk's never gets here; validateBatchCall refuses it.)
 func (s *resourceService) canBatch(ctx context.Context) bool {
 	return !isNilInterface(s.batches) && s.batches.Available() &&
 		writeBatchFrom(ctx) == nil && subscriptions.TxFromContext(ctx) == nil
@@ -536,7 +569,7 @@ func (s *resourceService) chunkSizeFor(asked int) int {
 func (s *resourceService) WriteBatch(
 	ctx context.Context, n int, write BatchItemFunc, opts ...BatchOption,
 ) (BatchResult, error) {
-	if err := validateBatchCall(n, write); err != nil {
+	if err := validateBatchCall(ctx, n, write); err != nil {
 		return BatchResult{}, err
 	}
 	if !s.canBatch(ctx) {

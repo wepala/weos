@@ -589,6 +589,81 @@ func TestWriteBatch_ABatchInsideABatchJoinsIt(t *testing.T) {
 	}
 }
 
+// TestWriteBatch_RefusesATransactionItDidNotOpen: a context that carries a
+// store transaction which is not a chunk's — a subscriber's batch, or one the
+// caller attached — gets no batch, through any writer. A write made under it
+// would join the transaction while its projection, which reads the write's
+// events on another connection, could not see them: the event would commit
+// with no resource row, and its After hook would run before the commit. So
+// the call is refused before the item function runs, and leaves nothing.
+func TestWriteBatch_RefusesATransactionItDidNotOpen(t *testing.T) {
+	const n = 3
+	writers := []struct {
+		name   string
+		writer func(t *testing.T, svc ResourceService) ResourceWriter
+	}{
+		{"the service", func(_ *testing.T, svc ResourceService) ResourceWriter { return svc }},
+		{"the behavior writer", func(t *testing.T, svc ResourceService) ResourceWriter {
+			lazy := newLazyResourceWriter()
+			if err := lazy.SetTarget(svc); err != nil {
+				t.Fatalf("wire the writer: %v", err)
+			}
+			return lazy
+		}},
+		{"a writer without the capability", func(_ *testing.T, svc ResourceService) ResourceWriter {
+			return plainWriter{svc}
+		}},
+	}
+	for _, tc := range writers {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBatchBenchEnv(t, "error")
+			probe := &hookProbe{repo: e.repo}
+			w := tc.writer(t, e.serviceWithBehavior(probe))
+
+			var res BatchResult
+			var batchErr error
+			called := 0
+			// The caller's own transaction on the context, as a subscriber's
+			// batch hands one to its handlers. It commits whatever WriteBatch
+			// answered.
+			txErr := e.batches.InTransaction(context.Background(), func(txCtx context.Context) error {
+				res, batchErr = WriteBatch(txCtx, w, n, func(ctx context.Context, w ResourceWriter, i int) error {
+					called++
+					_, err := w.Create(ctx, e.childCommand(i))
+					return err
+				})
+				return nil
+			})
+			if txErr != nil {
+				t.Fatalf("the caller's transaction: %v", txErr)
+			}
+			if !errors.Is(batchErr, ErrWriteBatchInTransaction) {
+				t.Errorf("WriteBatch under a transaction it did not open returned %v (result %+v), want ErrWriteBatchInTransaction",
+					batchErr, res)
+			}
+			if called != 0 || res != (BatchResult{}) {
+				t.Errorf("the item function ran %d times and the result is %+v; want a refusal before any write", called, res)
+			}
+			state := e.state(t, nil)
+			if len(state.Events)+len(state.Resources)+len(state.Projections)+len(state.Triples) != 0 {
+				t.Errorf("after the caller's commit: %d events, %d resource rows, %d projection rows, %d triples; want none",
+					len(state.Events), len(state.Resources), len(state.Projections), len(state.Triples))
+			}
+			inTx := 0
+			for _, in := range probe.afterCreateInTx {
+				if in {
+					inTx++
+				}
+			}
+			if len(probe.afterCreateOrder) != 0 {
+				t.Errorf("%d After hooks ran, %d of them inside the caller's transaction, before its commit; want none",
+					len(probe.afterCreateOrder), inTx)
+			}
+			e.assertGateFree(t)
+		})
+	}
+}
+
 // TestWriteBatch_SQLiteGatedWriterAndReaderRunBesideIt: while a batch holds
 // the SQLite writer chunk by chunk, another request-path writer queues at the
 // write gate between chunks and a reader keeps reading. Nobody sees "database
