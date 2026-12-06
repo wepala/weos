@@ -107,8 +107,10 @@ Copied from decision point 3 of the approved design record.
    transactor wakes them after the commit.
 8. **Where the store cannot batch, the same call writes one by one.** That is so when the service has
    no transactor, on an in-memory SQLite database and on a SQLite file that is not in WAL mode (there a
-   read on another connection can wait for the chunk's own write lock), and when the context already
-   carries a transaction — a subscriber's batch, or an enclosing chunk, which the writes then join.
+   read on another connection can wait for the chunk's own write lock), on a database handle opened
+   with `PrepareStmt` (pericarp would not join its transaction, so a rolled-back chunk would leave its
+   events behind), and when the context already carries a transaction — a subscriber's batch, or an
+   enclosing chunk, which the writes then join.
 
 ## Consequences
 

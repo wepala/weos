@@ -262,7 +262,9 @@ func newServerBenchEnv(tb testing.TB, logLevel string, workers bool) *batchBench
 		tb.Fatal("the preset's behavior factory was not handed a writer")
 	}
 	if workers {
-		env.drain = func(tb testing.TB) { env.waitForSubscribers(tb, manager.Names()) }
+		groups := manager.Names()
+		tb.Logf("background subscriber groups running: %v", groups)
+		env.drain = func(tb testing.TB) { env.waitForSubscribers(tb, groups) }
 	}
 	env.seedTypes(tb)
 	env.seedParents(tb)

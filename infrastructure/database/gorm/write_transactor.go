@@ -63,13 +63,23 @@ type WriteTransactor struct {
 // It is not available on an in-memory SQLite database or a SQLite file in a
 // rollback-journal mode: there a read on another connection can be made to
 // wait for the group's own write lock, so a group that reads through the
-// ordinary handle could block itself until the busy timeout.
+// ordinary handle could block itself until the busy timeout. Nor is it
+// available on a handle opened with PrepareStmt, whose transactions the event
+// store does not join (see canGroupWrites).
 func NewWriteTransactor(db *gorm.DB, dsn string, notify func()) *WriteTransactor {
 	return &WriteTransactor{db: db, available: canGroupWrites(db, dsn), notify: notify}
 }
 
 func canGroupWrites(db *gorm.DB, dsn string) bool {
 	if db == nil {
+		return false
+	}
+	// A transaction begun on a PrepareStmt handle is on a pool wrapper of its
+	// own, which the event store does not join: each append would commit by
+	// itself, outside the group, and a rolled-back group would leave its
+	// events behind. Core does not open its handle that way; a handle that
+	// was gets no groups rather than broken ones.
+	if db.Config != nil && db.PrepareStmt {
 		return false
 	}
 	if config.IsPostgresDSN(dsn) {

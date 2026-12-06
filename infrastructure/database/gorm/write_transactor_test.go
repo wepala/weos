@@ -293,6 +293,26 @@ func TestWriteTransactor_Availability(t *testing.T) {
 			}
 		})
 	}
+	// pericarp does not join a transaction begun on a PrepareStmt handle:
+	// each append would commit on its own, outside the group. Core opens its
+	// handle without it (gormConfig); a handle that has it gets no groups.
+	t.Run("core's handle is opened without PrepareStmt", func(t *testing.T) {
+		if gormConfig().PrepareStmt {
+			t.Fatal("gormConfig() turns PrepareStmt on: the event store would not join a write group")
+		}
+	})
+	t.Run("a handle opened with PrepareStmt", func(t *testing.T) {
+		dsn := filepath.Join(t.TempDir(), "prepared.db")
+		cfg := gormConfig()
+		cfg.PrepareStmt = true
+		db, err := gorm.Open(DialectorForDSN(dsn), cfg)
+		if err != nil {
+			t.Fatalf("open %q: %v", dsn, err)
+		}
+		if NewWriteTransactor(db, dsn, nil).Available() {
+			t.Error("Available() = true on a PrepareStmt handle, want false")
+		}
+	})
 	if (*WriteTransactor)(nil).Available() {
 		t.Error("a nil transactor reports itself available")
 	}
