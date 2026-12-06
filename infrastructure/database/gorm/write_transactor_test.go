@@ -19,15 +19,19 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/infrastructure/models"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/subscriptions"
+	"go.uber.org/fx"
 	"gorm.io/gorm"
 )
 
@@ -196,12 +200,15 @@ func TestWriteTransactor_PanicRollsBackAndReleasesTheGate(t *testing.T) {
 				t.Error("the panic did not reach the caller")
 			}
 		}()
-		_ = tr.InTransaction(context.Background(), func(txCtx context.Context) error {
+		err := tr.InTransaction(context.Background(), func(txCtx context.Context) error {
 			if err := e.groupWrites(txCtx, "urn:thing:panicked"); err != nil {
 				return err
 			}
 			panic("the group panics")
 		})
+		// Reached only when the group returned instead of panicking: its
+		// setup writes failed, or the panic was swallowed.
+		t.Errorf("InTransaction returned (err %v) instead of re-raising the panic", err)
 	}()
 	if ev, tri, rows := e.counts(t, "urn:thing:panicked"); ev+tri+rows != 0 {
 		t.Errorf("after the panic: %d events, %d triples, %d rows; want none", ev, tri, rows)
@@ -258,7 +265,10 @@ func TestWriteTransactor_WakesSubscribersAfterACommitOnly(t *testing.T) {
 	if got := woken.Load(); got != 1 {
 		t.Errorf("wake-ups after a commit = %d, want 1", got)
 	}
-	_ = tr.InTransaction(ctx, func(context.Context) error { return errors.New("rolled back") })
+	errRolledBack := errors.New("rolled back")
+	if err := tr.InTransaction(ctx, func(context.Context) error { return errRolledBack }); !errors.Is(err, errRolledBack) {
+		t.Fatalf("InTransaction of a failing group = %v, want the group's error", err)
+	}
 	if got := woken.Load(); got != 1 {
 		t.Errorf("wake-ups after a rollback = %d, want still 1", got)
 	}
@@ -281,15 +291,24 @@ func TestWriteTransactor_Availability(t *testing.T) {
 	cases := []struct {
 		name, dsn string
 		want      bool
+		// reason is a part of the reason the transactor gives for its answer.
+		reason string
 	}{
-		{"a WAL file", wal, true},
-		{"a rollback-journal file", rollback, false},
-		{"an in-memory database", ":memory:", false},
+		{"a WAL file", wal, true, "WAL mode"},
+		{"a rollback-journal file", rollback, false, "journal mode is delete"},
+		{"an in-memory database", ":memory:", false, "in-memory"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NewWriteTransactor(open(t, tc.dsn), tc.dsn, nil).Available(); got != tc.want {
+			tr := NewWriteTransactor(open(t, tc.dsn), tc.dsn, nil)
+			if got := tr.Available(); got != tc.want {
 				t.Errorf("Available() = %v, want %v", got, tc.want)
+			}
+			if !strings.Contains(tr.Reason(), tc.reason) {
+				t.Errorf("Reason() = %q, want it to say %q", tr.Reason(), tc.reason)
+			}
+			if got := tr.MaxGroupWrites(); got != 0 {
+				t.Errorf("MaxGroupWrites() = %d on SQLite, want 0: no limit of the store's own", got)
 			}
 		})
 	}
@@ -309,8 +328,12 @@ func TestWriteTransactor_Availability(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open %q: %v", dsn, err)
 		}
-		if NewWriteTransactor(db, dsn, nil).Available() {
+		tr := NewWriteTransactor(db, dsn, nil)
+		if tr.Available() {
 			t.Error("Available() = true on a PrepareStmt handle, want false")
+		}
+		if !strings.Contains(tr.Reason(), "PrepareStmt") {
+			t.Errorf("Reason() = %q, want it to name PrepareStmt", tr.Reason())
 		}
 	})
 	if (*WriteTransactor)(nil).Available() {
@@ -341,4 +364,72 @@ func TestTripleRepository_WritesOutsideATransactionAreUnchanged(t *testing.T) {
 	if _, tri, _ := e.counts(t, "urn:thing:s"); tri != 0 {
 		t.Errorf("%d triples after the delete, want 0", tri)
 	}
+}
+
+// TestWriteTransactor_APostgresGroupIsCapped: on a PostgreSQL DSN the
+// transactor limits a group to PostgresMaxGroupWrites. Only the mapping from
+// the DSN to the limit is tested: the handle here is a SQLite one, and no
+// test run executes a write group on PostgreSQL.
+func TestWriteTransactor_APostgresGroupIsCapped(t *testing.T) {
+	e := newTransactorTestEnv(t)
+	tr := NewWriteTransactor(e.db, "postgres://weos@localhost:5432/weos", nil)
+	if !tr.Available() {
+		t.Fatalf("Available() = false on a PostgreSQL DSN (%s)", tr.Reason())
+	}
+	if got := tr.MaxGroupWrites(); got != 64 {
+		t.Errorf("MaxGroupWrites() = %d, want 64", got)
+	}
+	if got := (*WriteTransactor)(nil).MaxGroupWrites(); got != 0 {
+		t.Errorf("a nil transactor's MaxGroupWrites() = %d, want 0", got)
+	}
+}
+
+// TestProvideWriteTransactor_LogsWhetherBatchesAreAvailable: the provider
+// writes one info line at boot saying whether WriteBatch runs in chunked
+// transactions, with the reason — without it a batch that falls back to
+// one-by-one writes is silent.
+func TestProvideWriteTransactor_LogsWhetherBatchesAreAvailable(t *testing.T) {
+	provide := func(t *testing.T, dsn string) *fieldLogger {
+		t.Helper()
+		db, err := gorm.Open(DialectorForDSN(dsn), gormConfig())
+		if err != nil {
+			t.Fatalf("open %q: %v", dsn, err)
+		}
+		logger := &fieldLogger{}
+		params := struct {
+			fx.In
+			DB       *gorm.DB
+			Config   config.Config
+			Notifier *subscriptions.InProcessNotifier `optional:"true"`
+			Logger   entities.Logger                  `optional:"true"`
+		}{DB: db, Config: config.Config{DatabaseDSN: dsn}, Logger: logger}
+		if ProvideWriteTransactor(params).Transactor == nil {
+			t.Fatal("no transactor provided")
+		}
+		return logger
+	}
+
+	t.Run("available", func(t *testing.T) {
+		logger := provide(t, filepath.Join(t.TempDir(), "wal.db"))
+		lines := logger.find("info", "resource write batches are available", nil)
+		if len(lines) != 1 {
+			t.Fatalf("%d boot lines saying batches are available, want 1: %+v", len(lines), logger.entries)
+		}
+		if store, _ := lines[0].fields["store"].(string); !strings.Contains(store, "WAL") {
+			t.Errorf("the line's store = %q, want it to name WAL mode", store)
+		}
+	})
+	t.Run("not available", func(t *testing.T) {
+		logger := provide(t, ":memory:")
+		lines := logger.find("info", "resource write batches are not available", nil)
+		if len(lines) != 1 {
+			t.Fatalf("%d boot lines saying batches are not available, want 1: %+v", len(lines), logger.entries)
+		}
+		if reason, _ := lines[0].fields["reason"].(string); !strings.Contains(reason, "in-memory") {
+			t.Errorf("the line's reason = %q, want it to name the in-memory database", reason)
+		}
+	})
+	t.Run("no logger", func(t *testing.T) {
+		logWriteBatchAvailability(context.Background(), NewWriteTransactor(nil, "", nil), nil)
+	})
 }

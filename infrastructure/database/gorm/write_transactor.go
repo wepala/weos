@@ -20,6 +20,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 
@@ -32,6 +33,17 @@ import (
 // the context already carries a transaction.
 var ErrNestedWriteTransaction = errors.New(
 	"a write transaction cannot begin under a context that already carries one")
+
+// PostgresMaxGroupWrites is the most writes one group holds on PostgreSQL
+// (MaxGroupWrites). Each write's event append runs in a savepoint of its own
+// — a subtransaction — and PostgreSQL keeps 64 subtransaction ids per session
+// in its fast cache; past that the cache overflows and other sessions'
+// snapshots slow down. The repositories this package builds open no nested
+// transaction, so a write that makes one append makes one subtransaction.
+//
+// This number comes from reading the code and PostgreSQL's documentation. No
+// test run has executed a write group on PostgreSQL.
+const PostgresMaxGroupWrites = 64
 
 // WriteTransactor implements repositories.WriteTransactor on the shared
 // *gorm.DB: the handle the event store, the repositories and the projection
@@ -49,6 +61,10 @@ var ErrNestedWriteTransaction = errors.New(
 type WriteTransactor struct {
 	db        *gorm.DB
 	available bool
+	// reason says why the transactor is available or not, for the boot log.
+	reason string
+	// maxWrites is the most writes one group should hold, or 0 for no limit.
+	maxWrites int
 	// notify wakes the in-process background subscribers after a commit. A
 	// commit made here bypasses the notifying event store's own wake-up,
 	// which fires on each append, before the group is visible. nil when the
@@ -59,6 +75,14 @@ type WriteTransactor struct {
 // NewWriteTransactor builds a WriteTransactor on db, which was opened from
 // dsn. notify may be nil.
 //
+// db MUST be the handle the event store was built on. The transactor cannot
+// check that: it never sees the event store. An event store on another handle
+// — another connection pool — does not join the group's transaction: each
+// append commits by itself, a group that rolls back leaves its events behind,
+// and on SQLite the append waits for the group's own write lock. The only
+// sign is one warning from the event store about a transaction from a foreign
+// pool. Core's fx wiring gives both the one shared handle.
+//
 // It is available on PostgreSQL, and on a SQLite file that runs in WAL mode.
 // It is not available on an in-memory SQLite database or a SQLite file in a
 // rollback-journal mode: there a read on another connection can be made to
@@ -67,12 +91,19 @@ type WriteTransactor struct {
 // available on a handle opened with PrepareStmt, whose transactions the event
 // store does not join (see canGroupWrites).
 func NewWriteTransactor(db *gorm.DB, dsn string, notify func()) *WriteTransactor {
-	return &WriteTransactor{db: db, available: canGroupWrites(db, dsn), notify: notify}
+	available, reason := canGroupWrites(db, dsn)
+	t := &WriteTransactor{db: db, available: available, reason: reason, notify: notify}
+	if available && config.IsPostgresDSN(dsn) {
+		t.maxWrites = PostgresMaxGroupWrites
+	}
+	return t
 }
 
-func canGroupWrites(db *gorm.DB, dsn string) bool {
+// canGroupWrites reports whether a group of writes can share one transaction
+// on db, and the reason for its answer.
+func canGroupWrites(db *gorm.DB, dsn string) (bool, string) {
 	if db == nil {
-		return false
+		return false, "there is no database handle"
 	}
 	// A transaction begun on a PrepareStmt handle is on a pool wrapper of its
 	// own, which the event store does not join: each append would commit by
@@ -80,19 +111,39 @@ func canGroupWrites(db *gorm.DB, dsn string) bool {
 	// events behind. Core does not open its handle that way; a handle that
 	// was gets no groups rather than broken ones.
 	if db.Config != nil && db.PrepareStmt {
-		return false
+		return false, "the database handle was opened with PrepareStmt, whose transactions the event store does not join"
 	}
 	if config.IsPostgresDSN(dsn) {
-		return true
+		return true, "PostgreSQL"
 	}
 	if IsSQLiteMemoryDSN(dsn) {
-		return false
+		return false, "an in-memory SQLite database has no second connection to read on beside the group"
 	}
 	var mode string
 	if err := db.Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil {
-		return false
+		return false, "the SQLite journal mode could not be read: " + err.Error()
 	}
-	return strings.EqualFold(mode, "wal")
+	if !strings.EqualFold(mode, "wal") {
+		return false, "the SQLite journal mode is " + mode + ", not wal: a read would wait for the group's own write lock"
+	}
+	return true, "a SQLite file in WAL mode"
+}
+
+// Reason says why the transactor is available, or why it is not.
+func (t *WriteTransactor) Reason() string {
+	if t == nil {
+		return "there is no write transactor"
+	}
+	return t.reason
+}
+
+// MaxGroupWrites implements repositories.WriteGroupLimiter: PostgresMaxGroupWrites
+// on PostgreSQL, and 0 — no limit of the store's own — on SQLite.
+func (t *WriteTransactor) MaxGroupWrites() int {
+	if t == nil {
+		return 0
+	}
+	return t.maxWrites
 }
 
 // Available implements repositories.WriteTransactor.
@@ -112,7 +163,10 @@ func (t *WriteTransactor) InTransaction(ctx context.Context, fn func(txCtx conte
 	return err
 }
 
-var _ repositories.WriteTransactor = (*WriteTransactor)(nil)
+var (
+	_ repositories.WriteTransactor   = (*WriteTransactor)(nil)
+	_ repositories.WriteGroupLimiter = (*WriteTransactor)(nil)
+)
 
 // WriteTransactorResult is the fx result of ProvideWriteTransactor.
 type WriteTransactorResult struct {
@@ -121,19 +175,37 @@ type WriteTransactorResult struct {
 }
 
 // ProvideWriteTransactor provides the WriteTransactor for the configured
-// database. The notifier is optional: an assembly with no background
-// subscriber runtime has none.
+// database, and logs once whether write batches are available on it and why:
+// where they are not, WriteBatch writes one by one and nothing else says so.
+// The notifier and the logger are optional: an assembly with no background
+// subscriber runtime has no notifier.
 func ProvideWriteTransactor(params struct {
 	fx.In
 	DB       *gorm.DB
 	Config   config.Config
 	Notifier *subscriptions.InProcessNotifier `optional:"true"`
+	Logger   entities.Logger                  `optional:"true"`
 }) WriteTransactorResult {
 	var notify func()
 	if params.Notifier != nil {
 		notify = params.Notifier.Notify
 	}
-	return WriteTransactorResult{
-		Transactor: NewWriteTransactor(params.DB, params.Config.DatabaseDSN, notify),
+	transactor := NewWriteTransactor(params.DB, params.Config.DatabaseDSN, notify)
+	logWriteBatchAvailability(context.Background(), transactor, params.Logger)
+	return WriteTransactorResult{Transactor: transactor}
+}
+
+// logWriteBatchAvailability writes the one boot line that says whether a
+// WriteBatch runs in chunked transactions on this database.
+func logWriteBatchAvailability(ctx context.Context, t *WriteTransactor, logger entities.Logger) {
+	if logger == nil {
+		return
 	}
+	if !t.Available() {
+		logger.Info(ctx, "resource write batches are not available: WriteBatch writes one by one",
+			"reason", t.Reason())
+		return
+	}
+	logger.Info(ctx, "resource write batches are available: WriteBatch writes in chunked transactions",
+		"store", t.Reason(), "maxChunk", t.MaxGroupWrites())
 }

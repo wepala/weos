@@ -24,6 +24,10 @@ import "context"
 // (application.ResourceBatchWriter): the service asks it for one transaction
 // per chunk of writes, and every event append and every projection write made
 // under the context it hands out joins that transaction.
+//
+// An implementation must be built on the same store connection as the event
+// store and the repositories it is used with. One that is not gives no
+// atomicity: writes that do not join its transaction commit on their own.
 type WriteTransactor interface {
 	// Available reports whether this store can run a group of writes in one
 	// transaction while the group still reads through the store's ordinary
@@ -44,4 +48,14 @@ type WriteTransactor interface {
 	// A ctx that already carries a transaction is refused: a group of writes
 	// does not nest.
 	InTransaction(ctx context.Context, fn func(txCtx context.Context) error) error
+}
+
+// WriteGroupLimiter is an OPTIONAL capability of a WriteTransactor: a store
+// that should not hold more than a certain number of writes in one group.
+// The resource service's batch scope keeps its chunks at or below the limit,
+// whatever chunk size the caller asked for.
+type WriteGroupLimiter interface {
+	// MaxGroupWrites is the most writes one group should hold on this store,
+	// or 0 when the store sets no limit of its own.
+	MaxGroupWrites() int
 }
