@@ -168,17 +168,19 @@ func withDispatchTimeout(t *testing.T, timeout time.Duration) {
 // events each project well inside it is not cut off because the chunk as a
 // whole outlasts it; a handler that hangs on one event is.
 func TestWriteBatch_TheDispatchTimeoutBoundsEachEventOfAChunk(t *testing.T) {
-	const timeout = 400 * time.Millisecond
+	// Wide margins, so a loaded machine under -race does not decide the test:
+	// one event may take three times its usual share before it is cut off.
+	const timeout = time.Second
 
 	t.Run("a chunk longer than the timeout commits", func(t *testing.T) {
 		e := newBatchBenchEnv(t, "error")
 		withDispatchTimeout(t, timeout)
-		// 100 ms per published child: six children outlast the timeout by half
-		// as much again, and no single event comes near it.
+		// A quarter of the timeout per published child: six children outlast
+		// the timeout by half as much again, and no single event comes near it.
 		if err := domain.Subscribe(e.dispatcher, "Resource.Published",
 			func(_ context.Context, env domain.EventEnvelope[entities.ResourcePublished]) error {
 				if strings.HasPrefix(env.AggregateID, "urn:"+benchChildSlug+":") {
-					time.Sleep(100 * time.Millisecond)
+					time.Sleep(timeout / 4)
 				}
 				return nil
 			}); err != nil {
