@@ -97,7 +97,7 @@ Projections are updated by event handlers that subscribe to domain events:
 
 The consolidated write approach (triggered by Resource.Published rather than individual events) is documented in the [Transaction ID and Projection Consolidation ADR]({% link decisions/transaction-id-and-projection-consolidation.md %}).
 
-A single write projects its events as soon as they are stored, each projection write in a transaction of its own. A batch of writes (`application.WriteBatch`) projects a whole chunk's events in one pass, inside the transaction that stored them, and commits once; see the [Resource Write Batch ADR]({% link decisions/resource-write-batch.md %}).
+A single write projects its events as soon as they are stored, each projection write in a transaction of its own. A batch of writes (`application.WriteBatch`) projects a whole chunk's events in one pass, inside the transaction that stored them, and commits once; see the [Resource Write Batch ADR]({% link decisions/resource-write-batch.md %}). A synchronous handler therefore runs before the commit there: its database writes must go through a repository under its `ctx`, and an effect outside the database goes through `application.AfterWriteCommit`.
 
 ## Display Value Propagation
 

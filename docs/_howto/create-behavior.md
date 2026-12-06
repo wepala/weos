@@ -228,28 +228,44 @@ import into its rows — can write them as a **batch**. Call
 `application.WriteBatch` with the same `services.Writer`:
 
 ```go
+// AfterCreate expands the schedule. The create has already committed, and an
+// error returned from an After hook is only logged — the caller of the create
+// is told it succeeded — so the hook records the outcome ON the schedule.
 func (b *scheduleBehavior) AfterCreate(ctx context.Context, r *entities.Resource) error {
-    occurrences := expand(r) // the data of each occurrence to create
-    res, err := application.WriteBatch(ctx, b.writer, len(occurrences),
+    return b.expand(ctx, r)
+}
+
+// expand writes the occurrences the schedule does not have yet. It can be
+// called again after a failure or a restart: it skips what is already written.
+func (b *scheduleBehavior) expand(ctx context.Context, r *entities.Resource) error {
+    missing := b.missingOccurrences(ctx, r) // your own: all of them, less the ones already written
+    res, err := application.WriteBatch(ctx, b.writer, len(missing),
         func(ctx context.Context, w application.ResourceWriter, i int) error {
             _, err := w.Create(ctx, application.CreateResourceCommand{
                 TypeSlug: "occurrence",
-                Data:     occurrences[i],
+                Data:     missing[i],
             })
             return err
         })
+    // res.Written occurrences are committed, whether err is nil or not.
+    status := "complete"
     if err != nil {
-        // res.Written occurrences are committed; the rest are not.
-        var batchErr *application.BatchError
-        if errors.As(err, &batchErr) {
-            b.logger.Error(ctx, "schedule expansion stopped",
-                "item", batchErr.Item, "written", res.Written, "error", err)
-        }
-        return err
+        status = "partial" // the rest are not written
     }
-    return nil
+    // Your own: the schedule's data with its expansion fields set — the status,
+    // how many are written, and err's text. A user sees them on the schedule,
+    // and so does the code that calls expand again.
+    _, updateErr := b.writer.Update(ctx, application.UpdateResourceCommand{
+        ID:   r.GetID(),
+        Data: withExpansion(r, status, res.Written, err),
+    })
+    return errors.Join(err, updateErr) // logged by the service
 }
 ```
+
+Declare the fields the hook writes (`expansionStatus`, say) in the schedule's
+schema. Set the status to `pending` in `BeforeCreate`, so that a schedule
+whose expansion never finished says so too — see the crash rule below.
 
 Every write still runs its own behaviors, schema validation and events. What
 changes is how they are committed: the items are written in chunks
@@ -271,14 +287,67 @@ contract):
   The error is an `*application.BatchError` naming the chunk and the item, and
   `BatchResult.Written` says how many items are written, so the hook can retry
   the rest or take the written ones back.
+- **An error from an After hook reaches nobody.** The service logs it and the
+  write that ran the hook still reports success. A batch started from
+  `AfterCreate` that stops half-way must therefore leave a record a user or a
+  later call can read, as the example does.
+- **A crash leaves no error at all.** If the process dies in the middle of a
+  batch, the chunks it had committed stay committed, the open chunk is rolled
+  back by the database, and no `BatchError` exists anywhere. A retry of the
+  whole expansion would write the committed items a second time. So a retry
+  must either skip the items already written (the example's
+  `missingOccurrences`) or make writes that are safe to repeat.
+- **An entity returned by a write of a rolled-back chunk is spent.** Its events
+  were cleared when they were appended, and the append was rolled back. Do not
+  write it again; load the resource again first.
+- **A conflict on a stale row is repaired after the rollback.** When an update
+  or a delete in a chunk conflicts because the resource's read row was behind
+  the event store, the chunk rolls back, the row is repaired, and
+  `BatchError.Repaired` lists the resource. Rebuild the batch from the repaired
+  rows and run it again.
 - **After hooks run after the chunk commits**, in write order.
 - **Make the writes on the goroutine the item function is called on**, with the
   `ctx` and the writer it is given.
+- **Any write made inside a chunk must use the chunk's transaction.** That
+  includes a `Before` hook of a resource type written in the batch, and a
+  synchronous event handler. Writes through `services.Writer` do so by
+  themselves when they are given the hook's `ctx`, and so do the writes of
+  `services.Resources` and `services.Triples`. `services.ResourceTypes` does
+  not join a transaction: do not save a resource type from a hook that can run
+  inside a batch. Code that opens its own transaction on the database waits for
+  the lock its own chunk holds: on SQLite it stalls for the busy timeout (15
+  seconds) and then fails with "database is locked". Take the handle from
+  `subscriptions.TxFromContext(ctx)` when that is not nil.
+- **Before hooks run while the chunk holds the database's writer.** On SQLite
+  every other write waits for the whole chunk, and nothing bounds how long a
+  chunk's hooks may take. Keep slow work — a network call — out of the `Before`
+  hooks of a type that is written in batches, or pass a smaller
+  `WithBatchChunkSize`.
 
 `WriteBatch` works with any `ResourceWriter`. When the writer or the database
 cannot batch (a test fake, an in-memory SQLite database), it makes the same
 writes one by one and reports `BatchResult.Batched == false`, so the hook needs
-no second code path.
+no second code path. The server logs one line at start-up saying whether write
+batches are available on its database, and each chunk logs its size and
+duration.
+
+#### A synchronous event handler and a batch
+
+One by one, a synchronous handler runs after its event is committed. Inside a
+chunk it runs **before** the commit, in the chunk's transaction, and the chunk
+may still roll back. Two rules follow for a handler registered on the
+synchronous dispatcher:
+
+- Its database writes go through a repository under the handler's `ctx`, so
+  they join the chunk's transaction and commit or roll back with it.
+- An effect outside the database — dropping a cache, marking an in-memory
+  registry dirty — goes through `application.AfterWriteCommit(ctx, fn)`. It
+  runs `fn` at once outside a chunk and after the commit inside one, and never
+  for a chunk that rolls back. Made directly, the effect would run for writes
+  no reader can see yet.
+
+A synchronous handler must not write a resource through the resource service:
+inside a chunk that fails the chunk.
 
 ## 4. Register the Preset
 

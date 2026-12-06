@@ -87,7 +87,10 @@ Copied from decision point 3 of the approved design record.
    append order to the same synchronous handlers a single write uses, under the chunk's context, so
    the resource row, the projection rows and the triples join the transaction through the `writeDB`
    seam. `TripleRepository` gains that seam; it wrote on the pooled handle before, which on SQLite
-   would wait for the chunk's own lock. Then one commit.
+   would wait for the chunk's own lock. Then one commit. The dispatch timeout
+   (`EVENT_DISPATCH_TIMEOUT_SECONDS`) stays what it is documented to be, the bound on **one** event's
+   projection: the pass applies it to each event in turn, never to the chunk as a whole. A handler cut
+   off by it fails the chunk.
 4. **The handler that reads its transaction back is answered by the chunk.** `Resource.Published`
    builds the row from the events of the write's transaction, read from the event store. A store read
    does not see uncommitted appends, so inside a chunk the handler takes them from the chunk, in the
@@ -98,7 +101,9 @@ Copied from decision point 3 of the approved design record.
    background subscriber sees an event of a rolled-back chunk, because it was never committed. Earlier
    chunks stay committed. The error is a `*BatchError` naming the chunk, its item range, the item, and
    how many items are written. One by one, a failed projection is logged and the write stands; in a
-   batch it fails the chunk, on purpose.
+   batch it fails the chunk, on purpose. A process that dies in the middle of a batch returns no error
+   at all: the chunks it had committed stay, the open one is rolled back by the database, and the
+   caller must be able to find out later how far it got.
 6. **After hooks run after the commit.** A chunk's `AfterCreate` / `AfterUpdate` / `AfterDelete` hooks
    run once the chunk has committed, in write order, under a context without the transaction. They
    never run for a rolled-back write, and they can read the row they follow.
@@ -110,7 +115,28 @@ Copied from decision point 3 of the approved design record.
    read on another connection can wait for the chunk's own write lock), on a database handle opened
    with `PrepareStmt` (pericarp would not join its transaction, so a rolled-back chunk would leave its
    events behind), and when the context already carries a transaction — a subscriber's batch, or an
-   enclosing chunk, which the writes then join.
+   enclosing chunk, which the writes then join. The transactor's provider logs one line at boot saying
+   whether batches are available on the configured database, and why.
+9. **A stale read row is repaired after the chunk, not inside it.** An `Update` or `Delete` whose own
+   commit conflicts may have loaded a row a lost projection left behind the event store; one by one,
+   the service reprojects that resource (the stale-row heal) and the caller's retry — or, for a
+   delete, the service's own restart — succeeds. A heal made inside a chunk would join the chunk's
+   transaction and be rolled back with the failed item, so the row would stay stale on every retry.
+   Inside a chunk the write therefore returns the conflict and claims no repair; once the chunk's
+   transaction has ended, the service heals the resource in a transaction of its own, and the
+   `*BatchError` lists it in `Repaired` only when a repair was made and committed. A retry of the batch
+   then succeeds. So in a batch a delete of a stale row takes one retry by the caller, where one by one
+   it takes none.
+10. **A synchronous handler's effect outside the database waits for the commit.** Inside a chunk the
+    handlers run before the commit. A handler that drops a cache or marks an in-memory registry dirty
+    there does it for writes nobody can read yet: a reader that refills the cache before the commit
+    keeps the old state for good, which cannot happen one by one, where an event is dispatched after
+    its commit. Such an effect goes through `application.AfterWriteCommit(ctx, fn)`: it runs at once
+    outside a chunk, after the commit inside one, and never for a chunk that rolls back. Core's one
+    such handler, the agent-skill registry's dirty flag, uses it.
+11. **A store may cap the chunk.** A transactor that implements `repositories.WriteGroupLimiter` keeps
+    every chunk at or below its limit, whatever chunk size the caller asked for. The PostgreSQL
+    transactor's limit is 64 writes (see Consequences).
 
 ## Consequences
 
@@ -121,27 +147,60 @@ Copied from decision point 3 of the approved design record.
   creates gets no display value; a Before hook that checks uniqueness against its own type's rows does
   not see the chunk's earlier items. The API documentation states this; core cannot enforce it.
 - **SQLite: the chunk holds the one writer.** It goes through the write gate once and holds it until
-  its commit, so other writers queue between chunks and none sees "database is locked"; readers are
-  not blocked (WAL). The chunk size is the bound on that wait. The transaction is immediate because
-  core's DSN sets `_txlock=immediate`, and pericarp joins it because core opens its handle without
-  `PrepareStmt` and hands the same handle to the event store — a `PrepareStmt` session would not be
-  joined.
-- **PostgreSQL** is correct by construction and not what this is for: a failed statement aborts the
-  chunk's transaction, which is the outcome a chunk wants anyway. pericarp's notes on a grouped write
-  apply. Each write's append is one subtransaction, and past 64 in one transaction PostgreSQL's
-  per-session subtransaction cache overflows, which slows other sessions' snapshots; a default chunk of
-  100 writes is already past that mark, inside pericarp's guidance of a few hundred appends per
-  transaction. An open transaction also holds back every subscriber's feed until it ends. So on
-  PostgreSQL keep chunks at the default or below it, never in the thousands.
+  its commit, so other writers in the same process queue between chunks and none sees "database is
+  locked"; readers are not blocked (WAL). The transaction is immediate because core's DSN sets
+  `_txlock=immediate`, and pericarp joins it because core opens its handle without `PrepareStmt` and
+  hands the same handle to the event store — a `PrepareStmt` session would not be joined.
+- **The chunk size limits that wait; it does not bound it in time.** The writer is held for the whole
+  chunk: every item's type lookup, Before hooks, schema validation and append, and then the dispatch
+  pass. Only the dispatch pass has a time bound, and that bound is per event. The item phase has none:
+  a Before hook that is slow — one that calls a network service, say — holds the writer for its
+  duration times the chunk size, and the caller of the batch does not choose the hooks, the resource
+  type does. Each chunk logs one line (`write batch chunk committed`, or `rolled back` at warn) with
+  its item count, event count and duration, so a long hold is visible. Where chunks run long, pass a
+  smaller `WithBatchChunkSize`.
+- **A second process on the same SQLite file does not queue; it times out.** The write gate is inside
+  one process. Another process that writes to the file — a second server, a CLI command — waits on
+  SQLite's own lock for `busy_timeout`, which core sets to 15 seconds, and then fails with "database
+  is locked" if the chunk is still open. A chunk must stay well under that where two processes share
+  a file: on a slow host, lower `WithBatchChunkSize`.
+- **A write inside a chunk must use the chunk's transaction.** This holds for a Before hook and for a
+  synchronous handler alike, not only for the item function. Core's resource, projection and triple
+  writes go through a `writeDB(ctx)` seam, which takes the transaction on the context; its
+  resource-type repository has no such seam, so a hook that saves a resource type cannot run inside a
+  chunk. Code that opens a transaction of its own on the shared handle — `db.Transaction(...)`, or a
+  write that ignores the context's transaction — asks for the writer its own chunk is holding. Under the chunk's context it waits the
+  15-second busy timeout against its own chunk and then fails; under a context without the
+  transaction it waits at the write gate until the chunk ends, which the chunk cannot do while it
+  waits for the hook. Take the handle from `subscriptions.TxFromContext(ctx)` when it is not nil.
+- **A synchronous handler must not write a resource through the resource service.** Inside a chunk
+  that write's events would be appended after the dispatch pass had started and nothing would project
+  them. The pass detects it and fails the chunk.
+- **PostgreSQL is capped at 64 writes per chunk, and has never been run.** Each write's append runs in
+  a savepoint — a subtransaction — and past 64 subtransactions in one transaction PostgreSQL's
+  per-session subtransaction cache overflows, which slows other sessions' snapshots. The default chunk
+  is 100, so on a PostgreSQL DSN the transactor caps a chunk at 64 items
+  (`PostgresMaxGroupWrites`); a smaller `WithBatchChunkSize` is kept. The cap counts items: an item
+  function that makes several writes makes several subtransactions and should ask for a smaller chunk.
+  An open transaction also holds back every subscriber's feed until it ends. **All of this is from
+  reading the code and PostgreSQL's documentation.** The PostgreSQL batch path has not been executed
+  by any test run, on a development machine or in CI: `TestWriteBatch_Postgres` skips unless
+  `TEST_POSTGRES_DSN` is set, and CI does not set it. What is expected — a failed statement aborts
+  the chunk's transaction, which is the outcome a chunk wants anyway — is unverified. Run that test
+  against a PostgreSQL server before relying on batches there.
 - **One writer per event type.** The dispatcher runs one event's handlers in parallel, and the
   transaction takes one writer at a time. The chunk dispatches one event at a time; that is safe while
   no more than one synchronous handler of an event type writes to the database, which holds for the
   handlers core registers.
+- **The transactor and the event store must share one database handle.** The transactor cannot check
+  it. Core's wiring gives both the one shared handle; an assembly that builds the event store on
+  another handle gets appends that commit outside the chunk.
 - **A triple write joins any transaction on the context**, not only a chunk's. A subscriber handler
   that writes a triple inside its batch now commits or rolls it back with the batch, as its resource
   rows already did.
 - **An entity returned by a write of a failed chunk is spent** — its events were cleared when it was
   appended, and the append was rolled back. Load it again before another write.
 - The measurement stays in the tree (`WEOS_BATCH_BENCH=1`), and the comparison of the two paths' end
-  state runs as an ordinary test.
+  state runs as an ordinary test (its two server-assembly variants are skipped under `go test -short`;
+  CI does not pass `-short`).
 - The gain on the small host is predicted by CPU-seconds, not yet measured there.
