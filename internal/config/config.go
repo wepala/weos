@@ -262,6 +262,18 @@ type Config struct {
 	// with the server stopped; a row it left stale is also repaired by the
 	// next write to it where the stale-row heal is present.
 	//
+	// Inside a resource write batch (application.WriteBatch) the events of a
+	// chunk are projected in the chunk's transaction, before its commit, and
+	// the bound is applied to each of those events in turn — it is never the
+	// budget of the chunk as a whole. A handler cut off there fails the chunk,
+	// which rolls back: nothing is stored, so nothing is left unprojected. So
+	// does an event whose handlers return after the bound has passed, whatever
+	// they return: a chunk never commits on an event that outlasted it. A
+	// chunk of E events can therefore hold the store's writer for up to E
+	// times this bound before a slow projection fails it — where its handlers
+	// honor their ctx. A handler that does not is waited for, as everywhere,
+	// and holds the writer until it returns; its event then fails the chunk.
+	//
 	// Zero means the default, DefaultEventDispatchTimeout, so a Config built
 	// without Default() is still bounded. DispatchTimeoutDisabled (or any
 	// other negative value) turns the bound off; EVENT_DISPATCH_TIMEOUT_SECONDS=0

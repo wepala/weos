@@ -67,6 +67,13 @@ Here is how behaviors fit into the `ResourceService.Create` flow:
 
 Update and Delete follow the same pattern with their respective hooks.
 
+Inside a batch (`application.WriteBatch`, see
+[Writing many resources at once]({% link _howto/create-behavior.md %}#writing-many-resources-at-once))
+steps 1–6 run per write exactly as above. Step 7 is shared: the writes of a
+chunk are persisted and projected in one transaction, committed once. Step 8
+then runs for each write of the chunk, in write order — and not at all if the
+chunk is rolled back.
+
 ## DefaultBehavior and Composition
 
 `DefaultBehavior` is a no-op struct that passes data through unchanged and returns `nil` for all gate/after hooks. Concrete behaviors **embed** `DefaultBehavior` and override only the hooks they need:

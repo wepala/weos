@@ -79,6 +79,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		fx.Provide(gorm.ProvideRoleSettingsRepository),
 		fx.Provide(gorm.ProvideRoleResourceAccessRepository),
 		fx.Provide(gorm.ProvideTripleRepository),
+		// The store transaction a WriteBatch chunk runs in: N resource writes
+		// and their synchronous projections, committed once (wm-l8jtn8).
+		fx.Provide(gorm.ProvideWriteTransactor),
 		fx.Provide(gorm.ProvideResourcePermissionRepository),
 		// Account erasure (story wm-kb6sg.3): the lock that tells a deletion
 		// in progress from a suspension, and the one purger allowed to delete

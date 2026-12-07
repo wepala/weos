@@ -418,9 +418,16 @@ func handleResourcePublished(
 		return fmt.Errorf("Resource.Published event has empty TransactionID for aggregate %s", env.AggregateID)
 	}
 
-	txEvents, err := eventStore.GetEventsByTransactionID(ctx, txID)
-	if err != nil {
-		return fmt.Errorf("failed to load transaction events: %w", err)
+	// Inside a WriteBatch chunk the transaction's events are not committed
+	// yet, and a store read does not see them: the chunk supplies its own, in
+	// the shape the store returns (resource_batch.go).
+	txEvents, inBatch := batchTransactionEvents(ctx, txID)
+	if !inBatch {
+		var err error
+		txEvents, err = eventStore.GetEventsByTransactionID(ctx, txID)
+		if err != nil {
+			return fmt.Errorf("failed to load transaction events: %w", err)
+		}
 	}
 
 	state := buildStateFromTransaction(ctx, txEvents, env.AggregateID, env.SequenceNo, logger)

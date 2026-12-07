@@ -7,6 +7,7 @@ import (
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
 
+	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/subscriptions"
 	"go.uber.org/fx"
 	"gorm.io/gorm"
 )
@@ -29,6 +30,19 @@ func ProvideTripleRepository(params struct {
 	}, nil
 }
 
+// writeDB returns the gorm handle a triple write must use: the transaction
+// attached to the context when there is one (a subscriber's batch, or a
+// resource write batch), so the write commits or rolls back with it and, on
+// SQLite, runs on the connection that already holds the write lock instead of
+// waiting for it on another. Outside a transaction it is the pooled handle.
+// Same contract as ResourceRepository.writeDB. Reads stay on the pooled handle.
+func (r *TripleRepository) writeDB(ctx context.Context) *gorm.DB {
+	if tx := subscriptions.TxFromContext(ctx); tx != nil {
+		return tx.WithContext(ctx)
+	}
+	return r.db.WithContext(ctx)
+}
+
 func (r *TripleRepository) SaveTriple(
 	ctx context.Context, subject, predicate, object string,
 ) error {
@@ -37,7 +51,7 @@ func (r *TripleRepository) SaveTriple(
 		Predicate: predicate,
 		Object:    object,
 	}
-	if err := r.db.WithContext(ctx).
+	if err := r.writeDB(ctx).
 		Where("subject = ? AND predicate = ? AND object = ?", subject, predicate, object).
 		FirstOrCreate(&t).Error; err != nil {
 		return fmt.Errorf("failed to save triple: %w", err)
@@ -48,7 +62,7 @@ func (r *TripleRepository) SaveTriple(
 func (r *TripleRepository) DeleteTriple(
 	ctx context.Context, subject, predicate, object string,
 ) error {
-	if err := r.db.WithContext(ctx).
+	if err := r.writeDB(ctx).
 		Where("subject = ? AND predicate = ? AND object = ?", subject, predicate, object).
 		Delete(&models.Triple{}).Error; err != nil {
 		return fmt.Errorf("failed to delete triple: %w", err)
@@ -57,7 +71,7 @@ func (r *TripleRepository) DeleteTriple(
 }
 
 func (r *TripleRepository) DeleteBySubject(ctx context.Context, subject string) error {
-	if err := r.db.WithContext(ctx).
+	if err := r.writeDB(ctx).
 		Where("subject = ?", subject).
 		Delete(&models.Triple{}).Error; err != nil {
 		return fmt.Errorf("failed to delete triples by subject: %w", err)
@@ -68,7 +82,7 @@ func (r *TripleRepository) DeleteBySubject(ctx context.Context, subject string) 
 func (r *TripleRepository) DeleteBySubjectAndPredicate(
 	ctx context.Context, subject, predicate string,
 ) error {
-	if err := r.db.WithContext(ctx).
+	if err := r.writeDB(ctx).
 		Where("subject = ? AND predicate = ?", subject, predicate).
 		Delete(&models.Triple{}).Error; err != nil {
 		return fmt.Errorf("failed to delete triples: %w", err)
