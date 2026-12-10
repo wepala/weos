@@ -93,7 +93,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// embedded on-disk store, or — in multi-tenant per-account mode — one
 		// embedded store per account). When not configured, the resolver wraps a
 		// nop store so downstream projectors and MCP tools become silent no-ops.
-		fx.Provide(graph.ProvideKnowledgeGraphStores),
+		// Flavors contribute per-account store migrations with
+		// AsGraphStoreMigration.
+		fx.Provide(graph.ProvideKnowledgeGraphStoresFx),
 
 		// Auth repositories (from pericarp)
 		fx.Provide(authgorm.NewAgentRepository),

@@ -456,6 +456,12 @@ type OxigraphConfig struct {
 	// so it requires a binary built with the `oxigraph_embedded` tag (otherwise
 	// the provider logs once and falls back to nop, like an unopenable path).
 	AccountStorePath string
+	// AccountStoreMaxOpen caps how many per-account stores are open at once
+	// (OXIGRAPH_ACCOUNT_STORE_MAX_OPEN). Past the cap, the least recently used
+	// store that no operation is using is closed; it reopens on its next use.
+	// 0, the default, is unbounded: every store opened stays open until
+	// shutdown, as before. Only read in per-account mode.
+	AccountStoreMaxOpen int
 	// Enabled gates the projection independently of URL so operators can
 	// stage a rollout (set URL but keep Enabled=false). LoadFromEnvironment
 	// flips Enabled=true automatically when OXIGRAPH_URL is present so the
@@ -963,6 +969,11 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := os.Getenv("OXIGRAPH_ACCOUNT_STORE_PATH"); v != "" {
 		c.Oxigraph.AccountStorePath = v
+	}
+	if v := os.Getenv("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			c.Oxigraph.AccountStoreMaxOpen = n
+		}
 	}
 	if v := os.Getenv("OXIGRAPH_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

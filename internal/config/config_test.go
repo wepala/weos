@@ -499,3 +499,29 @@ func TestLoadFromEnvironment_ConsolidationExtractionTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadFromEnvironment_OxigraphAccountStoreMaxOpen(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", 0},        // unset: unbounded, today's behavior
+		{"8", 8},       // a cap
+		{"0", 0},       // explicit unbounded
+		{"-3", 0},      // negative ignored
+		{"several", 0}, // not a number ignored
+	}
+	for _, c := range cases {
+		t.Run(c.env, func(t *testing.T) {
+			if c.env != "" {
+				t.Setenv("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN", c.env)
+			}
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if cfg.Oxigraph.AccountStoreMaxOpen != c.want {
+				t.Errorf("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN=%q -> AccountStoreMaxOpen %d, want %d",
+					c.env, cfg.Oxigraph.AccountStoreMaxOpen, c.want)
+			}
+		})
+	}
+}
