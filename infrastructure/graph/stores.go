@@ -684,6 +684,10 @@ func writeMarkerVersion(markerPath string, version int) error {
 	if err != nil {
 		return err
 	}
+	// The discards below are cleanup on a path that already returns the real
+	// error. The marker in place is untouched until the rename, so a leftover
+	// temp file is litter, not a torn marker: it matches no marker name and is
+	// never read.
 	if _, err := tmp.WriteString(content); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
