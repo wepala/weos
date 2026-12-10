@@ -4,6 +4,7 @@ package graph
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,13 +66,21 @@ func TestEmbeddedPerAccountStores_CloseAccountGivesACopyableDirectory(t *testing
 	}
 	want := countTriples(t, harbor)
 
-	if err := f.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Fatalf("CloseAccount: %v", err)
+	}
+	// While held, a write is refused instead of reopening the directory.
+	if err := harbor.AddTriples(context.Background(), []repositories.Triple{{
+		Subject: "urn:recipe:held", Predicate: "https://schema.org/name", Object: `"x"`,
+	}}); !errors.Is(err, repositories.ErrAccountStoreHeld) {
+		t.Errorf("write during the hold = %v, want ErrAccountStoreHeld", err)
 	}
 	copied := filepath.Join(t.TempDir(), "harbor-export")
 	if err := os.CopyFS(copied, os.DirFS(filepath.Join(f.base, "harbor"))); err != nil {
 		t.Fatalf("copy: %v", err)
 	}
+	release()
 	copyStore, err := oxigraph.NewEmbeddedStore(copied, provLogger{})
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)
@@ -143,6 +152,14 @@ func TestEmbeddedPerAccountStores_MigrationRunsOnceOnARealStore(t *testing.T) {
 				Subject: "urn:migration:1", Predicate: "https://schema.org/name", Object: `"v1"`,
 			}})
 		}})
+	// An older store: a brand-new empty one is stamped without migrating.
+	dir := filepath.Join(f.base, "harbor")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, accountMarkerFile), []byte(accountMarkerContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	harbor, err := f.ForAccount(context.Background(), "harbor")
 	if err != nil {
 		t.Fatal(err)
@@ -150,9 +167,11 @@ func TestEmbeddedPerAccountStores_MigrationRunsOnceOnARealStore(t *testing.T) {
 	if got := countTriples(t, harbor); got != "1" {
 		t.Errorf("after the migration the store counts %s triples, want 1", got)
 	}
-	if err := f.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Fatal(err)
 	}
+	release()
 	if got := countTriples(t, harbor); got != "1" {
 		t.Errorf("after a reopen the store counts %s triples, want 1 (no second run)", got)
 	}

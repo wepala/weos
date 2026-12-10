@@ -35,6 +35,24 @@ type lifecycleStore struct {
 	triples  *atomic.Int32 // shared across reopens of one account: the "disk"
 	hold     chan struct{} // when set, Query waits on it (a long read)
 	entered  chan struct{} // when set, Query signals it on entry
+	// closeHold, when set, makes Close wait on it (a slow flush), after
+	// signaling closeEntered when that is set too.
+	closeHold    chan struct{}
+	closeEntered chan struct{}
+	// closeErr, when set, makes Close fail and keep the directory lock, as a
+	// RocksDB close that could not flush may.
+	closeErr error
+	// closeErrInactive, with closeErr, makes the failed Close drop the
+	// store's handle (it no longer serves) while the lock stays held.
+	closeErrInactive bool
+}
+
+func (s *lifecycleStore) IsEmpty(_ context.Context) (bool, error) {
+	if err := s.use(); err != nil {
+		return false, err
+	}
+	defer s.done()
+	return s.triples.Load() == 0, nil
 }
 
 func (s *lifecycleStore) Active() bool {
@@ -89,8 +107,20 @@ func (s *lifecycleStore) Query(_ context.Context, _ string) (repositories.KGQuer
 }
 
 func (s *lifecycleStore) Close() error {
+	if s.closeEntered != nil {
+		s.closeEntered <- struct{}{}
+	}
+	if s.closeHold != nil {
+		<-s.closeHold
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closeErr != nil {
+		if s.closeErrInactive {
+			s.closed = true
+		}
+		return s.closeErr
+	}
 	if s.inFlight.Load() > 0 {
 		s.opener.violation(fmt.Sprintf("Close of %s with %d operations in flight", s.id, s.inFlight.Load()))
 	}
@@ -111,6 +141,23 @@ type fakeOpener struct {
 	violations []string
 	// configure, when set, is applied to each store as it opens.
 	configure func(*lifecycleStore)
+	// beforeOpen, when set, runs before each open takes the directory lock
+	// (a slow RocksDB open).
+	beforeOpen func(id string)
+}
+
+// seed gives an account directory with no marker n triples on "disk": a
+// store from before markers existed that holds data.
+func (o *fakeOpener) seed(t *testing.T, f *perAccountStores, id string, n int32) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(f.base, id), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	disk := &atomic.Int32{}
+	disk.Store(n)
+	o.disks[id] = disk
 }
 
 func newFakeOpener() *fakeOpener {
@@ -126,6 +173,9 @@ func (o *fakeOpener) open(dir string, _ entities.Logger) (repositories.Knowledge
 		return nil, err
 	}
 	id := filepath.Base(dir)
+	if o.beforeOpen != nil {
+		o.beforeOpen(id)
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if _, locked := o.live[id]; locked {
@@ -431,9 +481,11 @@ func TestPerAccountStores_OlderStoreRunsItsMigrationsOnceAndRecordsTheVersion(t 
 		t.Errorf("marker = %q, want version 3 recorded", got)
 	}
 	// Close and reopen: the store is current now, so nothing runs again.
-	if err := f.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Fatal(err)
 	}
+	release()
 	addOne(t, f, "harbor")
 	if got := log.runs(); got != "v2,v3" {
 		t.Errorf("migrations run after a reopen = %q, want still v2,v3 (once only)", got)
@@ -472,6 +524,8 @@ func TestPerAccountStores_FailedMigrationLeavesTheVersionAndServesNothing(t *tes
 	var log migrationLog
 	boom := errors.New("boom")
 	f, o := newLifecycleStores(t, 0, log.migration(1, nil), log.migration(2, boom))
+	// A store from before versions existed; a brand-new one would only be stamped.
+	writeMarker(t, f, "harbor", accountMarkerContent)
 
 	_, err := f.ForAccount(context.Background(), "harbor")
 	if !errors.Is(err, boom) {
@@ -547,7 +601,8 @@ func TestPerAccountStores_CloseAccountReleasesOneIdleStore(t *testing.T) {
 	harbor := addOne(t, f, "harbor")
 	addOne(t, f, "cedar")
 
-	if err := f.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Fatalf("CloseAccount: %v", err)
 	}
 	if o.isLive("harbor") {
@@ -561,7 +616,8 @@ func TestPerAccountStores_CloseAccountReleasesOneIdleStore(t *testing.T) {
 	if err := os.CopyFS(copied, os.DirFS(filepath.Join(f.base, "harbor"))); err != nil {
 		t.Fatalf("copy the closed store's directory: %v", err)
 	}
-	// The next use reopens it.
+	// Once the hold is released, the next use reopens it.
+	release()
 	if err := harbor.AddTriples(context.Background(), []repositories.Triple{{Subject: "urn:x:after"}}); err != nil {
 		t.Fatalf("use after CloseAccount should reopen the store, got %v", err)
 	}
@@ -584,7 +640,7 @@ func TestPerAccountStores_CloseAccountRefusesALeasedStore(t *testing.T) {
 	}()
 	<-entered
 
-	if err := f.CloseAccount(context.Background(), "harbor"); !errors.Is(err, repositories.ErrAccountStoreInUse) {
+	if _, err := f.CloseAccount(context.Background(), "harbor"); !errors.Is(err, repositories.ErrAccountStoreInUse) {
 		t.Errorf("CloseAccount on a leased store = %v, want ErrAccountStoreInUse", err)
 	}
 	if !o.isLive("harbor") {
@@ -594,18 +650,24 @@ func TestPerAccountStores_CloseAccountRefusesALeasedStore(t *testing.T) {
 	if qerr := <-errs; qerr != nil {
 		t.Fatalf("leased read: %v", qerr)
 	}
-	if err := f.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Errorf("CloseAccount once the lease is released = %v, want nil", err)
+	} else {
+		release()
 	}
 	o.assertClean(t)
 }
 
 func TestPerAccountStores_CloseAccountOfAStoreNotOpenIsNil(t *testing.T) {
 	f, _ := newLifecycleStores(t, 0)
-	if err := f.CloseAccount(context.Background(), "never-opened"); err != nil {
+	release, err := f.CloseAccount(context.Background(), "never-opened")
+	if err != nil {
 		t.Errorf("CloseAccount of a store that is not open = %v, want nil", err)
+	} else {
+		release()
 	}
-	if err := f.CloseAccount(context.Background(), "../escape"); err == nil {
+	if _, err := f.CloseAccount(context.Background(), "../escape"); err == nil {
 		t.Error("CloseAccount accepted an unsafe account id")
 	}
 }
@@ -617,8 +679,11 @@ func TestStores_CloseAccountIsAnOptionalCapability(t *testing.T) {
 	if !ok {
 		t.Fatal("single-tenant stores should implement AccountStoreCloser too")
 	}
-	if err := closer.CloseAccount(context.Background(), "harbor"); err != nil {
+	release, err := closer.CloseAccount(context.Background(), "harbor")
+	if err != nil {
 		t.Errorf("single-tenant CloseAccount = %v, want nil: there is no per-account store to close", err)
+	} else {
+		release()
 	}
 }
 

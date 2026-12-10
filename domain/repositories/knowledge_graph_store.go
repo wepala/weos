@@ -178,9 +178,10 @@ func (s singleStores) Close() error {
 }
 
 // CloseAccount is a no-op: a single-tenant graph has no store of its own per
-// account, so there is nothing to close for one account. See AccountStoreCloser.
-func (s singleStores) CloseAccount(_ context.Context, _ string) error {
-	return nil
+// account, so there is nothing to close or hold for one account, and release
+// does nothing. See AccountStoreCloser.
+func (s singleStores) CloseAccount(_ context.Context, _ string) (func(), error) {
+	return func() {}, nil
 }
 
 // KnowledgeGraphStore is the storage-agnostic interface used by the optional
