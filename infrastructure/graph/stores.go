@@ -350,7 +350,10 @@ func (f *perAccountStores) ForAccount(
 	if err != nil {
 		return nil, err
 	}
-	e.leases.Add(-1)
+	// Drop it the way an operation does, so the cap runs again: two
+	// ForAccount calls racing each other's temporary lease must not leave
+	// idle stores over the cap with nothing left to close them.
+	f.releaseLease(e)
 	return &accountHandle{f: f, id: accountID, generation: snap.generation, drop: snap.drop}, nil
 }
 
@@ -420,8 +423,14 @@ func (f *perAccountStores) lease(
 	f.mu.Unlock()
 
 	st, err := f.openAndPrepare(ctx, accountID)
-	if err != nil && priorCloseErr != nil {
-		err = fmt.Errorf("%w (an earlier close of this store failed: %v)", err, priorCloseErr)
+	if err != nil {
+		if priorCloseErr != nil {
+			err = fmt.Errorf("%w (an earlier close of this store failed: %v)", err, priorCloseErr)
+		}
+		// Mark it as an open failure, so a caller that reaches it through a
+		// handle — a reopen after the cap or a CloseAccount closed the store —
+		// can tell it apart and keep its detail (paths) server-side.
+		err = fmt.Errorf("%w: %w", repositories.ErrAccountStoreOpen, err)
 	}
 
 	f.mu.Lock()
@@ -638,17 +647,24 @@ func (f *perAccountStores) acquire(
 	}
 	var once sync.Once
 	return e.store, func() {
-		once.Do(func() {
-			e.leases.Add(-1)
-			if f.maxOpen <= 0 {
-				return
-			}
-			f.mu.Lock()
-			victims := f.evictLocked()
-			f.mu.Unlock()
-			f.closeEvicted(victims)
-		})
+		once.Do(func() { f.releaseLease(e) })
 	}, nil
+}
+
+// releaseLease drops one lease on e and, with a cap, closes the idle stores
+// that are over it. Every lease that lease hands out is dropped here — the
+// temporary one ForAccount takes as much as an operation's — because a lease
+// dropped without this check can leave idle stores over the cap that no later
+// call notices. With no cap it takes no lock.
+func (f *perAccountStores) releaseLease(e *accountEntry) {
+	e.leases.Add(-1)
+	if f.maxOpen <= 0 {
+		return
+	}
+	f.mu.Lock()
+	victims := f.evictLocked()
+	f.mu.Unlock()
+	f.closeEvicted(victims)
 }
 
 // evictLocked picks the least recently used stores with no lease until no more

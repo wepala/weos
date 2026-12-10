@@ -16,6 +16,12 @@ var ErrAccountStoreInUse = errors.New("knowledge graph: account store is in use"
 // retried once the holder releases it.
 var ErrAccountStoreHeld = errors.New("knowledge graph: account store is held closed")
 
+// ErrAccountStoreOpen wraps a failure to open or migrate an account's store,
+// whether on ForAccount or when a handle reopens a store the cap or a
+// CloseAccount closed. The wrapped detail can name filesystem paths, so a
+// caller that serves a remote client logs it and returns a generic error.
+var ErrAccountStoreOpen = errors.New("knowledge graph: account store could not be opened")
+
 // AccountStoreCloser is the optional capability of a KnowledgeGraphStores to
 // close ONE account's store on demand and keep it closed, so its directory is
 // consistent on disk and can be copied (an export) or removed. A RocksDB

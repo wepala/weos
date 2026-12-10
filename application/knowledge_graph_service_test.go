@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -963,5 +964,29 @@ func TestKGService_FilterPassesNonGatedTermsThrough(t *testing.T) {
 				t.Errorf("ontology IRI %q must not be sent to the permission filter", id)
 			}
 		}
+	}
+}
+
+// A store that fails to reopen part-way through a request (a per-account
+// handle whose store the cap closed) is reported as ErrKGStoreUnavailable,
+// the same as an open that fails up front, so its path never reaches a remote
+// caller. Any other store error passes through unchanged (Copilot on PR #594).
+func TestKGService_StoreReopenFailureIsSanitized(t *testing.T) {
+	t.Parallel()
+	reopen := fmt.Errorf("%w: open /var/lib/weos/accounts/acct-1: lock held",
+		repositories.ErrAccountStoreOpen)
+	svc := newKGSvc(&queryRecordingStore{active: true, err: reopen})
+	_, err := svc.Query(context.Background(), "ASK {}")
+	if !errors.Is(err, ErrKGStoreUnavailable) {
+		t.Fatalf("Query with a failed reopen: got %v, want ErrKGStoreUnavailable", err)
+	}
+	if strings.Contains(err.Error(), "/var/lib") {
+		t.Errorf("the sanitized error leaks the store path: %v", err)
+	}
+
+	other := errors.New("sparql: syntax error")
+	svc = newKGSvc(&queryRecordingStore{active: true, err: other})
+	if _, err := svc.Query(context.Background(), "ASK {}"); !errors.Is(err, other) {
+		t.Errorf("Query with an ordinary store error: got %v, want it unchanged", err)
 	}
 }

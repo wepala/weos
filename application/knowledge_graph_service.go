@@ -187,7 +187,61 @@ func (s *knowledgeGraphService) storeFor(ctx context.Context) (repositories.Know
 	if store == nil || !store.Active() {
 		return nil, ErrKGUnavailable
 	}
-	return store, nil
+	// A per-account handle can reopen its store on any operation, after the
+	// cap or a CloseAccount closed it. Keep that open failure server-side too.
+	return &openErrSanitizingStore{KnowledgeGraphStore: store, logger: s.logger, accountID: accountID}, nil
+}
+
+// openErrSanitizingStore gives a store open that fails part-way through a
+// request the same treatment storeFor gives one that fails up front: the
+// detail (which may name filesystem paths) is logged, and the caller gets
+// ErrKGStoreUnavailable. Every other error passes through unchanged.
+type openErrSanitizingStore struct {
+	repositories.KnowledgeGraphStore
+	logger    entities.Logger
+	accountID string
+}
+
+func (s *openErrSanitizingStore) sanitize(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(err, repositories.ErrAccountStoreOpen) {
+		return err
+	}
+	s.logger.Error(ctx, "kg account store reopen failed", "accountID", s.accountID, "error", err)
+	return ErrKGStoreUnavailable
+}
+
+func (s *openErrSanitizingStore) AddTriples(ctx context.Context, triples []repositories.Triple) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.AddTriples(ctx, triples))
+}
+
+func (s *openErrSanitizingStore) RemoveTriples(ctx context.Context, triples []repositories.Triple) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.RemoveTriples(ctx, triples))
+}
+
+func (s *openErrSanitizingStore) RemoveSubject(ctx context.Context, subject string) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.RemoveSubject(ctx, subject))
+}
+
+func (s *openErrSanitizingStore) Query(ctx context.Context, sparql string) (repositories.KGQueryResult, error) {
+	res, err := s.KnowledgeGraphStore.Query(ctx, sparql)
+	return res, s.sanitize(ctx, err)
+}
+
+func (s *openErrSanitizingStore) Update(ctx context.Context, sparql string) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.Update(ctx, sparql))
+}
+
+func (s *openErrSanitizingStore) LoadOntology(ctx context.Context, format string, body []byte) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.LoadOntology(ctx, format, body))
+}
+
+func (s *openErrSanitizingStore) Clear(ctx context.Context) error {
+	return s.sanitize(ctx, s.KnowledgeGraphStore.Clear(ctx))
+}
+
+func (s *openErrSanitizingStore) IsEmpty(ctx context.Context) (bool, error) {
+	empty, err := s.KnowledgeGraphStore.IsEmpty(ctx)
+	return empty, s.sanitize(ctx, err)
 }
 
 // resolveAccountID returns the account id storeFor should route to. Single-tenant

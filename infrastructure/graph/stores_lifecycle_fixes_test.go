@@ -13,6 +13,7 @@ import (
 
 	"go.uber.org/fx/fxtest"
 
+	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 )
@@ -608,7 +609,14 @@ func TestPerAccountStores_CloseAccountWaitsForAnOpenInProgress(t *testing.T) {
 	if err := <-opened; err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := <-closed; err != nil {
+	// The open wakes CloseAccount before ForAccount drops its temporary
+	// lease, so the close may legitimately find the store in use. The opener
+	// has finished now, so one retry must close and hold it.
+	err := <-closed
+	if errors.Is(err, repositories.ErrAccountStoreInUse) {
+		release, err = f.CloseAccount(context.Background(), "harbor")
+	}
+	if err != nil {
 		t.Fatalf("CloseAccount after the open: %v", err)
 	}
 	if o.isLive("harbor") {
@@ -664,5 +672,76 @@ func TestPerAccountStores_HoldsUnderConcurrentLoad(t *testing.T) {
 	users.Wait()
 	close(stop)
 	wg.Wait()
+	o.assertClean(t)
+}
+
+// ForAccount's temporary lease is dropped the way an operation's is, so the
+// cap runs again when it goes: a store ForAccount opened while every other
+// store was busy is closed as soon as the call returns, instead of staying
+// open over the cap with no later call to notice it (Copilot on PR #594).
+func TestPerAccountStores_ForAccountReleaseEnforcesTheCap(t *testing.T) {
+	f, o := newLifecycleStoresWith(t, nil, perAccountOptions{maxOpen: 1})
+	hold := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	o.configure = func(s *lifecycleStore) {
+		if s.id == "harbor" {
+			s.hold, s.entered = hold, entered
+		}
+	}
+	harbor, err := f.ForAccount(context.Background(), "harbor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 1)
+	go func() {
+		_, qerr := harbor.Query(context.Background(), "SELECT * WHERE { ?s ?p ?o }")
+		errs <- qerr
+	}()
+	<-entered // harbor is leased by an in-flight read
+
+	// Opening cedar puts two stores over a cap of 1. harbor is leased, so
+	// cedar — idle once ForAccount drops its lease — is the one to close.
+	if _, err := f.ForAccount(context.Background(), "cedar"); err != nil {
+		t.Fatalf("ForAccount(cedar): %v", err)
+	}
+	if o.isLive("cedar") {
+		t.Error("cedar stayed open over the cap after ForAccount dropped its lease")
+	}
+	if got := o.liveCount(); got != 1 {
+		t.Errorf("open stores after ForAccount returned = %d, want the cap of 1", got)
+	}
+
+	close(hold)
+	if qerr := <-errs; qerr != nil {
+		t.Fatalf("the leased read failed: %v", qerr)
+	}
+	o.assertClean(t)
+}
+
+// A store that fails to open is reported as ErrAccountStoreOpen, both on
+// ForAccount and when a handle reopens a store the cap closed, so a caller
+// can keep the detail server-side (Copilot on PR #594).
+func TestPerAccountStores_OpenFailureIsErrAccountStoreOpen(t *testing.T) {
+	f, o := newLifecycleStoresWith(t, nil, perAccountOptions{maxOpen: 1})
+	cedar := addOne(t, f, "cedar")
+	addOne(t, f, "harbor") // the cap closes cedar
+	if o.isLive("cedar") {
+		t.Fatal("precondition: the cap of 1 should have closed cedar")
+	}
+
+	boom := errors.New("fake: open /secret/path/cedar failed")
+	f.openStore = func(dir string, l entities.Logger) (repositories.KnowledgeGraphStore, error) {
+		if filepath.Base(dir) == "cedar" {
+			return nil, boom
+		}
+		return o.open(dir, l)
+	}
+	err := cedar.AddTriples(context.Background(), []repositories.Triple{{Subject: "urn:x:again"}})
+	if !errors.Is(err, repositories.ErrAccountStoreOpen) || !errors.Is(err, boom) {
+		t.Errorf("reopen through a handle = %v, want ErrAccountStoreOpen wrapping the open error", err)
+	}
+	if _, err := f.ForAccount(context.Background(), "cedar"); !errors.Is(err, repositories.ErrAccountStoreOpen) {
+		t.Errorf("ForAccount = %v, want ErrAccountStoreOpen", err)
+	}
 	o.assertClean(t)
 }
