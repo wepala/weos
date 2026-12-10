@@ -499,3 +499,37 @@ func TestLoadFromEnvironment_ConsolidationExtractionTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadFromEnvironment_OxigraphAccountStoreMaxOpen(t *testing.T) {
+	cases := []struct {
+		env     string
+		want    int
+		ignored string // the value recorded so boot can warn that it did not take
+	}{
+		{"", 0, ""},                     // unset: unbounded, today's behavior
+		{"8", 8, ""},                    // a cap
+		{" 8 ", 8, ""},                  // surrounding spaces are fine
+		{"0", 0, ""},                    // explicit unbounded
+		{"-3", 0, "-3"},                 // negative: ignored, and recorded
+		{"several", 0, "several"},       // not a number: ignored, and recorded
+		{"1_000", 0, "1_000"},           // a Go literal is not a number here
+		{"100 stores", 0, "100 stores"}, // a unit is not a number either
+	}
+	for _, c := range cases {
+		t.Run(c.env, func(t *testing.T) {
+			if c.env != "" {
+				t.Setenv("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN", c.env)
+			}
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if cfg.Oxigraph.AccountStoreMaxOpen != c.want {
+				t.Errorf("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN=%q -> AccountStoreMaxOpen %d, want %d",
+					c.env, cfg.Oxigraph.AccountStoreMaxOpen, c.want)
+			}
+			if cfg.Oxigraph.AccountStoreMaxOpenIgnored != c.ignored {
+				t.Errorf("OXIGRAPH_ACCOUNT_STORE_MAX_OPEN=%q -> AccountStoreMaxOpenIgnored %q, want %q",
+					c.env, cfg.Oxigraph.AccountStoreMaxOpenIgnored, c.ignored)
+			}
+		})
+	}
+}

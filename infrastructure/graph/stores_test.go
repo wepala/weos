@@ -16,11 +16,18 @@ import (
 
 func newTestPerAccountStores(t *testing.T) *perAccountStores {
 	t.Helper()
-	return &perAccountStores{
-		base:   t.TempDir(),
-		logger: provLogger{},
-		open:   map[string]repositories.KnowledgeGraphStore{},
+	f, err := buildPerAccountStores(t.TempDir(), provLogger{}, perAccountOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	return f
+}
+
+// adopt puts store in f as the open store of accountID, as ForAccount would.
+func adopt(f *perAccountStores, accountID string, store repositories.KnowledgeGraphStore) {
+	e := &accountEntry{id: accountID, store: store}
+	e.elem = f.lru.PushFront(e)
+	f.open[accountID] = e
 }
 
 func TestIsSafeAccountID(t *testing.T) {
@@ -115,10 +122,9 @@ func TestPerAccountStores_TruncateRemovesOnlyMarkedAccountDirs(t *testing.T) {
 }
 
 func TestPerAccountStores_TruncateMissingBaseIsNil(t *testing.T) {
-	f := &perAccountStores{
-		base:   filepath.Join(t.TempDir(), "does-not-exist"),
-		logger: provLogger{},
-		open:   map[string]repositories.KnowledgeGraphStore{},
+	f, err := buildPerAccountStores(filepath.Join(t.TempDir(), "does-not-exist"), provLogger{}, perAccountOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := f.Truncate(context.Background()); err != nil {
 		t.Fatalf("Truncate on missing base should be nil, got %v", err)
@@ -199,7 +205,7 @@ func TestPerAccountStores_DropAccountClosesAndRemovesOnlyThatAccount(t *testing.
 		}
 	}
 	open := &closableStore{}
-	f.open["harbor"] = open
+	adopt(f, "harbor", open)
 
 	if err := f.DropAccount(context.Background(), "harbor", []string{"urn:project:1"}); err != nil {
 		t.Fatalf("DropAccount: %v", err)

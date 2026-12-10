@@ -177,6 +177,13 @@ func (s singleStores) Close() error {
 	return nil
 }
 
+// CloseAccount is a no-op: a single-tenant graph has no store of its own per
+// account, so there is nothing to close or hold for one account, and release
+// does nothing. See AccountStoreCloser.
+func (s singleStores) CloseAccount(_ context.Context, _ string) (func(), error) {
+	return func() {}, nil
+}
+
 // KnowledgeGraphStore is the storage-agnostic interface used by the optional
 // knowledge-graph projection and the `knowledge-graph` MCP tool group. The
 // active implementation is Oxigraph over HTTP, but the interface intentionally
