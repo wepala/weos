@@ -51,8 +51,8 @@ import (
 
 // InstanceAccountID is the owner of a record that belongs to the instance and
 // to no person: instance configuration, and the reference data a preset seeds.
-// It is not a KSUID, so it can never collide with a real account id.
-const InstanceAccountID = "instance"
+// It is entities.InstanceAccountID, named here for the callers of the fence.
+const InstanceAccountID = entities.InstanceAccountID
 
 // AccountScopeInstance, as PresetResourceType.AccountScope, declares a type
 // instance-scoped: its records are the instance's own. The empty value is the
