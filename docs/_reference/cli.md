@@ -446,6 +446,12 @@ operator runs this command, or the binary that embeds core runs the same adoptio
   to a person's account.
 - `--limit <n>` stops after `n` assignments. The next run finishes the rest, and a run that finds
   nothing prints `nothing left to adopt` and writes nothing.
+- A record whose assignment was stored while one of its projection rows did not take the owner is
+  listed as failed. The next run finds it by its account, not by its record (which now has the
+  owner), and writes the record over the ownerless rows with no second event. This covers the
+  adopted account's records and the instance's own. The run prints
+  `finished <n> of <m> record(s) whose projection rows had no owner`, and the preview counts them.
+  `--limit` does not count these fills.
 
 **How long it takes, and how to size `--limit`.** Each record costs one event, one read-back and
 one synchronous projection. Measured on a development laptop: 20,000 records in 11 seconds on SQLite

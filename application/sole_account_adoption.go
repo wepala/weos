@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
 )
 
 // The sole-account adoption (`weos maintenance assign-owner --sole-account`).
@@ -38,6 +39,14 @@ import (
 // history joins (AdoptSoleAccountCommand.AccountID). A record of an
 // instance-scoped type is the instance's own, on any instance, and is given to
 // InstanceAccountID rather than to a person's account.
+//
+// An assignment stores its event, then writes the record and the projection
+// rows, and the rows can fail after the record took the owner. Such a record
+// is no longer ownerless by its record, so the selection above never finds it
+// again. Each run therefore also finishes the records of the adopted account
+// and of the instance whose projection rows have no owner: it writes the
+// record over those rows, guarded as AssignOwner's fill is, and records no
+// second event (repositories.ProjectionGapFinder).
 
 var (
 	// ErrSoleAccountAmbiguous refuses an adoption on an instance that holds
@@ -89,6 +98,13 @@ type AdoptSoleAccountReport struct {
 	// AssignedToInstance is how many of those were records of an
 	// instance-scoped type, given to the instance rather than to a person.
 	AssignedToInstance int
+	// ToFill is how many resources, when the run started, had a record that
+	// names the adopted account or the instance while a projection row of
+	// theirs had none: an earlier assignment whose row write failed.
+	ToFill int
+	// Filled is how many of those this run finished, writing the record over
+	// the ownerless rows with no new event.
+	Filled int
 	// Skipped is how many gained an account while the run was under way.
 	Skipped int
 	// Left is how many resources still name no account after the run.
@@ -129,16 +145,18 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 
 	var refusal error
 	switch {
-	case report.Ownerless == 0 && cmd.AccountID == "":
-		// Nothing names no account, so there is nothing to refuse: a shared
-		// instance with many accounts starts clean on every boot.
 	case cmd.AccountID != "":
 		if !containsString(accounts, cmd.AccountID) {
 			return report, fmt.Errorf("%w: %s", ErrSoleAccountUnknown, cmd.AccountID)
 		}
 		report.AccountID = cmd.AccountID
 	case len(accounts) == 1:
+		// Named even when nothing is ownerless: the account's records may
+		// still have projection rows an earlier run did not reach.
 		report.AccountID = accounts[0]
+	case report.Ownerless == 0:
+		// Nothing names no account, so there is nothing to refuse: a shared
+		// instance with many accounts starts clean on every boot.
 	case len(accounts) == 0:
 		report.Refused = true
 		report.Reason = "the instance holds no account yet, so there is no account to give its records to"
@@ -148,7 +166,12 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 			"name the account the old history joins with --account", len(accounts))
 		refusal = ErrSoleAccountAmbiguous
 	}
-	if report.Ownerless == 0 || cmd.DryRun {
+	gaps, err := s.projectionGaps(ctx, report.AccountID)
+	if err != nil {
+		return report, err
+	}
+	report.ToFill = len(gaps)
+	if (report.Ownerless == 0 && report.ToFill == 0) || cmd.DryRun {
 		return s.finishAdoption(ctx, report, started, refusal)
 	}
 	if s.eventStore == nil || s.dispatcher == nil {
@@ -158,9 +181,15 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		return report, fmt.Errorf("adopt into the sole account: the resource repository %T cannot read the owner "+
 			"of its projection rows, so an assignment could not be checked", s.repo)
 	}
-	ownerless, err := s.fenceReader.FindOwnerless(ctx, 0)
-	if err != nil {
-		return report, fmt.Errorf("adopt into the sole account: %w", err)
+	if report.ToFill > 0 && s.projFiller == nil {
+		return report, fmt.Errorf("adopt into the sole account: the resource repository %T cannot fill the owner "+
+			"of its projection rows", s.repo)
+	}
+	var ownerless []repositories.OwnerlessResource
+	if report.Ownerless > 0 {
+		if ownerless, err = s.fenceReader.FindOwnerless(ctx, 0); err != nil {
+			return report, fmt.Errorf("adopt into the sole account: %w", err)
+		}
 	}
 	everyone := func(*entities.Resource) bool { return true }
 	every := s.adoptionProgressEvery
@@ -168,6 +197,21 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		every = adoptionProgressInterval
 	}
 	failuresInARow := 0
+	// failed reports one resource whose assignment or fill returned an error
+	// and says whether the run must stop: one such resource does not stop the
+	// rest, a store that fails every write does.
+	failed := func(r repositories.OwnerlessResource, err error) error {
+		report.Failed = append(report.Failed, AssignOwnerSkip{ID: r.ID, TypeSlug: r.TypeSlug, Reason: err.Error()})
+		s.logger.Error(ctx, "the sole-account adoption could not finish a resource and went on to the next",
+			"id", r.ID, "type", r.TypeSlug, "error", err)
+		failuresInARow++
+		if failuresInARow < adoptionMaxConsecutiveFailures {
+			return nil
+		}
+		s.logger.Error(ctx, "the sole-account adoption stopped: too many resources in a row failed",
+			"failures", failuresInARow, "last", r.ID)
+		return fmt.Errorf("%w (%d, the last on %s): %w", ErrAdoptionStopped, failuresInARow, r.ID, err)
+	}
 	for _, r := range ownerless {
 		if err := ctx.Err(); err != nil {
 			return s.finishAdoption(ctx, report, started, err)
@@ -189,16 +233,11 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 				return s.finishAdoption(ctx, report, started, ctxErr)
 			}
 			// One resource that cannot be assigned does not stop the rest: it
-			// is reported, and the next run tries it again.
-			report.Failed = append(report.Failed, AssignOwnerSkip{ID: r.ID, TypeSlug: r.TypeSlug, Reason: err.Error()})
-			s.logger.Error(ctx, "the sole-account adoption could not assign a resource and went on to the next",
-				"id", r.ID, "type", r.TypeSlug, "error", err)
-			failuresInARow++
-			if failuresInARow >= adoptionMaxConsecutiveFailures {
-				s.logger.Error(ctx, "the sole-account adoption stopped: too many assignments in a row failed",
-					"failures", failuresInARow, "last", r.ID)
-				return s.finishAdoption(ctx, report, started, fmt.Errorf(
-					"%w (%d, the last on %s): %w", ErrAdoptionStopped, failuresInARow, r.ID, err))
+			// is reported, and the next run tries it again — by its record
+			// when the event did not land, by the fill below when the event
+			// and the record did and a projection row did not.
+			if stop := failed(r, err); stop != nil {
+				return s.finishAdoption(ctx, report, started, stop)
 			}
 			continue
 		}
@@ -226,7 +265,65 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 			})
 		}
 	}
+	for _, g := range gaps {
+		if err := ctx.Err(); err != nil {
+			return s.finishAdoption(ctx, report, started, err)
+		}
+		target := g.RecordAccountID
+		outcome, note, err := s.fillWhere(ctx, AssignOwnerResource{ID: g.ID, TypeSlug: g.TypeSlug}, target, everyone)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return s.finishAdoption(ctx, report, started, ctxErr)
+			}
+			if stop := failed(g, err); stop != nil {
+				return s.finishAdoption(ctx, report, started, stop)
+			}
+			continue
+		}
+		failuresInARow = 0
+		switch outcome {
+		case assignedOwner:
+			report.Filled++
+		case gainedOwner:
+			report.Skipped++
+		case readModelBehind:
+			report.NeedsReproject = append(report.NeedsReproject,
+				AssignOwnerSkip{ID: g.ID, TypeSlug: g.TypeSlug, Reason: note.reason})
+		case rowOwnedElsewhere:
+			report.ForeignRows = append(report.ForeignRows, AssignOwnerForeignRow{
+				ID: g.ID, TypeSlug: g.TypeSlug, Table: note.row.Table, RowAccountID: note.row.AccountID,
+				RecordAccountID: target, Reason: note.reason,
+			})
+		}
+	}
 	return s.finishAdoption(ctx, report, started, refusal)
+}
+
+// projectionGaps lists the records of account (when the run adopts into one)
+// and of the instance whose projection rows have no owner. It lists none
+// from a service built with no repository that can find them.
+func (s *OwnerBackfillService) projectionGaps(
+	ctx context.Context, account string,
+) ([]repositories.OwnerlessResource, error) {
+	if s.gapFinder == nil {
+		return nil, nil
+	}
+	var gaps []repositories.OwnerlessResource
+	for _, owner := range []string{account, InstanceAccountID} {
+		if owner == "" {
+			continue
+		}
+		found, err := s.gapFinder.FindOwnedWithOwnerlessRows(ctx, owner)
+		if err != nil {
+			return nil, fmt.Errorf("adopt into the sole account: find the records of %s whose projection rows "+
+				"have no owner: %w", owner, err)
+		}
+		for i := range found {
+			found[i].RecordAccountID = owner
+		}
+		gaps = append(gaps, found...)
+	}
+	return gaps, nil
 }
 
 // finishAdoption counts what is left, arms the fence when nothing is, and
@@ -249,6 +346,7 @@ func (s *OwnerBackfillService) finishAdoption(
 		s.logger.Info(ctx, "sole-account adoption finished",
 			"account", report.AccountID, "accounts", report.Accounts, "ownerless", report.Ownerless,
 			"assigned", report.Assigned, "assignedToInstance", report.AssignedToInstance,
+			"toFill", report.ToFill, "filled", report.Filled,
 			"left", report.Left, "failed", len(report.Failed), "needsReproject", len(report.NeedsReproject),
 			"refused", report.Refused, "dryRun", report.DryRun,
 			"elapsed", report.Elapsed.String())

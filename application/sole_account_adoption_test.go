@@ -324,3 +324,75 @@ func TestAdoptSoleAccount_LogsItsProgress(t *testing.T) {
 		t.Errorf("the first progress line does not say how far the run is: %s", progress[0])
 	}
 }
+
+// Copilot 4898122390: an assignment whose event and record landed while its
+// projection row did not is reported as failed, "for the next run". The next
+// run selected by the record's account alone, so it found nothing and left
+// the row ownerless for good. It now finishes such a record from the record,
+// with no second event.
+func TestAdoptSoleAccount_TheNextRunFillsAProjectionRowTheAssignmentDidNotReach(t *testing.T) {
+	const broken = "urn:task:2"
+	h := adoptionHarness(t, nil, []string{"urn:account:owner"}, adoptionIDs...)
+	h.repo.failTypeRow[broken] = true
+	first, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Failed) != 1 || first.Failed[0].ID != broken {
+		t.Fatalf("precondition: the first run's failures = %+v, want %s", first.Failed, broken)
+	}
+	if h.repo.recordOwner(broken) != h.account || h.repo.typeRowOwner(broken) != "" {
+		t.Fatalf("precondition: want the record owned and the type row ownerless")
+	}
+	stored := h.events(t, broken)
+	delete(h.repo.failTypeRow, broken)
+
+	preview, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.ToFill != 1 || preview.Filled != 0 || h.repo.typeRowOwner(broken) != "" {
+		t.Fatalf("the preview's report = %+v, want 1 row to fill and nothing written", preview)
+	}
+
+	second, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ToFill != 1 || second.Filled != 1 || second.Assigned != 0 || len(second.Failed) != 0 {
+		t.Fatalf("the next run's report = %+v, want the one row filled and nothing assigned", second)
+	}
+	if got := h.repo.typeRowOwner(broken); got != h.account {
+		t.Fatalf("the type row's owner after the next run = %q, want %q", got, h.account)
+	}
+	if after := h.events(t, broken); after != stored {
+		t.Fatalf("the fill appended %d event(s); the assignment was already stored", after-stored)
+	}
+
+	third, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if err != nil || third.ToFill != 0 || third.Filled != 0 {
+		t.Fatalf("a third run's report = %+v (err %v), want nothing to fill", third, err)
+	}
+}
+
+// The instance's own records are finished the same way, on an instance whose
+// people's records the run refuses to adopt.
+func TestAdoptSoleAccount_FillsTheInstancesOwnRecordsEvenWhenPeoplesAreRefused(t *testing.T) {
+	const broken = "urn:task:1"
+	h := adoptionHarness(t, map[string]bool{"task": true}, []string{"urn:account:owner", "urn:account:other"}, adoptionIDs...)
+	h.repo.failTypeRow[broken] = true
+	// Two accounts: the run refuses people's records, and still gives the
+	// instance its own.
+	if _, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{}); !errors.Is(err, ErrSoleAccountAmbiguous) {
+		t.Fatalf("the first run: err = %v, want ErrSoleAccountAmbiguous", err)
+	}
+	delete(h.repo.failTypeRow, broken)
+	report, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Filled != 1 || h.repo.typeRowOwner(broken) != InstanceAccountID {
+		t.Fatalf("report = %+v, type row owner %q; want the instance's record filled",
+			report, h.repo.typeRowOwner(broken))
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
@@ -133,6 +134,71 @@ func (r *ResourceRepository) FillOwnerlessProjectionRows(
 	return written, nil
 }
 
+// ownerColumns are the columns a gap query reads for each resource it lists.
+const ownerColumns = "resources.id AS id, resources.type_slug AS type_slug, " +
+	"resources.created_at AS created_at, resources.account_id AS record_account_id"
+
+// ownerlessRowsIn lists the typeSlug resources selected by owned (a
+// predicate over the resources table, with args) that hold a row in table
+// with no owner, in id order.
+func (r *ResourceRepository) ownerlessRowsIn(
+	ctx context.Context, table, typeSlug, owned string, args ...any,
+) ([]repositories.OwnerlessResource, error) {
+	var found []repositories.OwnerlessResource
+	err := r.db.WithContext(ctx).Table(table).
+		Select(ownerColumns).
+		Joins(fmt.Sprintf("JOIN resources ON %s.id = resources.id", table)).
+		Where(owned, args...).
+		Where("resources.type_slug = ?", typeSlug).
+		Where(fmt.Sprintf("(%s.account_id = '' OR %s.account_id IS NULL)", table, table)).
+		Order("resources.id").
+		Scan(&found).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the owners in %s: %w", table, err)
+	}
+	return found, nil
+}
+
+// FindOwnedWithOwnerlessRows lists the live resources whose record names
+// accountID while one of their projection rows exists with no owner,
+// whoever created them, in type and then id order, each once.
+func (r *ResourceRepository) FindOwnedWithOwnerlessRows(
+	ctx context.Context, accountID string,
+) ([]repositories.OwnerlessResource, error) {
+	const owned = "resources.account_id = ? AND resources.deleted_at IS NULL"
+	var slugs []string
+	if err := r.db.WithContext(ctx).Table("resources").Distinct("type_slug").
+		Where(owned, accountID).Order("type_slug").Pluck("type_slug", &slugs).Error; err != nil {
+		return nil, fmt.Errorf("list the types of the records of %s: %w", accountID, err)
+	}
+	var out []repositories.OwnerlessResource
+	for _, slug := range slugs {
+		tables, err := r.ownerProjectionTables(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		listed := map[string]bool{}
+		var ofType []repositories.OwnerlessResource
+		for _, table := range tables {
+			found, err := r.ownerlessRowsIn(ctx, table, slug, owned, accountID)
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range found {
+				if !listed[f.ID] {
+					listed[f.ID] = true
+					ofType = append(ofType, f)
+				}
+			}
+		}
+		sort.Slice(ofType, func(i, j int) bool { return ofType[i].ID < ofType[j].ID })
+		out = append(out, ofType...)
+	}
+	return out, nil
+}
+
+var _ repositories.ProjectionGapFinder = (*ResourceRepository)(nil)
+
 // findOwnerlessProjectionRows lists the live resources createdBy created
 // whose canonical record has an owner while a projection row of theirs has
 // none, does not exist (wm-zm4sbz), or is owned by another account
@@ -172,32 +238,22 @@ func (r *ResourceRepository) findOwnerlessProjectionRows(
 			}
 		}
 	}
-	const columns = "resources.id AS id, resources.type_slug AS type_slug, " +
-		"resources.created_at AS created_at, resources.account_id AS record_account_id"
 	for _, slug := range slugs {
 		tables, err := r.ownerProjectionTables(ctx, slug)
 		if err != nil {
 			return nil, err
 		}
 		for _, table := range tables {
-			var found []repositories.OwnerlessResource
-			err := r.db.WithContext(ctx).Table(table).
-				Select(columns).
-				Joins(fmt.Sprintf("JOIN resources ON %s.id = resources.id", table)).
-				Where(owned, createdBy).
-				Where("resources.type_slug = ?", slug).
-				Where(fmt.Sprintf("(%s.account_id = '' OR %s.account_id IS NULL)", table, table)).
-				Order("resources.id").
-				Scan(&found).Error
+			found, err := r.ownerlessRowsIn(ctx, table, slug, owned, createdBy)
 			if err != nil {
-				return nil, fmt.Errorf("read the owners in %s: %w", table, err)
+				return nil, err
 			}
 			add(found)
 			// A row that does not exist is ownerless as far as the type's
 			// listing goes, and no join finds it.
 			var missing []repositories.OwnerlessResource
 			err = r.db.WithContext(ctx).Table("resources").
-				Select(columns).
+				Select(ownerColumns).
 				Where(owned, createdBy).
 				Where("resources.type_slug = ?", slug).
 				Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s WHERE %s.id = resources.id)", table, table)).
@@ -215,7 +271,7 @@ func (r *ResourceRepository) findOwnerlessProjectionRows(
 			// keeps the owner it holds (wm-oyoqao).
 			var foreign []repositories.OwnerlessResource
 			err = r.db.WithContext(ctx).Table(table).
-				Select(columns+fmt.Sprintf(", %s.account_id AS foreign_row_account_id", table)).
+				Select(ownerColumns+fmt.Sprintf(", %s.account_id AS foreign_row_account_id", table)).
 				Joins(fmt.Sprintf("JOIN resources ON %s.id = resources.id", table)).
 				Where(owned, createdBy).
 				Where("resources.type_slug = ?", slug).

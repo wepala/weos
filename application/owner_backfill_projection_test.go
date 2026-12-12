@@ -186,6 +186,25 @@ func (r *backfillRepo) FindOwnerlessByCreator(
 	return out, nil
 }
 
+// FindOwnedWithOwnerlessRows lists what the gorm repository lists: every live
+// resource whose record names accountID while its type row exists with no
+// owner.
+func (r *backfillRepo) FindOwnedWithOwnerlessRows(
+	_ context.Context, accountID string,
+) ([]repositories.OwnerlessResource, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []repositories.OwnerlessResource
+	for id, row := range r.rows {
+		if row.accountID == accountID && !row.typeRowMissing && row.typeRowOwner == "" {
+			out = append(out, repositories.OwnerlessResource{ID: id, TypeSlug: row.typeSlug,
+				CreatedAt: row.createdAt, RecordAccountID: row.accountID})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 func (r *backfillRepo) OwnerlessProjectionTables(_ context.Context, id, typeSlug string) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

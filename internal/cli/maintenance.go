@@ -25,6 +25,7 @@ import (
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/application/presets"
+	"github.com/wepala/weos/v3/domain/repositories"
 	gormdb "github.com/wepala/weos/v3/infrastructure/database/gorm"
 	"github.com/wepala/weos/v3/internal/config"
 
@@ -267,7 +268,8 @@ func runMaintenanceAdoptSoleAccount(cmd *cobra.Command, accountID string, dryRun
 			return err
 		}
 		defer done()
-		svc = application.NewSoleAccountPlanner(gormdb.ProvideAccountFenceReader(tx))
+		gaps, _ := gormdb.ProvideOwnerlessResourceFinder(tx).(repositories.ProjectionGapFinder)
+		svc = application.NewSoleAccountPlanner(gormdb.ProvideAccountFenceReader(tx), gaps)
 	} else {
 		started, stop, err := startOwnerBackfill(cmd.Context(), appCfg)
 		if err != nil {
@@ -329,9 +331,16 @@ func printAdoptSoleAccountReport(out io.Writer, r application.AdoptSoleAccountRe
 		if r.AssignedToInstance > 0 {
 			_, _ = fmt.Fprintf(out, "assigned %d record(s) of the instance's own to the instance\n", r.AssignedToInstance)
 		}
+		if r.ToFill > 0 {
+			_, _ = fmt.Fprintf(out, "finished %d of %d record(s) whose projection rows had no owner "+
+				"(no new event: the assignment was already stored)\n", r.Filled, r.ToFill)
+		}
 		if r.Skipped > 0 {
 			_, _ = fmt.Fprintf(out, "skipped %d that gained an account during the run\n", r.Skipped)
 		}
+	} else if r.ToFill > 0 {
+		_, _ = fmt.Fprintf(out, "%d record(s) have an account and projection rows with none; a run with --write fills them\n",
+			r.ToFill)
 	}
 	if r.Left == 0 {
 		_, _ = fmt.Fprintln(out, "nothing left to adopt")
