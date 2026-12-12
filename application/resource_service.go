@@ -503,27 +503,33 @@ func (s *resourceService) checkInstanceAccess(
 }
 
 // checkInstanceRecordAccess decides access to a record the instance owns
-// (InstanceAccountID): every caller reads it; only an owner or admin of the
-// instance's admin account (INSTANCE_ADMIN_ACCOUNT) changes it. An instance
-// that names no admin account keeps the rule it had: a record the instance
-// wrote names no creator, so any member may change it, and a rail that must
-// narrow that (mini-me's assistant route) checks its caller itself.
+// (InstanceAccountID): every caller reads it; only the instance's owner or
+// admin changes it (system context, which never reaches here, always may).
+//
+// The instance's owner or admin is an owner or admin of the instance's admin
+// account (INSTANCE_ADMIN_ACCOUNT), acting in it. An instance that names no
+// admin account has only the account a person acts in to go by, so an owner or
+// admin of that account changes it — on a single-account instance exactly its
+// owner. A plain member never does. Before finding wm-f00lq0 the record's empty
+// creator let anyone with write permission on the type change it.
 func (s *resourceService) checkInstanceRecordAccess(
 	ctx context.Context, identity *auth.Identity, action string,
 ) error {
 	if action == "read" {
 		return nil
 	}
-	admin := s.fence.InstanceAdminAccount()
-	if admin == "" {
-		return nil
-	}
-	if identity.ActiveAccountID != admin {
+	account := s.fence.InstanceAdminAccount()
+	if account == "" {
+		account = identity.ActiveAccountID
+	} else if identity.ActiveAccountID != account {
 		return entities.ErrAccessDenied
 	}
-	role, err := s.accountRepo.FindMemberRole(ctx, admin, identity.AgentID)
+	if account == "" || s.accountRepo == nil {
+		return entities.ErrAccessDenied
+	}
+	role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
 	if err != nil {
-		return fmt.Errorf("read the role of %s in the instance's admin account: %w", identity.AgentID, err)
+		return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
 	}
 	if role != "owner" && role != "admin" {
 		return entities.ErrAccessDenied

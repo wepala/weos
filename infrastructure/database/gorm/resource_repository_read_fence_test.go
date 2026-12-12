@@ -103,8 +103,8 @@ func TestReadFence_UnarmedReadsAsBeforeTheFence(t *testing.T) {
 	ctx := asAgent(t.Context(), "mara", "acct-mara")
 	scope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
 	page, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
-	if got := flatIDs(t, page, err); got != "urn:task:mara-1" {
-		t.Errorf("unarmed listing = %s, want only her own (the per-agent rule)", got)
+	if got := flatIDs(t, page, err); got != "urn:task:instance-1,urn:task:mara-1" {
+		t.Errorf("unarmed listing = %s, want her own (the per-agent rule) and the instance's", got)
 	}
 	if _, err := repo.FindByID(ctx, "urn:task:dana-1"); err != nil {
 		t.Errorf("unarmed, a read by id of another account's row = %v, want it found", err)
@@ -113,6 +113,28 @@ func TestReadFence_UnarmedReadsAsBeforeTheFence(t *testing.T) {
 		&repositories.VisibilityScope{AccountID: "acct-mara", AccountWide: true})
 	if got := flatIDs(t, page, err); got != "urn:task:dana-1,urn:task:instance-1,urn:task:jo-1,urn:task:mara-1" {
 		t.Errorf("unarmed, an account-wide scope = %s, want every row (it reads as no scope)", got)
+	}
+}
+
+// TestReadFence_UnarmedListsTheInstancesRecords pins the list half of finding
+// wm-f00lq0 before the fence arms (an instance not yet adopted): a record the
+// instance owns names no creator, and every member still lists it — beside her
+// own, and without another member's.
+func TestReadFence_UnarmedListsTheInstancesRecords(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: false})
+	ctx := asAgent(t.Context(), "dana", "acct-dana")
+	scope := &repositories.VisibilityScope{AgentID: "dana", AccountID: "acct-dana"}
+	page, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if got := flatIDs(t, page, err); got != "urn:task:dana-1,urn:task:instance-1" {
+		t.Errorf("unarmed listing = %s, want her own and the instance's", got)
+	}
+	entities, err := repo.FindAllByType(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entities.Data) != 2 {
+		t.Errorf("unarmed entity listing holds %d rows, want her own and the instance's", len(entities.Data))
 	}
 }
 

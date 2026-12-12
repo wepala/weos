@@ -171,13 +171,30 @@ func TestCheckInstanceAccess_UnarmedKeepsTheRuleItHad(t *testing.T) {
 // TestCheckInstanceAccess_OnlyTheInstanceAdminChangesTheInstancesRecords
 // pins the instance's own records: every account reads them; with
 // INSTANCE_ADMIN_ACCOUNT named, only an owner or admin acting in that account
-// changes them; with none named the rule is the one it was.
+// changes them; with none named, an owner or admin of the account the caller
+// acts in — never a plain member, though the record names no creator (finding
+// wm-f00lq0) — and the system always.
 func TestCheckInstanceAccess_OnlyTheInstanceAdminChangesTheInstancesRecords(t *testing.T) {
 	fence := armedFence(t, config.AccountModeShared)
 	settings := ownedResource(t, "urn:settings:1", "settings", "", InstanceAccountID)
 	svc := fencedService(fence)
-	if err := svc.checkInstanceAccess(as("dana", "acct-dana"), settings, "modify"); err != nil {
-		t.Errorf("with no instance admin account named, dana changing the settings = %v, want allowed as before", err)
+	for _, action := range []string{"modify", "delete"} {
+		if err := svc.checkInstanceAccess(as("jo", "acct-mara"), settings, action); !errors.Is(err, entities.ErrAccessDenied) {
+			t.Errorf("with no instance admin account named, jo (a member) %s the settings = %v, want ErrAccessDenied", action, err)
+		}
+		if err := svc.checkInstanceAccess(as("mara", "acct-mara"), settings, action); err != nil {
+			t.Errorf("with no instance admin account named, mara (an owner) %s the settings = %v, want allowed", action, err)
+		}
+		if err := svc.checkInstanceAccess(context.Background(), settings, action); err != nil {
+			t.Errorf("the system %s the settings = %v, want allowed", action, err)
+		}
+	}
+	if err := svc.checkInstanceAccess(as("jo", "acct-mara"), settings, "read"); err != nil {
+		t.Errorf("with no instance admin account named, jo reading the settings = %v, want allowed", err)
+	}
+	nobody := auth.ContextWithAgent(context.Background(), &auth.Identity{AgentID: "drifter"})
+	if err := svc.checkInstanceAccess(nobody, settings, "modify"); !errors.Is(err, entities.ErrAccessDenied) {
+		t.Errorf("a person in no account changing the settings = %v, want ErrAccessDenied", err)
 	}
 	fence.instanceAdmin = "acct-mara"
 	for _, who := range [][2]string{{"dana", "acct-dana"}, {"jo", "acct-mara"}, {"mara", "acct-mara"}} {

@@ -1016,20 +1016,26 @@ func accessiblePredicate(scope *repositories.VisibilityScope) (string, []any) {
 }
 
 // applyVisibilityScope adds ownership filtering to a query when a non-nil scope
-// is provided and the caller is not an admin.
+// is provided and the caller is not an admin: the caller's own rows, the rows
+// she holds a read grant on, and the rows the instance owns.
+//
+// A row the instance owns (account_id = InstanceAccountID: a preset's fixture,
+// a record of an instance-scoped type) names no creator, so the creator rule
+// alone hid it from every list though every account reads it by id (finding
+// wm-f00lq0). Under ACCOUNT_MODE=off nothing is stored under the instance, so
+// the arm admits nothing there and the rule reads as it always did.
 func applyVisibilityScope(query *gorm.DB, scope *repositories.VisibilityScope, tablePrefix string) *gorm.DB {
 	if scope == nil || scope.IsAdmin {
 		return query
 	}
-	col := "created_by"
-	idCol := "id"
+	col, idCol, accountCol := "created_by", "id", "account_id"
 	if tablePrefix != "" {
-		col = tablePrefix + "." + col
-		idCol = tablePrefix + "." + idCol
+		col, idCol, accountCol = tablePrefix+"."+col, tablePrefix+"."+idCol, tablePrefix+"."+accountCol
 	}
 	return query.Where(
-		col+" = ? OR "+idCol+" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?)",
-		scope.AgentID, scope.AgentID, `%"read"%`,
+		"("+col+" = ? OR "+accountCol+" = ? OR "+idCol+
+			" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?))",
+		scope.AgentID, entities.InstanceAccountID, scope.AgentID, `%"read"%`,
 	)
 }
 
