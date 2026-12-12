@@ -478,3 +478,34 @@ func TestResourceHandler_Update_ValidationErrorReturns400(t *testing.T) {
 		t.Fatalf("body = %q, want underlying validation message preserved", rec.Body.String())
 	}
 }
+
+// Finding wm-vtatru: a write the account fence refused is the caller's to
+// fix, not a server fault. It answers 409 with a stable code and a sentence a
+// person can act on, and none of the fence's own wording.
+func TestResourceHandler_Create_AWriteWithNoAccountAnswers409(t *testing.T) {
+	svc := &stubResourceSvc{
+		createErr: fmt.Errorf("%w: a course written by an unnamed rail", entities.ErrNoAccount),
+	}
+	h := newHandler(t, svc)
+
+	c, rec := newPostRequest(t, `{"name":"x"}`)
+	if err := h.Create(c); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("code = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if body.Code != "account_required" {
+		t.Errorf("code = %q, want account_required", body.Code)
+	}
+	if strings.Contains(body.Error, "rail") || !strings.Contains(body.Error, "account") {
+		t.Errorf("the message is not one a person can act on: %q", body.Error)
+	}
+}
