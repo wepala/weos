@@ -62,8 +62,9 @@ type NotificationInput struct {
 	// identity SoftAuth/JWT put on the request context). A notification is
 	// owned by, and its inbox scoped to, this exact AgentID — any other value
 	// (email, display name) makes the notification invisible to every inbox.
-	// Notifications are personal/owner-scoped: they carry no account, so no
-	// account admin or owner can read another member's notification (see Notify).
+	// Notifications are personal/owner-scoped: no account admin or owner can
+	// read another member's notification (see Notify). Outside ACCOUNT_MODE=off
+	// one names an account its recipient is a member of.
 	Recipient   string
 	Kind        string // free-form category, e.g. "import.completed"
 	Title       string
@@ -201,19 +202,23 @@ func (s *notificationService) Notify(
 		return nil, fmt.Errorf("marshal notification: %w", err)
 	}
 
-	// A notification is owned by its recipient AND carries no account: creating
-	// it under a recipient identity with an empty ActiveAccountID leaves
-	// entity.AccountID() == "", which skips the ResourceService account
-	// admin/owner access bypass on EVERY route — the generic resource routes
-	// (GET/PATCH/DELETE /:typeSlug/:id) as well as this service. Only the
-	// recipient (created_by) or an explicit permission grant can read or mutate
-	// it, so an account admin cannot see a member's notification body. The
-	// standard ownership visibility scope still shows it only in the recipient's
-	// inbox (created_by match), independent of account.
+	// A notification is its recipient's alone. Only the recipient (created_by)
+	// or an explicit permission grant can read or mutate it, on EVERY route —
+	// the generic resource routes (GET/PATCH/DELETE /:typeSlug/:id) as well as
+	// this service — so an account admin cannot see a member's notification
+	// body. The standard ownership visibility scope shows it only in the
+	// recipient's inbox (created_by match), independent of account.
 	//
-	// Outside ACCOUNT_MODE=off a record with no account is one the account
-	// fence cannot place, so the notification names the recipient's account
-	// there. It stays private to its recipient by the creator rule.
+	// With ACCOUNT_MODE=off it carries no account: creating it under a
+	// recipient identity with an empty ActiveAccountID leaves
+	// entity.AccountID() == "", which is what keeps the ResourceService account
+	// admin/owner bypass away from it there.
+	//
+	// Outside "off" a record with no account is one the account fence cannot
+	// place, so the notification names an account the RECIPIENT is a member of
+	// (AccountForAgent), never the sender's alone. The admin/owner bypass
+	// would then apply, so checkInstanceAccess leaves notifications out of it
+	// by type.
 	owner := &auth.Identity{AgentID: in.Recipient}
 	if s.fence.Mode() != config.AccountModeOff {
 		if account := AccountForAgent(ctx, s.accounts, in.Recipient); account != "" {

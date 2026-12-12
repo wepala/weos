@@ -461,8 +461,11 @@ func (s *resourceService) checkInstanceAccess(
 	if identity == nil {
 		return nil // system context (CLI/MCP) — allow
 	}
-	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account
-	if entity.AccountID() != "" {
+	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
+	// A notification is its recipient's alone and is never reached this way:
+	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
+	// of that account must still not read a member's notification.
+	if entity.AccountID() != "" && entity.TypeSlug() != NotificationTypeSlug {
 		role, _ := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
 		if role == "admin" || role == "owner" {
 			return nil
