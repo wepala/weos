@@ -371,9 +371,12 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 	// The episode key is the published signal's event ID: stable across every
 	// replay of this episode, and distinct per episode of one resource.
 	key := event.ID
+	accountID, err := p.currentAccountOf(ctx, event.AggregateID, txEvents)
+	if err != nil {
+		return err
+	}
 	src := episodeSource{
-		transactionID: event.TransactionID, resourceID: event.AggregateID,
-		accountID: episodeAccountID(txEvents, event.AggregateID),
+		transactionID: event.TransactionID, resourceID: event.AggregateID, accountID: accountID,
 	}
 
 	// A plan on record means an earlier attempt got the model's answer but did
@@ -563,6 +566,70 @@ type episodeSource struct {
 	transactionID string
 	resourceID    string
 	accountID     string
+}
+
+// currentAccountOf is the account the episode's resource belongs to NOW: the
+// one its whole event history ends with, applied as Resource.ApplyEvent
+// applies it — Resource.Created names the first owner, Resource.AccountAssigned
+// fills an empty one, Resource.AccountAdopted moves it from the account it is
+// in. The episode's own transaction is not enough: a note written with no
+// account and adopted since, or moved to another account since, would be
+// replayed under its first owner — refused in shared mode, or written into
+// the account it left, and checked against that account's erasure lock. The
+// event store is read rather than the projection, which can lag. A history
+// that names no owner at all falls back to the transaction's account.
+func (p *consolidationPolicy) currentAccountOf(
+	ctx context.Context, resourceID string, txEvents []domain.EventEnvelope[any],
+) (string, error) {
+	history, err := p.eventStore.GetEvents(ctx, resourceID)
+	if err != nil {
+		return "", fmt.Errorf("consolidation: read the history of %s for its account: %w", resourceID, err)
+	}
+	owner := ""
+	for _, e := range history {
+		switch e.EventType {
+		case entities.ResourceCreated{}.EventType():
+			owner = payloadText(e.Payload, "AccountID")
+		case entities.ResourceAccountAssigned{}.EventType():
+			if owner == "" {
+				owner = payloadText(e.Payload, "AccountID")
+			}
+		case entities.ResourceAccountAdopted{}.EventType():
+			if from := payloadText(e.Payload, "FromAccountID"); from != "" && owner == from {
+				owner = payloadText(e.Payload, "AccountID")
+			}
+		}
+	}
+	if owner == "" {
+		owner = episodeAccountID(txEvents, resourceID)
+	}
+	return owner, nil
+}
+
+// payloadText reads one string field of an event payload, as the store
+// decodes it (a map) or as it was recorded (the typed event).
+func payloadText(payload any, field string) string {
+	switch pl := payload.(type) {
+	case map[string]any:
+		v, _ := pl[field].(string)
+		return v
+	case entities.ResourceCreated:
+		if field == "AccountID" {
+			return pl.AccountID
+		}
+	case entities.ResourceAccountAssigned:
+		if field == "AccountID" {
+			return pl.AccountID
+		}
+	case entities.ResourceAccountAdopted:
+		switch field {
+		case "AccountID":
+			return pl.AccountID
+		case "FromAccountID":
+			return pl.FromAccountID
+		}
+	}
+	return ""
 }
 
 // episodeAccountID reads the account the episode's resource events were
