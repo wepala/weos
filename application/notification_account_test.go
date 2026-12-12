@@ -24,6 +24,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
@@ -187,6 +188,55 @@ func TestNotify_ANotificationForSomeoneInAnotherAccountNamesTheirAccount(t *test
 			}
 			if owner.AgentID != "agent-ruth" || owner.ActiveAccountID != want {
 				t.Fatalf("created as %s in account %q, want agent-ruth in %q", owner.AgentID, owner.ActiveAccountID, want)
+			}
+		})
+	}
+}
+
+// fencedNotifyStore is the resource service as far as the account fence goes:
+// it keeps the account each Create was stored under, or the fence's refusal.
+type fencedNotifyStore struct {
+	notifyStore
+	fence    *AccountFence
+	accounts []string
+}
+
+func (s *fencedNotifyStore) Create(ctx context.Context, cmd CreateResourceCommand) (*entities.Resource, error) {
+	caller := ""
+	if id := auth.AgentFromCtx(ctx); id != nil {
+		caller = id.ActiveAccountID
+	}
+	account, err := s.fence.WriteAccount(ctx, cmd.TypeSlug, caller)
+	if err != nil {
+		return nil, err
+	}
+	s.accounts = append(s.accounts, account)
+	return (&entities.Resource{}).With("urn:notification:new", cmd.TypeSlug, cmd.Data, "", account)
+}
+
+// Copilot 4898122365: a system rail (SystemForAccount) raises a notification
+// for somebody whose account cannot be resolved. The rail's account is the
+// SENDER's, so the notification must not be stored under it: the fence judges
+// the write as one that names no account.
+func TestNotify_AnUnresolvedRecipientDoesNotInheritTheSendersAccount(t *testing.T) {
+	accounts := memberships{of: map[string][]string{"agent-sender": {"acct-sender"}}}
+	sender := SystemForAccount(context.Background(), "acct-sender", "")
+	for _, mode := range []string{config.AccountModeShared, config.AccountModeOff} {
+		t.Run(mode, func(t *testing.T) {
+			store := &fencedNotifyStore{
+				fence: NewAccountFence(mode, &fenceReader{accounts: []string{"acct-sender", "acct-other"}}, noopLogger{}, nil),
+			}
+			svc := &notificationService{resources: store, logger: noopLogger{}, accounts: accounts, fence: store.fence}
+			_, err := svc.Notify(sender, NotificationInput{Recipient: "agent-nobody", Title: "You were invited"})
+			if mode == config.AccountModeOff {
+				if err != nil || len(store.accounts) != 1 || store.accounts[0] != "" {
+					t.Fatalf("off: accounts = %v, err = %v; want one notification with no account", store.accounts, err)
+				}
+				return
+			}
+			if !errors.Is(err, entities.ErrNoAccount) {
+				t.Fatalf("shared: err = %v, stored under %v; want ErrNoAccount, not the sender's account",
+					err, store.accounts)
 			}
 		})
 	}

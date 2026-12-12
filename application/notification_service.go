@@ -219,6 +219,12 @@ func (s *notificationService) Notify(
 	// (AccountForAgent), never the sender's alone. The admin/owner bypass
 	// would then apply, so checkInstanceAccess leaves notifications out of it
 	// by type.
+	//
+	// The account a system rail named (SystemForAccount) is the SENDER's.
+	// AccountForAgent has already used it where the recipient is a member of
+	// it, so it is cleared before the write: a recipient whose account does
+	// not resolve gets the fence's judgement (refused in shared mode), never
+	// the sender's account by inheritance.
 	owner := &auth.Identity{AgentID: in.Recipient}
 	if s.fence.Mode() != config.AccountModeOff {
 		if account := AccountForAgent(ctx, s.accounts, in.Recipient); account != "" {
@@ -226,7 +232,7 @@ func (s *notificationService) Notify(
 			owner.AccountIDs = []string{account}
 		}
 	}
-	ownerCtx := WithWriteRail(auth.ContextWithAgent(ctx, owner), "the notification service")
+	ownerCtx := WithWriteRail(auth.ContextWithAgent(withoutWriteAccount(ctx), owner), "the notification service")
 	created, err := s.resources.Create(ownerCtx, CreateResourceCommand{
 		TypeSlug: NotificationTypeSlug,
 		Data:     data,

@@ -93,6 +93,18 @@ func writeAccountFrom(ctx context.Context) string {
 	return v
 }
 
+// withoutWriteAccount returns ctx with no account named by SystemForAccount.
+// A record written for somebody else — a notification for its recipient —
+// is not the work's account's merely because the work named it: the caller
+// resolves the account it belongs to, and when none resolves, the fence must
+// judge the write as one that names no account.
+func withoutWriteAccount(ctx context.Context) context.Context {
+	if writeAccountFrom(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, writeAccountKey{}, "")
+}
+
 // SystemForAccount returns ctx for system work done for one account — a boot
 // pass, a ticker, the stdio server — which no signed-in person asked for and
 // which, outside ACCOUNT_MODE=off, has no account to write under otherwise.
