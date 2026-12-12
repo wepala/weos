@@ -17,10 +17,13 @@ package gorm
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
 	"github.com/wepala/weos/v3/internal/config"
+
+	"gorm.io/gorm"
 )
 
 // The account_id index of a projection table.
@@ -102,10 +105,23 @@ func (pm *projectionManager) ensureAccountIndex(ctx context.Context, tableName s
 	return nil
 }
 
-// accountIndexState reads the state of the index named index.
+// accountIndexState reads the state of the index named index, through the
+// pool.
 func (pm *projectionManager) accountIndexState(ctx context.Context, index string) (accountIndexState, error) {
-	db := pm.db.WithContext(ctx)
-	switch pm.db.Name() {
+	return accountIndexStateOn(pm.db.WithContext(ctx), index)
+}
+
+// onConn returns a handle on pm.db whose every statement runs on conn, a
+// connection already taken from the pool.
+func (pm *projectionManager) onConn(ctx context.Context, conn *sql.Conn) *gorm.DB {
+	db := pm.db.Session(&gorm.Session{NewDB: true, Context: ctx})
+	db.Statement.ConnPool = conn
+	return db
+}
+
+// accountIndexStateOn reads the state of the index named index through db.
+func accountIndexStateOn(db *gorm.DB, index string) (accountIndexState, error) {
+	switch db.Name() {
 	case "postgres":
 		var valid []bool
 		if err := db.Raw(`SELECT i.indisvalid FROM pg_class c
@@ -195,8 +211,11 @@ func (pm *projectionManager) buildAccountIndexOnPostgres(ctx context.Context, ta
 	}()
 
 	// Read the state again under the lock: another instance may have built
-	// the index between the first lookup and the lock.
-	state, err := pm.accountIndexState(ctx, index)
+	// the index between the first lookup and the lock. It is read on the
+	// connection the build holds, never through the pool: a pool of one
+	// connection would wait forever for the connection this build holds, and
+	// every later build waits behind indexBuildMu.
+	state, err := accountIndexStateOn(pm.onConn(ctx, conn), index)
 	if err != nil {
 		fail("look up the index", err)
 		return

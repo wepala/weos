@@ -296,3 +296,53 @@ func TestEnsureTable_AccountIndexOnPostgres(t *testing.T) {
 		t.Fatalf("the index was built %d times over two starts, want once:\n%s", n, log)
 	}
 }
+
+// Copilot 4898122404: the build held one pooled connection and read the
+// catalog again through the pool. A pool of one connection then waited
+// forever for its own connection, and every later build waited behind it.
+// The recheck runs on the connection the build holds.
+func TestEnsureTable_AccountIndexBuildsOnAPoolOfOneConnection(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL account index path is skipped")
+	}
+	db := openPostgresReplica(t, dsn)
+	ctx := context.Background()
+	slug := fmt.Sprintf("acctidxone%d", time.Now().UnixNano())
+	table := slugToTableName(slug)
+	t.Cleanup(func() { _ = db.Exec(fmt.Sprintf(`DROP TABLE IF EXISTS %q`, table)).Error })
+
+	off := &projectionManager{db: db, logger: &testLogger{}, accountMode: config.AccountModeOff}
+	if err := off.EnsureTable(ctx, slug, accountIndexSchema, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The manager under test gets a pool of its own, of one connection, so a
+	// build stuck on it does not also hold the cleanup above.
+	one := openPostgresReplica(t, dsn)
+	oneDB, err := one.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneDB.SetMaxOpenConns(1)
+
+	log := &buildLog{}
+	shared := &projectionManager{db: one, logger: log, accountMode: config.AccountModeShared}
+	if err := shared.EnsureTable(ctx, slug, accountIndexSchema, nil); err != nil {
+		t.Fatal(err)
+	}
+	built := make(chan struct{})
+	go func() { shared.indexBuilds.Wait(); close(built) }()
+	select {
+	case <-built:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the build on a pool of one connection did not finish:\n%s", log)
+	}
+	check := &projectionManager{db: db, logger: &testLogger{}, accountMode: config.AccountModeShared}
+	state, err := check.accountIndexState(ctx, accountIndexName(table))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != accountIndexValid {
+		t.Fatalf("after the build: index state = %v, want valid\n%s", state, log)
+	}
+}
