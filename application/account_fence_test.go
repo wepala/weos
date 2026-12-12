@@ -224,6 +224,23 @@ func TestAccountFence_SessionAccount(t *testing.T) {
 	}
 }
 
+// Finding wm-pn5p3m: with ACCOUNT_MODE=off the fence gives no write an
+// account, so an account an operator names would be checked and then ignored.
+// The session refuses it instead.
+func TestAccountFence_SessionAccount_OffRefusesANamedAccount(t *testing.T) {
+	off, _ := newFence(config.AccountModeOff, "acct-a")
+	if got, err := off.SessionAccount(context.Background(), ""); err != nil || got != "" {
+		t.Fatalf("off with no account named: got (%q, %v), want none and no error", got, err)
+	}
+	_, err := off.SessionAccount(context.Background(), "acct-a")
+	if !errors.Is(err, ErrAccountModeOff) {
+		t.Fatalf("off with an account named: err = %v, want ErrAccountModeOff", err)
+	}
+	if !strings.Contains(err.Error(), "ACCOUNT_MODE") {
+		t.Errorf("the refusal does not name the setting to change: %v", err)
+	}
+}
+
 // levels records every line the fence logged, with its level.
 type levels struct {
 	mu    sync.Mutex

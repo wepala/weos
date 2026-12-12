@@ -59,7 +59,7 @@ refused unless --account (or MCP_ACCOUNT) names the account.`,
 
 func init() {
 	mcpCmd.Flags().StringSlice("services", nil, "comma-separated list of tool groups to enable (default: all)")
-	mcpCmd.Flags().String("account", "", "the account every record this session writes belongs to (required to write when ACCOUNT_MODE=shared)")
+	mcpCmd.Flags().String("account", "", "the account every record this session writes belongs to (required to write when ACCOUNT_MODE=shared; refused when ACCOUNT_MODE=off)")
 	mcpViper.SetEnvPrefix("MCP")
 	mcpViper.AutomaticEnv()
 	_ = mcpViper.BindPFlag("services", mcpCmd.Flags().Lookup("services"))

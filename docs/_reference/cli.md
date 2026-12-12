@@ -70,6 +70,8 @@ MCP_SERVICES=person,organization weos mcp
 belongs to. The stdio transport has no signed-in person, so without it a write names no account:
 with `ACCOUNT_MODE=single` the session writes for the instance's one account, and with
 `ACCOUNT_MODE=shared` the write is refused. An id no account with members holds stops the server.
+With `ACCOUNT_MODE=off` no record is given an account, so `--account` stops the server too, with an
+error that names the setting: remove the flag, or set `ACCOUNT_MODE=single` or `shared`.
 
 ## `weos resource-type` (alias: `rt`)
 

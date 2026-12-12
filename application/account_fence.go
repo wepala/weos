@@ -17,6 +17,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -187,6 +188,12 @@ type AccountFence struct {
 	named sync.Map
 }
 
+// ErrAccountModeOff refuses an account named for a session on an instance
+// whose ACCOUNT_MODE is off: the fence gives no write an account there, so the
+// name would be checked and then ignored.
+var ErrAccountModeOff = errors.New("ACCOUNT_MODE is off, so no record is given an account; " +
+	"set ACCOUNT_MODE=single or ACCOUNT_MODE=shared to write for an account")
+
 // AccountFenceParams bundles the fence's dependencies.
 type AccountFenceParams struct {
 	fx.In
@@ -328,11 +335,19 @@ func (f *AccountFence) SoleAccount(ctx context.Context) (string, int, error) {
 
 // SessionAccount resolves, once, the account a session with no signed-in
 // person writes for — the stdio server, a CLI command. named is the account
-// the operator gave; it must be one that has members. With none given,
+// the operator gave; it must be one that has members, and ACCOUNT_MODE must
+// not be off (ErrAccountModeOff: off gives no write an account, so the name
+// would be ignored). With none given,
 // ACCOUNT_MODE=single resolves the instance's one account, and every other
 // case resolves none: a write is then judged by WriteAccount.
 func (f *AccountFence) SessionAccount(ctx context.Context, named string) (string, error) {
-	if f == nil || f.mode == config.AccountModeOff && named == "" {
+	if f == nil {
+		return "", nil
+	}
+	if f.mode == config.AccountModeOff {
+		if named != "" {
+			return "", fmt.Errorf("the account %s cannot be used: %w", named, ErrAccountModeOff)
+		}
 		return "", nil
 	}
 	if named != "" {
