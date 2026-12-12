@@ -195,3 +195,21 @@ func TestCheckInstanceAccess_OnlyTheInstanceAdminChangesTheInstancesRecords(t *t
 		t.Errorf("mara (owner of the admin account) changing the settings = %v, want allowed", err)
 	}
 }
+
+// TestCreate_TheFenceRefusesBeforeAnyBehaviorRuns: a person with no account to
+// work in, on an instance that may hold several, is refused as a write with no
+// account — not by whatever the type's own behavior would have said first —
+// and the behavior never sees the write (story wm-lj4hjr.2).
+func TestCreate_TheFenceRefusesBeforeAnyBehaviorRuns(t *testing.T) {
+	var calls []string
+	svc := fixtureService(config.AccountModeShared)
+	svc.behaviors = ResourceBehaviorRegistry{"category": &trackBehavior{label: "category", calls: &calls}}
+	nobody := auth.ContextWithAgent(context.Background(), &auth.Identity{AgentID: "agent-dana"})
+	_, err := svc.Create(nobody, CreateResourceCommand{TypeSlug: "category", Data: json.RawMessage(`{"name":"Groceries"}`)})
+	if !errors.Is(err, entities.ErrNoAccount) {
+		t.Fatalf("got %v, want ErrNoAccount", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("a behavior ran on a write the fence refused: %v", calls)
+	}
+}

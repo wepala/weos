@@ -509,3 +509,19 @@ func TestResourceHandler_Create_AWriteWithNoAccountAnswers409(t *testing.T) {
 		t.Errorf("the message is not one a person can act on: %q", body.Error)
 	}
 }
+
+// A change to a record of another account answers as a change to a record
+// that does not exist (story wm-lj4hjr.2): the account fence says not found,
+// and the handler must not turn that into a server fault.
+func TestResourceHandler_Update_ARecordOutsideTheFenceAnswers404(t *testing.T) {
+	svc := &stubResourceSvc{updateErr: fmt.Errorf("resource %q: %w", "urn:note:other", repositories.ErrNotFound)}
+	h := newHandler(t, svc)
+
+	c, rec := newPutRequest(t, `{"name":"x"}`)
+	if err := h.Update(c); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+}

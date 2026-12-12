@@ -302,6 +302,11 @@ func (h *ResourceHandler) Update(c echo.Context) error {
 		if errors.Is(err, application.ErrValidation) {
 			return respondError(c, http.StatusBadRequest, err.Error())
 		}
+		// A record of another account answers as one that does not exist
+		// (the account fence), and so does one that does not.
+		if errors.Is(err, repositories.ErrNotFound) {
+			return respondError(c, http.StatusNotFound, "resource not found")
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return respondWithResource(c, http.StatusOK, entity)

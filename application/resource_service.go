@@ -280,6 +280,20 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("cannot create resource of abstract type %q: use a concrete subtype instead", cmd.TypeSlug)
 	}
 
+	var createdBy, accountID string
+	if ident := auth.AgentFromCtx(ctx); ident != nil {
+		createdBy = ident.AgentID
+		accountID = ident.ActiveAccountID
+	}
+	// A write that names no account is stamped or refused by the instance's
+	// ACCOUNT_MODE, and an instance-scoped record is the instance's own. It is
+	// decided BEFORE the type's behaviors run: a write the fence refuses is
+	// refused as a write with no account, never as whatever a behavior's own
+	// rule happened to say first, and no behavior acts on it.
+	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
+		return nil, err
+	}
+
 	behavior := s.behaviorFor(ctx, rt)
 
 	data, err := behavior.BeforeCreate(ctx, cmd.Data, rt)
@@ -289,17 +303,6 @@ func (s *resourceService) Create(
 
 	if err := validateAgainstSchema(rt.Schema(), data); err != nil {
 		return nil, fmt.Errorf("schema validation failed: %w", err)
-	}
-
-	var createdBy, accountID string
-	if ident := auth.AgentFromCtx(ctx); ident != nil {
-		createdBy = ident.AgentID
-		accountID = ident.ActiveAccountID
-	}
-	// A write that names no account is stamped or refused by the instance's
-	// ACCOUNT_MODE, and an instance-scoped record is the instance's own.
-	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
-		return nil, err
 	}
 	// A write made FOR the instance (WithInstanceWrite: a preset's fixtures)
 	// is the instance's, not the person's who happened to install the preset.
