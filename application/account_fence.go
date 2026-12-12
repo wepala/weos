@@ -215,7 +215,15 @@ type AccountFenceParams struct {
 // adopted there (mini-me does), and an operator runs
 // `weos maintenance assign-owner --sole-account` otherwise. A count that fails
 // is logged and leaves the fence unarmed; it never stops the start.
-func ProvideAccountFence(p AccountFenceParams) *AccountFence {
+//
+// An ACCOUNT_MODE that is not one of off, single and shared DOES stop the
+// start (config.ErrInvalidAccountMode). Nothing on the start path calls
+// Config.Validate, and a mistyped "shared" read as anything else would let
+// writes through that the operator asked to refuse.
+func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {
+	if err := p.Config.ValidateAccountMode(); err != nil {
+		return nil, err
+	}
 	scoped := map[string]bool{}
 	if p.Registry != nil {
 		scoped = p.Registry.InstanceScopedTypes()
@@ -236,7 +244,7 @@ func ProvideAccountFence(p AccountFenceParams) *AccountFence {
 			return nil
 		}})
 	}
-	return fence
+	return fence, nil
 }
 
 // NewAccountFence builds a fence. instanceScoped holds the slugs of the types

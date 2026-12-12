@@ -688,6 +688,19 @@ func (c Config) EffectiveAccountMode() string {
 	return c.AccountMode
 }
 
+// ValidateAccountMode refuses an ACCOUNT_MODE that is not one of the defined
+// values. The start path calls it on its own (the account fence's provider)
+// because nothing on that path calls Validate: an unknown mode must stop the
+// start rather than be read as one of the others.
+func (c Config) ValidateAccountMode() error {
+	switch c.AccountMode {
+	case "", AccountModeOff, AccountModeSingle, AccountModeShared:
+		return nil
+	default:
+		return fmt.Errorf("%w (got %q)", ErrInvalidAccountMode, c.AccountMode)
+	}
+}
+
 // Validate checks that the configuration is valid.
 // Returns an error if any required fields are missing or invalid.
 func (c *Config) Validate() error {
@@ -695,10 +708,8 @@ func (c *Config) Validate() error {
 		return ErrMissingDatabaseDSN
 	}
 
-	switch c.AccountMode {
-	case "", AccountModeOff, AccountModeSingle, AccountModeShared:
-	default:
-		return ErrInvalidAccountMode
+	if err := c.ValidateAccountMode(); err != nil {
+		return err
 	}
 
 	if c.LogLevel != "" {

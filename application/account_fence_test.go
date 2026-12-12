@@ -26,6 +26,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
 )
 
@@ -327,12 +328,15 @@ func TestProvideAccountFence_TheStartCountsTheRecordsWithNoAccount(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			lc := fxtest.NewLifecycle(t)
-			fence := ProvideAccountFence(AccountFenceParams{
+			fence, err := ProvideAccountFence(AccountFenceParams{
 				Config:    config.Config{AccountMode: tc.mode},
 				Reader:    &fenceReader{accounts: []string{"acct-a"}, ownerless: tc.ownerless},
 				Logger:    &levels{},
 				Lifecycle: lc,
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if fence.Armed() {
 				t.Fatal("the fence is armed before the start has counted anything")
 			}
@@ -341,5 +345,31 @@ func TestProvideAccountFence_TheStartCountsTheRecordsWithNoAccount(t *testing.T)
 				t.Fatalf("after the start: armed = %v, want %v", fence.Armed(), tc.armed)
 			}
 		})
+	}
+}
+
+// Copilot 4898122435: Config.Validate is never called on the start path, so
+// an ACCOUNT_MODE nobody defined booted and was read as "single". The fence's
+// provider refuses it, so the application does not start.
+func TestProvideAccountFence_RefusesAnAccountModeNobodyDefined(t *testing.T) {
+	_, err := ProvideAccountFence(AccountFenceParams{
+		Config: config.Config{AccountMode: "shraed"},
+		Reader: &fenceReader{accounts: []string{"acct-a"}},
+		Logger: &levels{},
+	})
+	if !errors.Is(err, config.ErrInvalidAccountMode) {
+		t.Fatalf("err = %v, want ErrInvalidAccountMode", err)
+	}
+
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(config.Config{AccountMode: "shraed"}),
+		fx.Provide(func() repositories.AccountFenceReader { return &fenceReader{} }),
+		fx.Provide(func() entities.Logger { return &levels{} }),
+		fx.Provide(ProvideAccountFence),
+		fx.Invoke(func(*AccountFence) {}),
+	)
+	if err := app.Err(); !errors.Is(err, config.ErrInvalidAccountMode) {
+		t.Fatalf("the application started with ACCOUNT_MODE=shraed: err = %v", err)
 	}
 }
