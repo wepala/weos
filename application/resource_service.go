@@ -300,6 +300,16 @@ func (s *resourceService) Create(
 	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
 		return nil, err
 	}
+	// A write made FOR the instance (WithInstanceWrite: a preset's fixtures)
+	// is the instance's, not the person's who happened to install the preset.
+	// Stored under InstanceAccountID with that person as creator, only they
+	// could read it: no one is a member of the instance's account, so the
+	// account admin bypass reaches nobody. It names no creator instead, which
+	// is how a fixture seeded at the start is stored. With ACCOUNT_MODE=off
+	// the fence never answers InstanceAccountID, so nothing changes there.
+	if accountID == InstanceAccountID && isInstanceWrite(ctx) {
+		createdBy = ""
+	}
 
 	entityID := identity.NewResource(cmd.TypeSlug)
 	refProps := s.referencePropsFor(rt)

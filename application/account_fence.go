@@ -64,7 +64,8 @@ const AccountScopeInstance = "instance"
 type instanceWriteKey struct{}
 
 // WithInstanceWrite marks ctx as writing for the instance itself rather than
-// for a person. A resource created under it is owned by InstanceAccountID.
+// for a person. Outside ACCOUNT_MODE=off a resource created under it is owned
+// by InstanceAccountID and names no creator, whoever is signed in.
 func WithInstanceWrite(ctx context.Context) context.Context {
 	return context.WithValue(ctx, instanceWriteKey{}, true)
 }
