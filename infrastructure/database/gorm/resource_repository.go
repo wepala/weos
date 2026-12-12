@@ -207,6 +207,12 @@ func (r *ResourceRepository) personInFence(ctx context.Context, fenced *reposito
 	var n int64
 	if err := r.db.WithContext(ctx).Table("account_members").
 		Where("account_id = ? AND agent_id = ?", fenced.AccountID, id).Count(&n).Error; err != nil {
+		// Fail closed: a membership that cannot be read is not confirmed, so
+		// the row answers not found. Logged so the quiet 404 has a cause.
+		if r.logger != nil {
+			r.logger.Error(ctx, "read fence: could not read the account's members; answering not found",
+				"accountId", fenced.AccountID, "id", id, "error", err)
+		}
 		return false
 	}
 	return n > 0
