@@ -66,6 +66,13 @@ MCP_SERVICES=person,organization weos mcp
 
 ---
 
+`--account <account id>` (or `MCP_ACCOUNT`) names the account every record this session writes
+belongs to. The stdio transport has no signed-in person, so without it a write names no account:
+with `ACCOUNT_MODE=single` the session writes for the instance's one account, and with
+`ACCOUNT_MODE=shared` the write is refused. An id no account with members holds stops the server.
+With `ACCOUNT_MODE=off` no record is given an account, so `--account` stops the server too, with an
+error that names the setting: remove the flag, or set `ACCOUNT_MODE=single` or `shared`.
+
 ## `weos resource-type` (alias: `rt`)
 
 Manage resource type definitions.
@@ -413,6 +420,52 @@ this release, run these two commands, then start the instance; the workers repla
 weos worker checkpoint reset oxigraph
 weos worker checkpoint reset lexical-index
 ```
+
+### `--sole-account`: adopt everything that names no account
+
+```bash
+weos maintenance assign-owner --sole-account            # preview: counts only, writes nothing
+weos maintenance assign-owner --sole-account --write    # adopt
+weos maintenance assign-owner --sole-account --account <account id> --write
+```
+
+Gives EVERY live resource with no account — whoever created it, and the ones nobody created — the
+instance's one account, by one `Resource.AccountAssigned` event each. No stored event is rewritten.
+It takes no `--created-by`.
+
+**Core does not run it at start.** With `ACCOUNT_MODE` not `off`, the start of `weos serve` only
+counts the records with no account and logs a warning when it finds any; it writes nothing. An
+operator runs this command, or the binary that embeds core runs the same adoption at its own start
+(`OwnerBackfillService.AdoptSoleAccount`) and an operator runs this command when that start refused.
+
+- An instance with exactly one account that has members adopts into it.
+- An instance with two or more refuses, exits non-zero and says how many records it left. Name the
+  account the old history joins with `--account`.
+- An instance with no account yet adopts nothing; the start after its first account does.
+- Records of a resource type declared instance-scoped are given to the instance (`instance`), never
+  to a person's account.
+- `--limit <n>` stops after `n` assignments. The next run finishes the rest, and a run that finds
+  nothing prints `nothing left to adopt` and writes nothing.
+
+**How long it takes, and how to size `--limit`.** Each record costs one event, one read-back and
+one synchronous projection. Measured on a development laptop: 20,000 records in 11 seconds on SQLite
+(0.55 ms each), and 5,000 records in 29 seconds on a local PostgreSQL (5.9 ms each). A binary that
+also projects into a knowledge graph is slower: 1.4 ms each on SQLite. The run logs
+`sole-account adoption progress` every 500 assignments, with `assigned`, `ownerless` and `elapsed`,
+and one summary line at its end.
+
+A run with no `--limit` adopts everything in one pass. Where something stops a process that takes too
+long (a supervisor's start timeout, a job's deadline), give each run a limit it can finish: allow
+2 ms for each record on SQLite and 10 ms on PostgreSQL. A 60-second budget is `--limit 30000` on
+SQLite and `--limit 6000` on PostgreSQL. Run the preview first: it prints how many records name no
+account. Run the command again until it prints `nothing left to adopt`.
+
+**What a run that could not finish says.** One resource that cannot be assigned does not stop the
+others. The run assigns the rest, lists each resource it could not assign with the error, and exits
+non-zero. It stops early only when 10 assignments in a row fail, which means the store is failing.
+A run that only left rows for a reproject exits zero: it prints the resources and the repair
+(`weos worker reproject` with the instance stopped, then this command again). A row another account
+owns has no automatic repair, so a run that lists one exits non-zero.
 
 ## `weos maintenance adopt-account`
 

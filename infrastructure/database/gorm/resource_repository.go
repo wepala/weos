@@ -573,7 +573,8 @@ func (r *ResourceRepository) lookupDisplayValue(
 // are propagated.
 //
 // When scope is non-nil, the query enforces:
-//   - account_id match (when the target table has an account_id column);
+//   - account_id match (when the target table has an account_id column); a
+//     row owned by entities.InstanceAccountID matches every account;
 //   - applyVisibilityScope: created_by match OR an explicit "read" grant in
 //     resource_permissions for the writing agent.
 //
@@ -613,9 +614,11 @@ func (r *ResourceRepository) lookupDisplayFromProjection(
 		Select(displayCol).
 		Where("id = ?", fkVal)
 	if scope != nil {
-		// Account isolation when both sides are account-scoped.
+		// Account isolation when both sides are account-scoped. A record the
+		// instance owns (a preset's fixture, an instance-scoped type) is the
+		// reference data of every account, so it passes the account half.
 		if scope.AccountID != "" && r.projMgr.HasColumn(ref.TargetTypeSlug, "account_id") {
-			query = query.Where("account_id = ?", scope.AccountID)
+			query = query.Where("account_id IN ?", []string{scope.AccountID, entities.InstanceAccountID})
 		}
 		// Per-agent visibility: created_by match OR explicit read grant. This
 		// is the same helper applyVisibilityScope uses for list/get queries,
@@ -705,7 +708,8 @@ func (r *ResourceRepository) lookupDisplayFromCanonical(
 // canonicalLookupVisible reports whether the writer (described by scope) can
 // read the referenced entity: account match AND (created_by match OR an
 // explicit "read" grant), the boundary applyVisibilityScope draws for the
-// projection lookup. Legacy resources with no creator are allowed through. A
+// projection lookup. A record owned by entities.InstanceAccountID matches
+// every account. Legacy resources with no creator are allowed through. A
 // nil scope (system context) always passes. A failed grant query is an
 // error, never a pass.
 func (r *ResourceRepository) canonicalLookupVisible(
@@ -714,7 +718,9 @@ func (r *ResourceRepository) canonicalLookupVisible(
 	if scope == nil {
 		return true, nil
 	}
-	if scope.AccountID != "" && entity.AccountID() != "" && entity.AccountID() != scope.AccountID {
+	// A record the instance owns is the reference data of every account.
+	if scope.AccountID != "" && entity.AccountID() != "" &&
+		entity.AccountID() != entities.InstanceAccountID && entity.AccountID() != scope.AccountID {
 		return false, nil
 	}
 	// Pre-migration / system rows with no creator are visible (matching

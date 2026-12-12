@@ -1,0 +1,444 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package application
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/auth"
+	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
+	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
+	"go.uber.org/fx"
+)
+
+// The account fence (ACCOUNT_MODE). One instance can hold many accounts only
+// when every record names the account that owns it. This file is the write
+// half: what happens to a write that names no account. The read half — the
+// account predicate on every scoped read — reads Armed before it applies.
+//
+//	off      a write with no account is stored with none, as before the setting
+//	single   it is stored under the instance's one account and logged as an
+//	         error naming the rail; refused once the instance holds a second
+//	         account; stored with none while the instance holds no account yet
+//	shared   it is refused with entities.ErrNoAccount, and the rail is logged
+//
+// Two kinds of write belong to the instance and to no person, in every mode:
+// a resource whose type a preset declares instance-scoped, and a write made
+// under WithInstanceWrite (preset fixtures). Outside "off" they are stored
+// under InstanceAccountID, so they are never counted as ownerless and never
+// adopted into a person's account.
+
+// InstanceAccountID is the owner of a record that belongs to the instance and
+// to no person: instance configuration, and the reference data a preset seeds.
+// It is entities.InstanceAccountID, named here for the callers of the fence.
+const InstanceAccountID = entities.InstanceAccountID
+
+// AccountScopeInstance, as PresetResourceType.AccountScope, declares a type
+// instance-scoped: its records are the instance's own. The empty value is the
+// default, a type whose records belong to an account.
+const AccountScopeInstance = "instance"
+
+type instanceWriteKey struct{}
+
+// WithInstanceWrite marks ctx as writing for the instance itself rather than
+// for a person. A resource created under it is owned by InstanceAccountID.
+func WithInstanceWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, instanceWriteKey{}, true)
+}
+
+func isInstanceWrite(ctx context.Context) bool {
+	v, _ := ctx.Value(instanceWriteKey{}).(bool)
+	return v
+}
+
+type writeRailKey struct{}
+
+// WithWriteRail names the rail a write comes from — a boot pass, a ticker, a
+// tool — so that the log of a write with no account names it. A rail that
+// forgot its account usually forgot this too; the log then names the calling
+// function instead.
+func WithWriteRail(ctx context.Context, rail string) context.Context {
+	return context.WithValue(ctx, writeRailKey{}, rail)
+}
+
+type writeAccountKey struct{}
+
+// writeAccountFrom is the account SystemForAccount named for a caller with no
+// identity.
+func writeAccountFrom(ctx context.Context) string {
+	v, _ := ctx.Value(writeAccountKey{}).(string)
+	return v
+}
+
+// SystemForAccount returns ctx for system work done for one account — a boot
+// pass, a ticker, the stdio server — which no signed-in person asked for and
+// which, outside ACCOUNT_MODE=off, has no account to write under otherwise.
+// Every record written under it belongs to accountID.
+//
+// actor is the agent the work acts as, usually the creator of the record it
+// maintains: the context then carries that agent's identity in the account,
+// and reads are scoped as that agent's. With no actor the context carries no
+// identity, so reads stay the system's, and only the account of what it
+// writes is named.
+func SystemForAccount(ctx context.Context, accountID, actor string) context.Context {
+	if actor == "" {
+		return context.WithValue(ctx, writeAccountKey{}, accountID)
+	}
+	id := &auth.Identity{AgentID: actor}
+	if accountID != "" {
+		id.AccountIDs = []string{accountID}
+		id.ActiveAccountID = accountID
+	}
+	return auth.ContextWithAgent(ctx, id)
+}
+
+// AccountForAgent resolves the account a record written FOR an agent — a
+// notification for its recipient — belongs to. It is always an account the
+// agent is a member of: the account of the work in hand (the caller's active
+// account, or the one SystemForAccount named) when the agent is a member of
+// it, else the one account the agent is a member of, else the one personal
+// account among the several the agent is a member of. It returns "" when none
+// of these holds, and the write is then judged by the instance's ACCOUNT_MODE.
+//
+// The sender's account alone is never enough. A record stored under an
+// account its recipient is not in would be erased with the sender's account,
+// and hidden from the recipient once reads are fenced by account.
+//
+// With no account repository it cannot check a membership, and it returns the
+// account of the work in hand as it stands.
+func AccountForAgent(ctx context.Context, accounts authrepos.AccountRepository, agentID string) string {
+	work := writeAccountFrom(ctx)
+	if ident := auth.AgentFromCtx(ctx); ident != nil && ident.ActiveAccountID != "" {
+		work = ident.ActiveAccountID
+	}
+	if accounts == nil {
+		return work
+	}
+	if agentID == "" {
+		return ""
+	}
+	if work != "" {
+		if role, err := accounts.FindMemberRole(ctx, work, agentID); err == nil && role != "" {
+			return work
+		}
+	}
+	memberOf, err := accounts.FindByMember(ctx, agentID)
+	if err != nil {
+		return ""
+	}
+	// The agent's one account; or, for an agent in several, the one personal
+	// account among them. Two candidates of the same standing are not chosen
+	// between: the answer is none, and the fence then judges the write.
+	var all, personal []string
+	for _, a := range memberOf {
+		if a == nil {
+			continue
+		}
+		all = append(all, a.GetID())
+		if a.AccountType() == authentities.AccountTypePersonal {
+			personal = append(personal, a.GetID())
+		}
+	}
+	switch {
+	case len(all) == 1:
+		return all[0]
+	case len(personal) == 1:
+		return personal[0]
+	default:
+		return ""
+	}
+}
+
+// AccountFence decides the account of a write that named none, and holds
+// whether the instance's history is fully owned.
+type AccountFence struct {
+	mode           string
+	reader         repositories.AccountFenceReader
+	logger         entities.Logger
+	instanceScoped map[string]bool
+	// armed is set once a check found no record without an account. The read
+	// fence applies only then: until an instance's old history is adopted, a
+	// predicate on the account would hide a person's own records from them.
+	armed atomic.Bool
+	// named holds the rails already named at ERROR in this process, so a rail
+	// that forgets its account on every tick is named once and not per write.
+	named sync.Map
+}
+
+// ErrAccountModeOff refuses an account named for a session on an instance
+// whose ACCOUNT_MODE is off: the fence gives no write an account there, so the
+// name would be checked and then ignored.
+var ErrAccountModeOff = errors.New("ACCOUNT_MODE is off, so no record is given an account; " +
+	"set ACCOUNT_MODE=single or ACCOUNT_MODE=shared to write for an account")
+
+// AccountFenceParams bundles the fence's dependencies.
+type AccountFenceParams struct {
+	fx.In
+	Config   config.Config
+	Reader   repositories.AccountFenceReader `optional:"true"`
+	Logger   entities.Logger
+	Registry *PresetRegistry `optional:"true"`
+	// Lifecycle is the application's; nil in a test that builds the fence by
+	// hand.
+	Lifecycle fx.Lifecycle `optional:"true"`
+}
+
+// ProvideAccountFence wires the fence from the container.
+//
+// Outside ACCOUNT_MODE=off the start counts the records that name no account,
+// so Armed says whether every record is owned in a server that runs nothing
+// but core. The start does NOT adopt: it writes nothing. A binary that embeds
+// core runs AdoptSoleAccount at its own start when it wants old history
+// adopted there (mini-me does), and an operator runs
+// `weos maintenance assign-owner --sole-account` otherwise. A count that fails
+// is logged and leaves the fence unarmed; it never stops the start.
+func ProvideAccountFence(p AccountFenceParams) *AccountFence {
+	scoped := map[string]bool{}
+	if p.Registry != nil {
+		scoped = p.Registry.InstanceScopedTypes()
+	}
+	fence := NewAccountFence(p.Config.EffectiveAccountMode(), p.Reader, p.Logger, scoped)
+	if p.Lifecycle != nil && fence.mode != config.AccountModeOff && p.Reader != nil {
+		p.Lifecycle.Append(fx.Hook{OnStart: func(ctx context.Context) error {
+			left, err := fence.Refresh(ctx)
+			switch {
+			case err != nil:
+				p.Logger.Warn(ctx, "account fence at start: could not count the records with no account; "+
+					"the fence stays unarmed", "error", err)
+			case left > 0:
+				p.Logger.Warn(ctx, "account fence at start: records name no account, so the fence is not armed; "+
+					"adopt them with `maintenance assign-owner --sole-account`, unless this binary adopts at its own start",
+					"recordsWithNoAccount", left, "mode", fence.mode)
+			}
+			return nil
+		}})
+	}
+	return fence
+}
+
+// NewAccountFence builds a fence. instanceScoped holds the slugs of the types
+// declared instance-scoped.
+func NewAccountFence(
+	mode string, reader repositories.AccountFenceReader, logger entities.Logger, instanceScoped map[string]bool,
+) *AccountFence {
+	if mode == "" {
+		mode = config.AccountModeOff
+	}
+	return &AccountFence{mode: mode, reader: reader, logger: logger, instanceScoped: instanceScoped}
+}
+
+// Mode is the instance's ACCOUNT_MODE.
+func (f *AccountFence) Mode() string {
+	if f == nil {
+		return config.AccountModeOff
+	}
+	return f.mode
+}
+
+// Armed reports whether the instance's history is fully owned, so a read may
+// be fenced by account. It is false in "off", and false until a count has
+// found no record without an account: the one the application's start makes
+// (ProvideAccountFence), the one a sole-account adoption ends with, or Refresh.
+func (f *AccountFence) Armed() bool {
+	return f != nil && f.mode != config.AccountModeOff && f.armed.Load()
+}
+
+// Refresh counts the records with no account and arms the fence when there
+// are none. It returns the count.
+func (f *AccountFence) Refresh(ctx context.Context) (int, error) {
+	if f == nil || f.reader == nil {
+		return 0, nil
+	}
+	n, err := f.reader.CountOwnerless(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("account fence: count the records with no account: %w", err)
+	}
+	f.armed.Store(f.mode != config.AccountModeOff && n == 0)
+	return n, nil
+}
+
+// InstanceScoped reports whether a type's records are the instance's own.
+func (f *AccountFence) InstanceScoped(typeSlug string) bool {
+	return f != nil && f.instanceScoped[typeSlug]
+}
+
+// WriteAccount returns the account a new record of typeSlug is stored under,
+// given the account its writer named (callerAccount, which may be empty).
+func (f *AccountFence) WriteAccount(ctx context.Context, typeSlug, callerAccount string) (string, error) {
+	if f == nil || f.mode == config.AccountModeOff {
+		return callerAccount, nil
+	}
+	if f.instanceScoped[typeSlug] || isInstanceWrite(ctx) {
+		return InstanceAccountID, nil
+	}
+	if callerAccount != "" {
+		return callerAccount, nil
+	}
+	if named := writeAccountFrom(ctx); named != "" {
+		return named, nil
+	}
+	rail := writeRail(ctx)
+	if f.mode == config.AccountModeShared {
+		f.nameRail(ctx, "account fence: refused a write that names no account",
+			rail, typeSlug, "mode", f.mode)
+		return "", fmt.Errorf("%w: a %s written by %s", entities.ErrNoAccount, typeSlug, rail)
+	}
+	accounts, err := f.memberAccounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	switch len(accounts) {
+	case 0:
+		// Nobody holds an account yet (a first start, or the write that
+		// precedes the first account). There is no account to name; the next
+		// sole-account adoption gives the record to the one account the
+		// instance then holds. Core's own start runs none: the embedding
+		// binary's start does (mini-me), or an operator runs
+		// `maintenance assign-owner --sole-account`.
+		f.armed.Store(false)
+		f.nameRail(ctx, "account fence: a write names no account and the instance holds no account yet; "+
+			"stored with none, for the next sole-account adoption",
+			rail, typeSlug, "mode", f.mode)
+		return "", nil
+	case 1:
+		f.nameRail(ctx, "account fence: a write names no account; stored under the instance's one account",
+			rail, typeSlug, "mode", f.mode, "account", accounts[0])
+		return accounts[0], nil
+	default:
+		f.nameRail(ctx, "account fence: refused a write that names no account, "+
+			"because the instance holds more than one account",
+			rail, typeSlug, "mode", f.mode, "accounts", len(accounts))
+		return "", fmt.Errorf("%w: a %s written by %s, on an instance that holds %d accounts",
+			entities.ErrNoAccount, typeSlug, rail, len(accounts))
+	}
+}
+
+// nameRail logs a write that named no account. The first one a rail makes of
+// a type, with a given outcome, is an ERROR: it is the line that tells an
+// operator which rail to fix. The same rail's later writes are logged at
+// debug, so one rail on a ticker does not fill the log or keep an error-level
+// alert firing. The count is per process: a restart names each rail again.
+func (f *AccountFence) nameRail(ctx context.Context, msg, rail, typeSlug string, kv ...any) {
+	fields := append([]any{"rail", rail, "type", typeSlug}, kv...)
+	if _, seen := f.named.LoadOrStore(msg+"\x00"+rail+"\x00"+typeSlug, struct{}{}); seen {
+		f.logger.Debug(ctx, msg, fields...)
+		return
+	}
+	f.logger.Error(ctx, msg, append(fields, "repeats", "logged at debug")...)
+}
+
+// SoleAccount returns the instance's one account with members, or "" when it
+// holds none or more than one, with how many it holds.
+func (f *AccountFence) SoleAccount(ctx context.Context) (string, int, error) {
+	accounts, err := f.memberAccounts(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	if len(accounts) == 1 {
+		return accounts[0], 1, nil
+	}
+	return "", len(accounts), nil
+}
+
+// SessionAccount resolves, once, the account a session with no signed-in
+// person writes for — the stdio server, a CLI command. named is the account
+// the operator gave; it must be one that has members, and ACCOUNT_MODE must
+// not be off (ErrAccountModeOff: off gives no write an account, so the name
+// would be ignored). With none given,
+// ACCOUNT_MODE=single resolves the instance's one account, and every other
+// case resolves none: a write is then judged by WriteAccount.
+func (f *AccountFence) SessionAccount(ctx context.Context, named string) (string, error) {
+	if f == nil {
+		return "", nil
+	}
+	if f.mode == config.AccountModeOff {
+		if named != "" {
+			return "", fmt.Errorf("the account %s cannot be used: %w", named, ErrAccountModeOff)
+		}
+		return "", nil
+	}
+	if named != "" {
+		accounts, err := f.memberAccounts(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, a := range accounts {
+			if a == named {
+				return named, nil
+			}
+		}
+		return "", fmt.Errorf("no account with id %s has a member on this instance", named)
+	}
+	if f.mode != config.AccountModeSingle {
+		return "", nil
+	}
+	sole, _, err := f.SoleAccount(ctx)
+	return sole, err
+}
+
+func (f *AccountFence) memberAccounts(ctx context.Context) ([]string, error) {
+	if f.reader == nil {
+		return nil, fmt.Errorf("account fence: no reader for the instance's accounts (ACCOUNT_MODE=%s)", f.mode)
+	}
+	accounts, err := f.reader.AccountsWithMembers(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("account fence: list the accounts that have members: %w", err)
+	}
+	return accounts, nil
+}
+
+// writeRail names where a write with no account came from: the name its rail
+// gave with WithWriteRail, else the first calling function outside the
+// resource service and this file.
+func writeRail(ctx context.Context) string {
+	if rail, _ := ctx.Value(writeRailKey{}).(string); rail != "" {
+		return rail
+	}
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if fn := frame.Function; fn != "" && !fenceInternalFrame(fn) {
+			if i := strings.LastIndex(fn, "/"); i >= 0 {
+				fn = fn[i+1:]
+			}
+			return fn
+		}
+		if !more {
+			return "an unnamed rail"
+		}
+	}
+}
+
+func fenceInternalFrame(fn string) bool {
+	const pkg = "github.com/wepala/weos/v3/application."
+	if !strings.HasPrefix(fn, pkg) {
+		return strings.HasPrefix(fn, "runtime.")
+	}
+	rest := strings.TrimPrefix(fn, pkg)
+	return strings.HasPrefix(rest, "(*AccountFence).") || strings.HasPrefix(rest, "(*resourceService).") ||
+		strings.HasPrefix(rest, "writeRail") || strings.HasPrefix(rest, "(*resourceTypeService).seedFixtures")
+}

@@ -1412,3 +1412,76 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+// Finding wm-ycn4bs: outside ACCOUNT_MODE=off a preset's fixtures and the
+// records of an instance-scoped type are owned by "instance". They are the
+// reference data of every account, so a record that points at one must store
+// its display value whichever account the record is in.
+func TestSaveToProjection_AReferenceToAnInstanceOwnedRecordStoresItsDisplayValue(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, fixtureCreator string
+		projected            bool
+	}{
+		// A fixture a preset seeded has no creator. Its projection row fails
+		// the creator half of the projection lookup, so the canonical lookup
+		// answers.
+		{"a seeded fixture, through the canonical lookup", "", true},
+		{"a seeded fixture with no projection row yet", "", false},
+		// An instance-scoped record its referrer wrote: the projection lookup
+		// answers.
+		{"an instance record the same person wrote, through the projection lookup", "user-ruth", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, ctx := setupReferenceProjectionTest(t)
+			fixture := makeTestResourceForAgent(t, "urn:course:fixture", "course",
+				`{"@graph":[{"@id":"urn:course:fixture","@type":"Course","name":"Groceries"}]}`,
+				tc.fixtureCreator, entities.InstanceAccountID)
+			if tc.projected {
+				if err := repo.Save(ctx, fixture); err != nil {
+					t.Fatalf("save the fixture: %v", err)
+				}
+			} else if err := repo.db.Create(models.FromResource(fixture)).Error; err != nil {
+				t.Fatalf("insert the fixture: %v", err)
+			}
+
+			ci := makeTestResourceForAgent(t, "urn:course-instance:r1", "course-instance",
+				`{"name":"Weekly shop","courseId":"urn:course:fixture"}`, "user-ruth", "acct-harbor")
+			if err := repo.Save(ctx, ci); err != nil {
+				t.Fatalf("save the referring record: %v", err)
+			}
+			var row map[string]any
+			if err := repo.db.Table("course_instances").Where("id = ?", "urn:course-instance:r1").Take(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got := row["course_id_display"]; got == nil || fmt.Sprint(got) != "Groceries" {
+				t.Fatalf("course_id_display = %v, want Groceries", got)
+			}
+		})
+	}
+}
+
+// The account half of the boundary still holds for a record of another
+// person's account.
+func TestSaveToProjection_AReferenceToAnotherAccountsRecordStoresNoDisplayValue(t *testing.T) {
+	t.Parallel()
+	repo, ctx := setupReferenceProjectionTest(t)
+	other := makeTestResourceForAgent(t, "urn:course:theirs", "course", `{"name":"Private"}`, "user-ruth", "acct-other")
+	if err := repo.Save(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	ci := makeTestResourceForAgent(t, "urn:course-instance:r2", "course-instance",
+		`{"name":"Weekly shop","courseId":"urn:course:theirs"}`, "user-ruth", "acct-harbor")
+	if err := repo.Save(ctx, ci); err != nil {
+		t.Fatal(err)
+	}
+	var row map[string]any
+	if err := repo.db.Table("course_instances").Where("id = ?", "urn:course-instance:r2").Take(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := row["course_id_display"]; got != nil && fmt.Sprint(got) != "" {
+		t.Fatalf("course_id_display = %v, want none: the record is in another account", got)
+	}
+}

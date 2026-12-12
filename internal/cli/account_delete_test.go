@@ -18,9 +18,11 @@ package cli
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/wepala/weos/v3/application"
+	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 
 	"go.uber.org/fx"
@@ -109,4 +111,17 @@ func stopApp(t *testing.T, app *fx.App) {
 			t.Logf("stop the application: %v", err)
 		}
 	})
+}
+
+// Finding wm-9ftnrj: an erasure that left a table behind says what to do next.
+func TestIncompleteErasureMessage_NamesTheTablesAndTheRemedy(t *testing.T) {
+	msg := incompleteErasureMessage("acct-harbor", []string{"ledgers", "old_notes"})
+	for _, want := range []string{
+		"acct-harbor is INCOMPLETE", "2 table(s)", "ledgers, old_notes",
+		"Everything else of the account is erased", repositories.UnaddressedTableRemedy,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the message lacks %q:\n%s", want, msg)
+		}
+	}
 }

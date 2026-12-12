@@ -156,6 +156,11 @@ func init() {
 		"only resources created at or after this time (RFC 3339, or a date YYYY-MM-DD meaning 00:00 UTC)")
 	maintenanceAssignOwnerCmd.Flags().String("created-to", "",
 		"only resources created at or before this time (RFC 3339, or a date YYYY-MM-DD meaning that whole day, UTC)")
+	maintenanceAssignOwnerCmd.Flags().Bool("sole-account", false,
+		"adopt EVERY resource with no account, whoever created it, into the instance's one account "+
+			"(or into --account, which an instance that holds more than one account must name); takes no --created-by")
+	maintenanceAssignOwnerCmd.Flags().Int("limit", 0,
+		"with --sole-account: assign at most this many resources in this run (0 means all); the next run finishes the rest")
 	maintenanceAssignOwnerCmd.Flags().String("confirm-account", "",
 		"repeat the --account id; --write requires it when the --created-by agent is a member of more than one account")
 	maintenanceCmd.AddCommand(maintenanceAssignOwnerCmd)
@@ -172,6 +177,14 @@ func runMaintenanceAssignOwner(cmd *cobra.Command, _ []string) error {
 	confirm, _ := cmd.Flags().GetString("confirm-account")
 	fromFlag, _ := cmd.Flags().GetString("created-from")
 	toFlag, _ := cmd.Flags().GetString("created-to")
+	if sole, _ := cmd.Flags().GetBool("sole-account"); sole {
+		if createdBy != "" || fromFlag != "" || toFlag != "" {
+			return errors.New("assign-owner --sole-account selects every resource with no account; " +
+				"it takes no --created-by, --created-from or --created-to")
+		}
+		limit, _ := cmd.Flags().GetInt("limit")
+		return runMaintenanceAdoptSoleAccount(cmd, accountID, dryRun, limit)
+	}
 	if accountID == "" || createdBy == "" {
 		return errors.New("assign-owner needs both --account and --created-by")
 	}
@@ -237,6 +250,114 @@ func runMaintenanceAssignOwner(cmd *cobra.Command, _ []string) error {
 	// its own, so the operator needs to know what already landed.
 	printAssignOwnerReport(out, report)
 	return assignOwnerOutcome(report, err)
+}
+
+// runMaintenanceAdoptSoleAccount is `assign-owner --sole-account`: every
+// resource with no account joins the instance's one account, or the account
+// --account names.
+func runMaintenanceAdoptSoleAccount(cmd *cobra.Command, accountID string, dryRun bool, limit int) error {
+	if err := requireExplicitDSN("maintenance assign-owner --sole-account"); err != nil {
+		return err
+	}
+	appCfg := GetConfig().Config
+	var svc *application.OwnerBackfillService
+	if dryRun {
+		tx, done, err := openReadOnlyStore(cmd.Context(), appCfg.DatabaseDSN)
+		if err != nil {
+			return err
+		}
+		defer done()
+		svc = application.NewSoleAccountPlanner(gormdb.ProvideAccountFenceReader(tx))
+	} else {
+		started, stop, err := startOwnerBackfill(cmd.Context(), appCfg)
+		if err != nil {
+			return err
+		}
+		defer stop()
+		svc = started
+	}
+	report, err := svc.AdoptSoleAccount(cmd.Context(), application.AdoptSoleAccountCommand{
+		AccountID: accountID, DryRun: dryRun, Limit: limit,
+	})
+	printAdoptSoleAccountReport(cmd.OutOrStdout(), report)
+	return adoptSoleAccountOutcome(report, err, accountID)
+}
+
+// adoptSoleAccountOutcome decides the command's exit from what the run did.
+//
+// A run that only left rows for a reproject did its work and exits zero: the
+// report names the repair, and a start-up that runs this command must not be
+// stopped by rows only an offline reproject can mend. A refusal, a store that
+// kept failing, a resource whose assignment returned an error, and a row owned
+// by another account (which no command repairs) all exit non-zero, after
+// every other resource was assigned.
+func adoptSoleAccountOutcome(report application.AdoptSoleAccountReport, err error, accountID string) error {
+	switch {
+	case errors.Is(err, application.ErrSoleAccountAmbiguous):
+		return fmt.Errorf("refused: %s", report.Reason)
+	case errors.Is(err, application.ErrSoleAccountUnknown):
+		return fmt.Errorf("no account with id %s has a member on this instance", accountID)
+	case err != nil:
+		return err
+	}
+	if n := len(report.Failed); n > 0 {
+		return fmt.Errorf("%d resource(s) could not be assigned; each is listed above with its error", n)
+	}
+	if n := len(report.ForeignRows); n > 0 {
+		return fmt.Errorf("%d resource(s) have a projection row owned by another account; see the list above", n)
+	}
+	return nil
+}
+
+// printAdoptSoleAccountReport renders what a sole-account adoption found and
+// did. "nothing left to adopt" is the line a script reads for a finished
+// instance.
+func printAdoptSoleAccountReport(out io.Writer, r application.AdoptSoleAccountReport) {
+	if r.DryRun {
+		_, _ = fmt.Fprintln(out, "assign-owner --sole-account: DRY RUN — nothing was written. Re-run with --write to apply.")
+	}
+	_, _ = fmt.Fprintf(out, "the instance holds %d account(s) with members and %d record(s) with no account\n",
+		r.Accounts, r.Ownerless)
+	if r.Refused {
+		_, _ = fmt.Fprintf(out, "refused to adopt: %s\n", r.Reason)
+	}
+	if !r.DryRun {
+		if r.AccountID != "" {
+			_, _ = fmt.Fprintf(out, "assigned %d record(s) to account %s (%s)\n",
+				r.Assigned-r.AssignedToInstance, r.AccountID, oneEventEach)
+		}
+		if r.AssignedToInstance > 0 {
+			_, _ = fmt.Fprintf(out, "assigned %d record(s) of the instance's own to the instance\n", r.AssignedToInstance)
+		}
+		if r.Skipped > 0 {
+			_, _ = fmt.Fprintf(out, "skipped %d that gained an account during the run\n", r.Skipped)
+		}
+	}
+	if r.Left == 0 {
+		_, _ = fmt.Fprintln(out, "nothing left to adopt")
+	} else {
+		_, _ = fmt.Fprintf(out, "%d record(s) left with no account\n", r.Left)
+	}
+	printNeedsReproject(out, r.NeedsReproject)
+	printForeignRows(out, r.ForeignRows)
+	printAdoptionFailures(out, r.Failed)
+	if !r.DryRun {
+		_, _ = fmt.Fprintf(out, "took %s\n", r.Elapsed.Round(time.Millisecond))
+	}
+}
+
+// printAdoptionFailures lists the resources a sole-account adoption could
+// not assign. The run went on past each one.
+func printAdoptionFailures(out io.Writer, failed []application.AssignOwnerSkip) {
+	if len(failed) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(out, "\nThese resources could not be assigned, and still name no account. The run went on past them:")
+	for _, f := range failed {
+		_, _ = fmt.Fprintf(out, "  %s (%s): %s\n", f.ID, f.TypeSlug, f.Reason)
+	}
+	_, _ = fmt.Fprintln(out, "\nRun this command again. A resource that fails again with the same error needs its record")
+	_, _ = fmt.Fprintln(out, "looked at: `weos worker reproject`, with the instance stopped, rebuilds a record from its events.")
 }
 
 // startOwnerBackfill starts the application against the store, for a real

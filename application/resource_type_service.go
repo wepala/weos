@@ -670,6 +670,8 @@ func (s *resourceTypeService) seedFixtures(
 	if result.Seeded == nil {
 		result.Seeded = make(map[string]int)
 	}
+	// Fixtures are the instance's own reference data, not a person's.
+	ctx = WithInstanceWrite(ctx)
 	count := 0
 	for i, fixture := range pt.Fixtures {
 		// Schema validation is handled by ResourceService.Create.

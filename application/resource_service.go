@@ -83,6 +83,9 @@ type resourceService struct {
 	// batches opens the store transaction a WriteBatch chunk runs in. It is
 	// optional: without it WriteBatch writes one by one (resource_batch.go).
 	batches repositories.WriteTransactor
+	// fence decides the account of a write that named none (ACCOUNT_MODE).
+	// Nil, as in a service built by hand for a test, behaves as "off".
+	fence *AccountFence
 }
 
 // referencePropsFor returns the merged list of schema-declared and
@@ -236,6 +239,7 @@ func ProvideResourceService(params struct {
 	BehaviorSettings repositories.BehaviorSettingsRepository
 	LinkRegistry     *LinkRegistry                `optional:"true"`
 	Batches          repositories.WriteTransactor `optional:"true"`
+	Fence            *AccountFence                `optional:"true"`
 }) ResourceService {
 	return &resourceService{
 		repo:             params.Repo,
@@ -251,6 +255,7 @@ func ProvideResourceService(params struct {
 		behaviorSettings: params.BehaviorSettings,
 		linkRegistry:     params.LinkRegistry,
 		batches:          params.Batches,
+		fence:            params.Fence,
 	}
 }
 
@@ -289,6 +294,11 @@ func (s *resourceService) Create(
 	if ident := auth.AgentFromCtx(ctx); ident != nil {
 		createdBy = ident.AgentID
 		accountID = ident.ActiveAccountID
+	}
+	// A write that names no account is stamped or refused by the instance's
+	// ACCOUNT_MODE, and an instance-scoped record is the instance's own.
+	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
+		return nil, err
 	}
 
 	entityID := identity.NewResource(cmd.TypeSlug)
@@ -451,8 +461,11 @@ func (s *resourceService) checkInstanceAccess(
 	if identity == nil {
 		return nil // system context (CLI/MCP) — allow
 	}
-	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account
-	if entity.AccountID() != "" {
+	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
+	// A notification is its recipient's alone and is never reached this way:
+	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
+	// of that account must still not read a member's notification.
+	if entity.AccountID() != "" && entity.TypeSlug() != NotificationTypeSlug {
 		role, _ := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
 		if role == "admin" || role == "owner" {
 			return nil
