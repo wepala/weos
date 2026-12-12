@@ -58,6 +58,9 @@ const (
 	// store that fails every write must not be tried once per resource through
 	// years of history.
 	adoptionMaxConsecutiveFailures = 10
+	// adoptionProgressInterval is how many assignments a run makes between two
+	// progress lines in the log.
+	adoptionProgressInterval = 500
 )
 
 // AdoptSoleAccountCommand selects every live resource with no account.
@@ -160,6 +163,10 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		return report, fmt.Errorf("adopt into the sole account: %w", err)
 	}
 	everyone := func(*entities.Resource) bool { return true }
+	every := s.adoptionProgressEvery
+	if every <= 0 {
+		every = adoptionProgressInterval
+	}
 	failuresInARow := 0
 	for _, r := range ownerless {
 		if err := ctx.Err(); err != nil {
@@ -201,6 +208,11 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 			report.Assigned++
 			if instance {
 				report.AssignedToInstance++
+			}
+			if report.Assigned%every == 0 {
+				s.logger.Info(ctx, "sole-account adoption progress",
+					"assigned", report.Assigned, "ownerless", report.Ownerless,
+					"elapsed", time.Since(started).Round(time.Millisecond).String())
 			}
 		case gainedOwner:
 			report.Skipped++

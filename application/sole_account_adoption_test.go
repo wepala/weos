@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wepala/weos/v3/domain/repositories"
@@ -265,5 +267,60 @@ func TestAdoptSoleAccount_ARunOfFailuresStopsTheRun(t *testing.T) {
 	}
 	if len(report.Failed) != adoptionMaxConsecutiveFailures {
 		t.Fatalf("the run tried %d resources before it stopped, want %d", len(report.Failed), adoptionMaxConsecutiveFailures)
+	}
+}
+
+// levelLog records every line a run logged, with its level.
+type levelLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *levelLog) add(level, msg string, kv []any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	line := level + " " + msg
+	for i := 0; i+1 < len(kv); i += 2 {
+		line += fmt.Sprintf(" %v=%v", kv[i], kv[i+1])
+	}
+	l.lines = append(l.lines, line)
+}
+
+func (l *levelLog) Debug(_ context.Context, msg string, kv ...any) { l.add("debug", msg, kv) }
+func (l *levelLog) Info(_ context.Context, msg string, kv ...any)  { l.add("info", msg, kv) }
+func (l *levelLog) Warn(_ context.Context, msg string, kv ...any)  { l.add("warn", msg, kv) }
+func (l *levelLog) Error(_ context.Context, msg string, kv ...any) { l.add("error", msg, kv) }
+
+func (l *levelLog) with(level, text string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range l.lines {
+		if strings.HasPrefix(line, level+" ") && strings.Contains(line, text) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// Finding wm-qwmiop: a long adoption says how far it is.
+func TestAdoptSoleAccount_LogsItsProgress(t *testing.T) {
+	ids := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		ids = append(ids, fmt.Sprintf("urn:task:%d", i))
+	}
+	h := adoptionHarness(t, nil, []string{"urn:account:owner"}, ids...)
+	log := &levelLog{}
+	h.svc.logger = log
+	h.svc.adoptionProgressEvery = 2
+	if _, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	progress := log.with("info", "sole-account adoption progress")
+	if len(progress) != 2 {
+		t.Fatalf("progress lines = %d, want one after 2 and one after 4 assignments:\n%s", len(progress), strings.Join(log.lines, "\n"))
+	}
+	if !strings.Contains(progress[0], "assigned=2") || !strings.Contains(progress[0], "ownerless=5") {
+		t.Errorf("the first progress line does not say how far the run is: %s", progress[0])
 	}
 }

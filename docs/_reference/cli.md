@@ -441,6 +441,19 @@ what an operator runs by hand when that start refused.
 - `--limit <n>` stops after `n` assignments. The next run finishes the rest, and a run that finds
   nothing prints `nothing left to adopt` and writes nothing.
 
+**How long it takes, and how to size `--limit`.** Each record costs one event, one read-back and
+one synchronous projection. Measured on a development laptop: 20,000 records in 11 seconds on SQLite
+(0.55 ms each), and 5,000 records in 29 seconds on a local PostgreSQL (5.9 ms each). A binary that
+also projects into a knowledge graph is slower: 1.4 ms each on SQLite. The run logs
+`sole-account adoption progress` every 500 assignments, with `assigned`, `ownerless` and `elapsed`,
+and one summary line at its end.
+
+A run with no `--limit` adopts everything in one pass. Where something stops a process that takes too
+long (a supervisor's start timeout, a job's deadline), give each run a limit it can finish: allow
+2 ms for each record on SQLite and 10 ms on PostgreSQL. A 60-second budget is `--limit 30000` on
+SQLite and `--limit 6000` on PostgreSQL. Run the preview first: it prints how many records name no
+account. Run the command again until it prints `nothing left to adopt`.
+
 **What a run that could not finish says.** One resource that cannot be assigned does not stop the
 others. The run assigns the rest, lists each resource it could not assign with the error, and exits
 non-zero. It stops early only when 10 assignments in a row fail, which means the store is failing.

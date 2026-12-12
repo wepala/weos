@@ -264,6 +264,9 @@ type OwnerBackfillService struct {
 	eventStore  domain.EventStore
 	dispatcher  *domain.EventDispatcher
 	logger      entities.Logger
+	// adoptionProgressEvery is how many assignments a sole-account adoption
+	// makes between two progress lines; zero means adoptionProgressInterval.
+	adoptionProgressEvery int
 }
 
 // ProvideOwnerBackfillService wires the service from the container.
