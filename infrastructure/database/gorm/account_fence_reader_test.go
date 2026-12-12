@@ -1,0 +1,119 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package gorm
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wepala/weos/v3/infrastructure/models"
+)
+
+func TestProjectionManager_EnsureTableIndexesTheAccount(t *testing.T) {
+	f := newPurgeFixture(t)
+	var n int64
+	f.must(f.db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+		accountIndexName("recipes")).Scan(&n).Error)
+	if n != 1 {
+		t.Fatalf("the recipes table has %d account index(es) named %s, want 1", n, accountIndexName("recipes"))
+	}
+	// A second pass over a table that has the index changes nothing.
+	f.must(f.pm.EnsureTable(context.Background(), "recipe", []byte(`{"type":"object","properties":{"name":{"type":"string"}}}`), nil))
+	f.must(f.db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+		accountIndexName("recipes")).Scan(&n).Error)
+	if n != 1 {
+		t.Fatalf("a second pass left %d account index(es), want 1", n)
+	}
+}
+
+func TestAccountIndexName_FitsPostgresNamesAndStaysDistinct(t *testing.T) {
+	if got := accountIndexName("recipes"); got != "idx_recipes_account_id" {
+		t.Errorf("a short table's index is %q, want idx_recipes_account_id", got)
+	}
+	long := strings.Repeat("planned_loan_payment_", 4)
+	a, b := accountIndexName(long+"a"), accountIndexName(long+"b")
+	if len(a) > 63 || len(b) > 63 {
+		t.Errorf("a long table's index name outruns 63 bytes: %d, %d", len(a), len(b))
+	}
+	if a == b {
+		t.Errorf("two long tables share the index name %q", a)
+	}
+}
+
+func TestAccountFenceReader_ReadsTheAccountsAndTheRecordsWithNone(t *testing.T) {
+	f := newPurgeFixture(t)
+	ctx := context.Background()
+	reader := ProvideAccountFenceReader(f.db)
+
+	accounts, err := reader.AccountsWithMembers(ctx)
+	f.must(err)
+	if len(accounts) != 0 {
+		t.Fatalf("an instance nobody has joined lists the accounts %v", accounts)
+	}
+	f.account("acct-harbor")
+	f.account("acct-quay")
+	f.person("agent-1", "acct-harbor")
+	f.person("agent-2", "acct-harbor")
+	f.person("agent-3", "acct-quay")
+	accounts, err = reader.AccountsWithMembers(ctx)
+	f.must(err)
+	if len(accounts) != 2 || accounts[0] != "acct-harbor" || accounts[1] != "acct-quay" {
+		t.Fatalf("accounts with members = %v, want [acct-harbor acct-quay]", accounts)
+	}
+
+	now := time.Now()
+	gone := now
+	f.must(f.db.Create(&[]models.Resource{
+		{ID: "urn:recipe:1", TypeSlug: "recipe", Data: "{}", Status: "active", CreatedAt: now},
+		{ID: "urn:recipe:2", TypeSlug: "recipe", Data: "{}", Status: "active", CreatedAt: now, AccountID: "acct-harbor"},
+		{ID: "urn:note:1", TypeSlug: "note", Data: "{}", Status: "active", CreatedAt: now},
+		{ID: "urn:recipe:3", TypeSlug: "recipe", Data: "{}", Status: "active", CreatedAt: now, DeletedAt: &gone},
+	}).Error)
+
+	n, err := reader.CountOwnerless(ctx)
+	f.must(err)
+	if n != 2 {
+		t.Fatalf("records with no account = %d, want 2 (a deleted one and an owned one are not counted)", n)
+	}
+	found, err := reader.FindOwnerless(ctx, 0)
+	f.must(err)
+	if len(found) != 2 || found[0].ID != "urn:note:1" || found[1].ID != "urn:recipe:1" {
+		t.Fatalf("found = %+v, want the note and then the recipe", found)
+	}
+	limited, err := reader.FindOwnerless(ctx, 1)
+	f.must(err)
+	if len(limited) != 1 {
+		t.Fatalf("a limit of 1 returned %d", len(limited))
+	}
+
+	tables, err := reader.AccountTables(ctx, "instance")
+	f.must(err)
+	byName := map[string]int{}
+	for i, table := range tables {
+		byName[table.Name] = i
+		if strings.HasPrefix(table.Name, "sqlite_") {
+			t.Errorf("the database's own table %s is listed as one of the instance's", table.Name)
+		}
+	}
+	resources := tables[byName["resources"]]
+	if !resources.HasAccount || resources.Rows != 4 || resources.Ownerless != 3 || resources.InstanceOwned != 0 {
+		t.Errorf("resources = %+v, want an account column, 4 rows, 3 with no account", resources)
+	}
+	if agents := tables[byName["agents"]]; agents.HasAccount {
+		t.Errorf("agents = %+v, want a table reported as carrying no account", agents)
+	}
+}
