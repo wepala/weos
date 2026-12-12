@@ -61,10 +61,42 @@ func (r *AccountFenceReader) AccountsWithMembers(ctx context.Context) ([]string,
 
 const ownerlessResource = "(account_id = '' OR account_id IS NULL) AND deleted_at IS NULL"
 
+// CountOwnerless counts the live records with no account: the canonical
+// records, and the projection rows of owned records that missed their owner.
+// The read fence filters the projection tables, not the canonical one, so a
+// projection row with no account would be hidden from its person once the
+// fence armed; it holds the fence back exactly as a canonical record does. A
+// projection row is any row of a table with an account_id whose id is a live
+// resource's, which keeps the identity tables (whose ids are no resource's)
+// out of the count.
 func (r *AccountFenceReader) CountOwnerless(ctx context.Context) (int, error) {
+	db := r.db.WithContext(ctx)
 	var n int64
-	err := r.db.WithContext(ctx).Model(&models.Resource{}).Where(ownerlessResource).Count(&n).Error
-	return int(n), err
+	if err := db.Model(&models.Resource{}).Where(ownerlessResource).Count(&n).Error; err != nil {
+		return 0, err
+	}
+	tables, err := db.Migrator().GetTables()
+	if err != nil {
+		return 0, fmt.Errorf("list the tables: %w", err)
+	}
+	for _, table := range tables {
+		if table == "resources" || strings.HasPrefix(table, "sqlite_") || strings.HasPrefix(table, "pg_") ||
+			!db.Migrator().HasColumn(table, "account_id") || !db.Migrator().HasColumn(table, "id") {
+			continue
+		}
+		var rows int64
+		err := db.Table(table).
+			Where("(account_id = '' OR account_id IS NULL)").
+			Where(fmt.Sprintf("EXISTS (SELECT 1 FROM resources WHERE resources.id = %s.id "+
+				"AND resources.account_id <> '' AND resources.account_id IS NOT NULL "+
+				"AND resources.deleted_at IS NULL)", table)).
+			Count(&rows).Error
+		if err != nil {
+			return 0, fmt.Errorf("count the rows with no account in %s: %w", table, err)
+		}
+		n += rows
+	}
+	return int(n), nil
 }
 
 func (r *AccountFenceReader) FindOwnerless(ctx context.Context, limit int) ([]repositories.OwnerlessResource, error) {

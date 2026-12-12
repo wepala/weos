@@ -24,6 +24,10 @@ var (
 	// ErrInvalidAccountMode is returned when AccountMode has an invalid value.
 	ErrInvalidAccountMode = errors.New("invalid ACCOUNT_MODE, must be one of: off, single, shared")
 
+	// ErrInvalidAccountVisibility is returned when AccountVisibility has an
+	// invalid value.
+	ErrInvalidAccountVisibility = errors.New("invalid ACCOUNT_VISIBILITY, must be one of: member, account")
+
 	// ErrInvalidLogLevel is returned when LogLevel has an invalid value.
 	ErrInvalidLogLevel = errors.New("invalid log level, must be one of: debug, info, warn, error")
 )

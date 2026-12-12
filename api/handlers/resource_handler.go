@@ -76,6 +76,11 @@ func (h *ResourceHandler) Create(c echo.Context) error {
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
 		}
+		// A record outside the caller's account answers as one that does not
+		// exist (the account fence), and so does one that does not.
+		if errors.Is(err, repositories.ErrNotFound) {
+			return respondError(c, http.StatusNotFound, "resource not found")
+		}
 		if errors.Is(err, application.ErrValidation) {
 			return respondError(c, http.StatusBadRequest, err.Error())
 		}
@@ -312,6 +317,9 @@ func (h *ResourceHandler) Delete(c echo.Context) error {
 	if err := h.resourceService.Delete(c.Request().Context(), cmd); err != nil {
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
+		}
+		if errors.Is(err, repositories.ErrNotFound) {
+			return respondError(c, http.StatusNotFound, "resource not found")
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}

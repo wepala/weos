@@ -10,10 +10,18 @@ import (
 
 const devAgentHeader = "X-Dev-Agent"
 
+// devAccountHeader names the account a dev-mode request acts in. Dev mode has
+// no session to switch, so this header is its way to change the account a
+// person works in: it is honoured only when the person is a member of it, and
+// otherwise ignored.
+const devAccountHeader = "X-Dev-Account"
+
 // SoftAuth returns Echo middleware for dev mode (OAuth disabled).
 // If the request carries an X-Dev-Agent header with a seeded user's email,
 // the middleware resolves the user and injects auth.Identity into the context.
 // If the header is absent, the request passes through anonymously.
+// The request acts in the first account the user is a member of, or in the
+// account an X-Dev-Account header names when the user is a member of it.
 func SoftAuth(
 	credRepo authrepos.CredentialRepository,
 	agentRepo authrepos.AgentRepository,
@@ -47,9 +55,23 @@ func SoftAuth(
 			}
 
 			activeAccountID := ""
+			var memberOf []string
 			accounts, err := accountRepo.FindByMember(ctx, agent.GetID())
 			if err == nil && len(accounts) > 0 {
 				activeAccountID = accounts[0].GetID()
+				for _, a := range accounts {
+					memberOf = append(memberOf, a.GetID())
+				}
+			}
+			// The account the request asks to act in, when the person is a
+			// member of it.
+			if want := c.Request().Header.Get(devAccountHeader); want != "" {
+				for _, id := range memberOf {
+					if id == want {
+						activeAccountID = want
+						break
+					}
+				}
 			}
 
 			identity := &auth.Identity{

@@ -56,10 +56,20 @@ import (
 // It is entities.InstanceAccountID, named here for the callers of the fence.
 const InstanceAccountID = entities.InstanceAccountID
 
-// AccountScopeInstance, as PresetResourceType.AccountScope, declares a type
-// instance-scoped: its records are the instance's own. The empty value is the
-// default, a type whose records belong to an account.
-const AccountScopeInstance = "instance"
+// The values of PresetResourceType.AccountScope. The empty value is the
+// default, a type whose records belong to an account and are read inside it as
+// the instance's ACCOUNT_VISIBILITY says.
+const (
+	// AccountScopeInstance declares a type instance-scoped: its records are
+	// the instance's own.
+	AccountScopeInstance = "instance"
+	// AccountScopeMember declares a type member-private: inside the account
+	// fence a record is read by its creator, or a member holding a read grant.
+	AccountScopeMember = "member"
+	// AccountScopeAccount declares a type account-shared: every member and
+	// agent of the account reads its records.
+	AccountScopeAccount = "account"
+)
 
 type instanceWriteKey struct{}
 
@@ -195,6 +205,41 @@ func AccountForAgent(ctx context.Context, accounts authrepos.AccountRepository, 
 	}
 }
 
+// ScopeFromContext is the read scope of the caller on ctx, the one boundary
+// every read of a signed-in person or of a named account draws:
+//
+//   - a caller with an identity reads as that agent, in its active account;
+//   - work SystemForAccount named an account for, with no actor, reads every
+//     row of that account (AccountWide);
+//   - any other caller is the system, and gets nil.
+//
+// The repository applies it: unarmed, as the per-member rule it always was
+// (an AccountWide scope reads as nil does); armed, inside the account fence.
+// A rail that reads for a caller passes this, never a scope of its own.
+func ScopeFromContext(ctx context.Context) *repositories.VisibilityScope {
+	if identity := auth.AgentFromCtx(ctx); identity != nil {
+		return &repositories.VisibilityScope{AgentID: identity.AgentID, AccountID: identity.ActiveAccountID}
+	}
+	if account := writeAccountFrom(ctx); account != "" {
+		return &repositories.VisibilityScope{AccountID: account, AccountWide: true}
+	}
+	return nil
+}
+
+// AccountWideScope is the read scope of work done for the account the caller
+// on ctx works in — the signed-in person's active account, or the one
+// SystemForAccount named: every row of that account, whoever created it. It is
+// the scope of a rail that maintains an account's derived records (a ledger's
+// write side), which must see every row of the account it maintains or write
+// a second copy of the one it missed. It is nil for the system.
+func AccountWideScope(ctx context.Context) *repositories.VisibilityScope {
+	scope := ScopeFromContext(ctx)
+	if scope == nil || scope.AccountID == "" {
+		return nil
+	}
+	return &repositories.VisibilityScope{AccountID: scope.AccountID, AccountWide: true}
+}
+
 // AccountFence decides the account of a write that named none, and holds
 // whether the instance's history is fully owned.
 type AccountFence struct {
@@ -202,6 +247,15 @@ type AccountFence struct {
 	reader         repositories.AccountFenceReader
 	logger         entities.Logger
 	instanceScoped map[string]bool
+	// visibility is the instance's ACCOUNT_VISIBILITY, and scopes the
+	// AccountScope each type declares: together they say who inside an
+	// account reads a type's records once the fence is armed.
+	visibility string
+	scopes     map[string]string
+	// instanceAdmin is INSTANCE_ADMIN_ACCOUNT: the account whose owners and
+	// admins change the instance's own records. Empty, the instance names
+	// none.
+	instanceAdmin string
 	// armed is set once a check found no record without an account. The read
 	// fence applies only then: until an instance's old history is adopted, a
 	// predicate on the account would hide a person's own records from them.
@@ -252,6 +306,12 @@ func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {
 		scoped = p.Registry.InstanceScopedTypes()
 	}
 	fence := NewAccountFence(p.Config.EffectiveAccountMode(), p.Reader, p.Logger, scoped)
+	var declared map[string]string
+	if p.Registry != nil {
+		declared = p.Registry.AccountScopes()
+	}
+	fence.SetReadVisibility(p.Config.EffectiveAccountVisibility(), declared)
+	fence.instanceAdmin = strings.TrimSpace(p.Config.InstanceAdminAccountID)
 	if p.Lifecycle != nil && fence.mode != config.AccountModeOff && p.Reader != nil {
 		p.Lifecycle.Append(fx.Hook{OnStart: func(ctx context.Context) error {
 			left, err := fence.Refresh(ctx)
@@ -279,6 +339,61 @@ func NewAccountFence(
 		mode = config.AccountModeOff
 	}
 	return &AccountFence{mode: mode, reader: reader, logger: logger, instanceScoped: instanceScoped}
+}
+
+// SetReadVisibility sets who inside an account reads a type's records once the
+// fence is armed: visibility is the instance's ACCOUNT_VISIBILITY, declared
+// the AccountScope each type declares. The container sets it at start; a test
+// that builds a fence by hand sets it here.
+func (f *AccountFence) SetReadVisibility(visibility string, declared map[string]string) {
+	f.visibility = visibility
+	f.scopes = declared
+}
+
+// ScopeFromContext is ScopeFromContext, as the repository's read fence asks
+// it (repositories.ReadFence).
+func (f *AccountFence) ScopeFromContext(ctx context.Context) *repositories.VisibilityScope {
+	return ScopeFromContext(ctx)
+}
+
+// SharedInAccount reports whether every member and agent of an account reads
+// a type's records in it (repositories.ReadFence). A notification is its
+// recipient's whatever its preset declares; a member-private type is read by
+// its creator or a grant holder; an account-shared or instance-scoped type by
+// everyone in the account; any other type as ACCOUNT_VISIBILITY says.
+func (f *AccountFence) SharedInAccount(typeSlug string) bool {
+	if f == nil || typeSlug == NotificationTypeSlug {
+		return false
+	}
+	switch f.scopes[typeSlug] {
+	case AccountScopeMember:
+		return false
+	case AccountScopeAccount, AccountScopeInstance:
+		return true
+	}
+	if f.instanceScoped[typeSlug] {
+		return true
+	}
+	return f.visibility == config.AccountVisibilityAccount
+}
+
+// InstanceAdminAccount is INSTANCE_ADMIN_ACCOUNT, the account whose owners and
+// admins change the instance's own records; "" when the instance names none.
+func (f *AccountFence) InstanceAdminAccount() string {
+	if f == nil {
+		return ""
+	}
+	return f.instanceAdmin
+}
+
+var _ repositories.ReadFence = (*AccountFence)(nil)
+
+// wireReadFence gives the resource repository the fence its reads apply. A
+// repository that cannot take one (a test double) is left unfenced.
+func wireReadFence(repo repositories.ResourceRepository, fence *AccountFence) {
+	if r, ok := repo.(interface{ SetReadFence(repositories.ReadFence) }); ok {
+		r.SetReadFence(fence)
+	}
 }
 
 // Mode is the instance's ACCOUNT_MODE.

@@ -148,6 +148,14 @@ type Config struct {
 	// AccountModeOff and its siblings.
 	AccountMode string
 
+	// AccountVisibility (ACCOUNT_VISIBILITY) says who inside one account reads
+	// a record of a type that declares no visibility of its own, once the read
+	// fence is armed: "member" (the default) keeps the per-member rule — the
+	// record's creator, or a member holding a read grant — inside the account
+	// predicate; "account" lets every member and agent of the account read it.
+	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
+	AccountVisibility string
+
 	// Server holds configuration for the HTTP server.
 	Server ServerConfig
 
@@ -680,6 +688,28 @@ const (
 	AccountModeShared = "shared"
 )
 
+// The values of ACCOUNT_VISIBILITY: who inside one account reads a record of a
+// type that declares no visibility of its own.
+const (
+	// AccountVisibilityMember keeps the per-member rule inside the account
+	// fence: the record's creator, or a member holding a read grant. It is the
+	// default, so a product that sets only ACCOUNT_MODE gains only the account
+	// predicate.
+	AccountVisibilityMember = "member"
+	// AccountVisibilityAccount lets every member and agent of the account read
+	// the account's records.
+	AccountVisibilityAccount = "account"
+)
+
+// EffectiveAccountVisibility is AccountVisibility with the empty value read as
+// "member".
+func (c Config) EffectiveAccountVisibility() string {
+	if c.AccountVisibility == "" {
+		return AccountVisibilityMember
+	}
+	return c.AccountVisibility
+}
+
 // EffectiveAccountMode is AccountMode with the empty value read as "off".
 func (c Config) EffectiveAccountMode() string {
 	if c.AccountMode == "" {
@@ -688,16 +718,21 @@ func (c Config) EffectiveAccountMode() string {
 	return c.AccountMode
 }
 
-// ValidateAccountMode refuses an ACCOUNT_MODE that is not one of the defined
-// values. The start path calls it on its own (the account fence's provider)
+// ValidateAccountMode refuses an ACCOUNT_MODE, or an ACCOUNT_VISIBILITY, that
+// is not one of the defined values. The start path calls it on its own (the account fence's provider)
 // because nothing on that path calls Validate: an unknown mode must stop the
 // start rather than be read as one of the others.
 func (c Config) ValidateAccountMode() error {
 	switch c.AccountMode {
 	case "", AccountModeOff, AccountModeSingle, AccountModeShared:
-		return nil
 	default:
 		return fmt.Errorf("%w (got %q)", ErrInvalidAccountMode, c.AccountMode)
+	}
+	switch c.AccountVisibility {
+	case "", AccountVisibilityMember, AccountVisibilityAccount:
+		return nil
+	default:
+		return fmt.Errorf("%w (got %q)", ErrInvalidAccountVisibility, c.AccountVisibility)
 	}
 }
 
@@ -1016,6 +1051,9 @@ func (c *Config) LoadFromEnvironment() {
 
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_MODE"))); v != "" {
 		c.AccountMode = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
+		c.AccountVisibility = v
 	}
 
 	if v := os.Getenv("OXIGRAPH_URL"); v != "" {

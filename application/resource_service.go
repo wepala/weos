@@ -9,6 +9,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/identity"
 	"github.com/wepala/weos/v3/pkg/jsonld"
 
@@ -367,8 +368,10 @@ func (s *resourceService) Create(
 	return entity, nil
 }
 
+// buildVisibilityScope is the read scope of a listing: ScopeFromContext, which
+// the repository applies inside the account fence once it is armed.
 func (s *resourceService) buildVisibilityScope(ctx context.Context) *repositories.VisibilityScope {
-	return visibilityScopeFromContext(ctx)
+	return ScopeFromContext(ctx)
 }
 
 // visibilityScopeFromContext is the read scope of the caller on ctx: nil for a
@@ -409,7 +412,9 @@ func (s *resourceService) FilterAccessibleResourceIDs(
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	scope := s.buildVisibilityScope(ctx)
+	// The graph filter keeps the per-agent rule of the identity alone; its
+	// account fence is story wm-lj4hjr.4's (one graph store per account).
+	scope := visibilityScopeFromContext(ctx)
 	if scope == nil {
 		out := make([]string, len(ids))
 		copy(out, ids)
@@ -471,6 +476,64 @@ func (s *resourceService) checkInstanceAccess(
 	if identity == nil {
 		return nil // system context (CLI/MCP) — allow
 	}
+	if entity.AccountID() == InstanceAccountID && s.fence.Mode() != config.AccountModeOff {
+		return s.checkInstanceRecordAccess(ctx, identity, action)
+	}
+	if !s.fence.Armed() {
+		return s.checkMemberAccess(ctx, identity, entity, action)
+	}
+	// The read fence. The repository already answers a record outside the
+	// caller's account as not found; this is the same rule for a record handed
+	// in some other way.
+	if entity.AccountID() != identity.ActiveAccountID {
+		return fmt.Errorf("resource %q: %w", entity.GetID(), repositories.ErrNotFound)
+	}
+	if action == "read" && s.fence.SharedInAccount(entity.TypeSlug()) {
+		return nil
+	}
+	err := s.checkMemberAccess(ctx, identity, entity, action)
+	if action == "read" && errors.Is(err, entities.ErrAccessDenied) {
+		// A record the caller may not read is not confirmed to exist.
+		return fmt.Errorf("resource %q: %w", entity.GetID(), repositories.ErrNotFound)
+	}
+	return err
+}
+
+// checkInstanceRecordAccess decides access to a record the instance owns
+// (InstanceAccountID): every caller reads it; only an owner or admin of the
+// instance's admin account (INSTANCE_ADMIN_ACCOUNT) changes it. An instance
+// that names no admin account keeps the rule it had: a record the instance
+// wrote names no creator, so any member may change it, and a rail that must
+// narrow that (mini-me's assistant route) checks its caller itself.
+func (s *resourceService) checkInstanceRecordAccess(
+	ctx context.Context, identity *auth.Identity, action string,
+) error {
+	if action == "read" {
+		return nil
+	}
+	admin := s.fence.InstanceAdminAccount()
+	if admin == "" {
+		return nil
+	}
+	if identity.ActiveAccountID != admin {
+		return entities.ErrAccessDenied
+	}
+	role, err := s.accountRepo.FindMemberRole(ctx, admin, identity.AgentID)
+	if err != nil {
+		return fmt.Errorf("read the role of %s in the instance's admin account: %w", identity.AgentID, err)
+	}
+	if role != "owner" && role != "admin" {
+		return entities.ErrAccessDenied
+	}
+	return nil
+}
+
+// checkMemberAccess is the per-member rule: an owner or admin of the record's
+// account, its creator, a holder of a grant, or anyone for a record with no
+// creator.
+func (s *resourceService) checkMemberAccess(
+	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
+) error {
 	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
 	// A notification is its recipient's alone and is never reached this way:
 	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin

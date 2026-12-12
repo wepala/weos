@@ -136,3 +136,29 @@ func TestAccountFenceReader_ProbesForTheMembersTableOnlyUntilItExists(t *testing
 		t.Fatal("the members table was found and not remembered: every later write probes for it again")
 	}
 }
+
+// TestAccountFenceReader_CountsAProjectionRowThatMissedItsOwner pins that an
+// owned record whose projection row names no account holds the fence back:
+// the read fence filters the projection row, so arming over it would hide
+// the record from its person. A row owned as its record is, and the identity
+// tables, are not counted.
+func TestAccountFenceReader_CountsAProjectionRowThatMissedItsOwner(t *testing.T) {
+	f := newPurgeFixture(t)
+	ctx := context.Background()
+	reader := ProvideAccountFenceReader(f.db)
+	f.account("acct-harbor")
+	f.person("agent-1", "acct-harbor")
+	f.recipe("urn:recipe:owned", "acct-harbor", "agent-1")
+	n, err := reader.CountOwnerless(ctx)
+	f.must(err)
+	if n != 0 {
+		t.Fatalf("an instance whose every record and row names an account counts %d without one", n)
+	}
+	f.recipe("urn:recipe:gap", "acct-harbor", "agent-1")
+	f.must(f.db.Exec("UPDATE recipes SET account_id = '' WHERE id = ?", "urn:recipe:gap").Error)
+	n, err = reader.CountOwnerless(ctx)
+	f.must(err)
+	if n != 1 {
+		t.Fatalf("an owned record whose projection row names no account counts %d, want 1", n)
+	}
+}

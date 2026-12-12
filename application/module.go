@@ -187,6 +187,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// none, and whether the instance's history is fully owned.
 		fx.Provide(gorm.ProvideAccountFenceReader),
 		fx.Provide(ProvideAccountFence),
+		// The read half of the fence: the repository fences every scoped read
+		// by account once the fence is armed.
+		fx.Invoke(wireReadFence),
 		fx.Provide(ProvideResourceService),
 		fx.Provide(ProvideResourcePermissionService),
 		fx.Provide(ProvideKnowledgeGraphService),

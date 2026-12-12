@@ -36,11 +36,40 @@ type SortOptions struct {
 }
 
 // VisibilityScope limits query results to resources the caller can access.
-// When nil, no filtering is applied (system/CLI/MCP context).
+// When nil, no filtering is applied (system/CLI/MCP context), unless the
+// repository's read fence is armed and the context names an account: the read
+// is then fenced to that account (see ReadFence).
 type VisibilityScope struct {
 	AgentID   string
 	AccountID string
 	IsAdmin   bool
+	// AccountWide marks system work done for one account (application.
+	// SystemForAccount with no actor): it reads every row of AccountID,
+	// whoever created it, and no per-member rule applies. While the read fence
+	// is not armed it reads as a nil scope does.
+	AccountWide bool
+}
+
+// ReadFence is the account fence as a repository reads it (ACCOUNT_MODE). It
+// is armed once every record of the instance names an account; until then a
+// repository reads exactly as it did before the fence existed.
+//
+// Armed, a scoped read sees only the rows of the scope's account and the rows
+// the instance owns (entities.InstanceAccountID), and a read by id of any
+// other row answers ErrNotFound — the answer a row that does not exist gets,
+// so an id outside the caller's account cannot be probed. A read that passes
+// no scope is fenced to the account its context names (ScopeFromContext), and
+// is the system's, unfenced, when the context names none.
+type ReadFence interface {
+	// Armed reports whether reads are fenced by account.
+	Armed() bool
+	// ScopeFromContext is the read scope of the caller on ctx, or nil for a
+	// system caller that names no account.
+	ScopeFromContext(ctx context.Context) *VisibilityScope
+	// SharedInAccount reports whether every member and agent of an account
+	// reads the type's records in that account. When false the per-member
+	// rule (creator, or a read grant) applies inside the account as well.
+	SharedInAccount(typeSlug string) bool
 }
 
 // ResourceIDFinder is implemented by a ResourceRepository that reads many

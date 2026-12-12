@@ -564,3 +564,29 @@ func TestValidate_RefusesAnAccountModeNobodyDefined(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalidAccountMode", err)
 	}
 }
+
+func TestLoadFromEnvironment_AccountVisibility(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"", AccountVisibilityMember},
+		{"member", AccountVisibilityMember},
+		{" Account ", AccountVisibilityAccount},
+	} {
+		t.Setenv("ACCOUNT_VISIBILITY", tc.env)
+		cfg := Default()
+		cfg.LoadFromEnvironment()
+		if err := cfg.ValidateAccountMode(); err != nil {
+			t.Fatalf("ACCOUNT_VISIBILITY=%q: %v", tc.env, err)
+		}
+		if got := cfg.EffectiveAccountVisibility(); got != tc.want {
+			t.Errorf("ACCOUNT_VISIBILITY=%q: visibility = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestValidateAccountMode_RefusesAnAccountVisibilityNobodyDefined(t *testing.T) {
+	cfg := Default()
+	cfg.AccountVisibility = "household"
+	if err := cfg.ValidateAccountMode(); !errors.Is(err, ErrInvalidAccountVisibility) {
+		t.Fatalf("err = %v, want ErrInvalidAccountVisibility", err)
+	}
+}
