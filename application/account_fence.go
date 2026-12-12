@@ -27,6 +27,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
 	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
 	"go.uber.org/fx"
 )
@@ -113,25 +114,60 @@ func SystemForAccount(ctx context.Context, accountID, actor string) context.Cont
 }
 
 // AccountForAgent resolves the account a record written FOR an agent — a
-// notification for its recipient — belongs to: the account of the work in
-// hand (the caller's active account, or the one SystemForAccount named), else
-// the one account the agent is a member of. It returns "" when neither says,
-// and the write is then judged by the instance's ACCOUNT_MODE.
+// notification for its recipient — belongs to. It is always an account the
+// agent is a member of: the account of the work in hand (the caller's active
+// account, or the one SystemForAccount named) when the agent is a member of
+// it, else the one account the agent is a member of, else the one personal
+// account among the several the agent is a member of. It returns "" when none
+// of these holds, and the write is then judged by the instance's ACCOUNT_MODE.
+//
+// The sender's account alone is never enough. A record stored under an
+// account its recipient is not in would be erased with the sender's account,
+// and hidden from the recipient once reads are fenced by account.
+//
+// With no account repository it cannot check a membership, and it returns the
+// account of the work in hand as it stands.
 func AccountForAgent(ctx context.Context, accounts authrepos.AccountRepository, agentID string) string {
+	work := writeAccountFrom(ctx)
 	if ident := auth.AgentFromCtx(ctx); ident != nil && ident.ActiveAccountID != "" {
-		return ident.ActiveAccountID
+		work = ident.ActiveAccountID
 	}
-	if named := writeAccountFrom(ctx); named != "" {
-		return named
+	if accounts == nil {
+		return work
 	}
-	if accounts == nil || agentID == "" {
+	if agentID == "" {
 		return ""
+	}
+	if work != "" {
+		if role, err := accounts.FindMemberRole(ctx, work, agentID); err == nil && role != "" {
+			return work
+		}
 	}
 	memberOf, err := accounts.FindByMember(ctx, agentID)
-	if err != nil || len(memberOf) != 1 || memberOf[0] == nil {
+	if err != nil {
 		return ""
 	}
-	return memberOf[0].GetID()
+	// The agent's one account; or, for an agent in several, the one personal
+	// account among them. Two candidates of the same standing are not chosen
+	// between: the answer is none, and the fence then judges the write.
+	var all, personal []string
+	for _, a := range memberOf {
+		if a == nil {
+			continue
+		}
+		all = append(all, a.GetID())
+		if a.AccountType() == authentities.AccountTypePersonal {
+			personal = append(personal, a.GetID())
+		}
+	}
+	switch {
+	case len(all) == 1:
+		return all[0]
+	case len(personal) == 1:
+		return personal[0]
+	default:
+		return ""
+	}
 }
 
 // AccountFence decides the account of a write that named none, and holds

@@ -18,12 +18,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
+	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
 )
 
 func storedResource(t *testing.T, id, typeSlug, createdBy, accountID string) *entities.Resource {
@@ -67,5 +71,123 @@ func TestCheckInstanceAccess_AnAccountAdminCannotReachAMembersNotification(t *te
 	task := storedResource(t, "urn:task:1", "task", "agent-ruth", "acct-harbor")
 	if err := svc.checkInstanceAccess(asAgent("agent-admin", "acct-harbor"), task, "read"); err != nil {
 		t.Errorf("an account admin lost access to a member's task: %v", err)
+	}
+}
+
+// memberships answers who is a member of what, for AccountForAgent.
+type memberships struct {
+	authrepos.AccountRepository
+	of map[string][]string // agent -> accounts
+}
+
+func (m memberships) FindMemberRole(_ context.Context, accountID, agentID string) (string, error) {
+	for _, a := range m.of[agentID] {
+		if a == accountID {
+			return "member", nil
+		}
+	}
+	return "", nil
+}
+
+func (m memberships) FindByMember(_ context.Context, agentID string) ([]*authentities.Account, error) {
+	var out []*authentities.Account
+	for _, id := range m.of[agentID] {
+		kind := authentities.AccountTypePersonal
+		if strings.HasPrefix(id, "team-") {
+			kind = authentities.AccountTypeTeam
+		}
+		a, err := (&authentities.Account{}).With(id, id, kind)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// Finding wm-ewjciy: a record written FOR an agent belongs to an account that
+// agent is a member of. The sender's account is used only when the recipient
+// is a member of it.
+func TestAccountForAgent_TheRecipientsAccountNotTheSenders(t *testing.T) {
+	accounts := memberships{of: map[string][]string{
+		"agent-sender":   {"acct-sender"},
+		"agent-ruth":     {"acct-ruth"},
+		"agent-teammate": {"acct-sender", "acct-own"},
+		"agent-two":      {"acct-one", "acct-two"},
+		"agent-in-team":  {"team-harbor", "acct-hers"},
+	}}
+	sender := asAgent("agent-sender", "acct-sender")
+	cases := []struct {
+		name, recipient, want string
+		ctx                   context.Context
+	}{
+		{"a recipient in another account gets her own account", "agent-ruth", "acct-ruth", sender},
+		{"a recipient who is a member of the sender's account gets that account", "agent-teammate", "acct-sender", sender},
+		{"the sender notifying herself gets her active account", "agent-sender", "acct-sender", sender},
+		{"a recipient with no account gets none, not the sender's", "agent-nobody", "", sender},
+		{"a recipient in two personal accounts, neither the sender's, gets none", "agent-two", "", sender},
+		{"a recipient in a team and one personal account gets her personal account", "agent-in-team", "acct-hers", sender},
+		{"a system rail's account is used when the recipient is a member of it", "agent-teammate", "acct-own",
+			SystemForAccount(context.Background(), "acct-own", "")},
+		{"a system rail's account is not used for a recipient outside it", "agent-ruth", "acct-ruth",
+			SystemForAccount(context.Background(), "acct-own", "")},
+		{"no caller at all: the recipient's one account", "agent-ruth", "acct-ruth", context.Background()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AccountForAgent(tc.ctx, accounts, tc.recipient); got != tc.want {
+				t.Fatalf("account = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// notifyStore is the resource service a notification is created through. It
+// keeps the identity each Create ran under.
+type notifyStore struct {
+	ResourceService
+	created []*auth.Identity
+}
+
+func (s *notifyStore) ListByField(context.Context, string, string, string) (
+	repositories.PaginatedResponse[*entities.Resource], error) {
+	return repositories.PaginatedResponse[*entities.Resource]{}, nil
+}
+
+func (s *notifyStore) Create(ctx context.Context, cmd CreateResourceCommand) (*entities.Resource, error) {
+	s.created = append(s.created, auth.AgentFromCtx(ctx))
+	return (&entities.Resource{}).With("urn:notification:new", cmd.TypeSlug, cmd.Data, "", "")
+}
+
+// Findings wm-ewjciy and wm-37q3za, through Notify itself: in single and
+// shared mode a notification a sender raises for somebody in another account
+// is created as the recipient, in the recipient's account.
+func TestNotify_ANotificationForSomeoneInAnotherAccountNamesTheirAccount(t *testing.T) {
+	accounts := memberships{of: map[string][]string{"agent-sender": {"acct-sender"}, "agent-ruth": {"acct-ruth"}}}
+	for _, mode := range []string{"single", "shared", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			store := &notifyStore{}
+			svc := &notificationService{
+				resources: store, logger: noopLogger{}, accounts: accounts,
+				fence: NewAccountFence(mode, &fenceReader{accounts: []string{"acct-sender", "acct-ruth"}}, noopLogger{}, nil),
+			}
+			_, err := svc.Notify(asAgent("agent-sender", "acct-sender"), NotificationInput{
+				Recipient: "agent-ruth", Title: "You were invited",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(store.created) != 1 || store.created[0] == nil {
+				t.Fatalf("the notification was created %d times, want once as its recipient", len(store.created))
+			}
+			owner := store.created[0]
+			want := "acct-ruth"
+			if mode == "off" {
+				want = "" // unchanged: no account at all
+			}
+			if owner.AgentID != "agent-ruth" || owner.ActiveAccountID != want {
+				t.Fatalf("created as %s in account %q, want agent-ruth in %q", owner.AgentID, owner.ActiveAccountID, want)
+			}
+		})
 	}
 }
