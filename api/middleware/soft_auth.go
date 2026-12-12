@@ -12,7 +12,7 @@ const devAgentHeader = "X-Dev-Agent"
 
 // devAccountHeader names the account a dev-mode request acts in. Dev mode has
 // no session to switch, so this header is its way to change the account a
-// person works in: it is honoured only when the person is a member of it, and
+// person works in: it is honored only when the person is a member of it, and
 // otherwise ignored.
 const devAccountHeader = "X-Dev-Account"
 

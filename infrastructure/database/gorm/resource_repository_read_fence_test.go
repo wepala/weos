@@ -56,7 +56,17 @@ func asAgent(ctx context.Context, agent, account string) context.Context {
 // owns.
 func newFenceRepo(t *testing.T, fence repositories.ReadFence) *ResourceRepository {
 	t.Helper()
-	repo := newDocumentFilterRepo(t, newTestDB(t), "task", "", nil)
+	db := newTestDB(t)
+	// The people of each account (pericarp's table): jo is Mara's partner.
+	for _, stmt := range []string{
+		"CREATE TABLE account_members (account_id TEXT, agent_id TEXT, role_id TEXT)",
+		"INSERT INTO account_members VALUES ('acct-mara', 'mara', 'owner'), ('acct-mara', 'jo', 'member'), ('acct-dana', 'dana', 'owner')",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := newDocumentFilterRepo(t, db, "task", "", nil)
 	for _, r := range [][3]string{
 		{"urn:task:mara-1", "mara", "acct-mara"},
 		{"urn:task:jo-1", "jo", "acct-mara"},
@@ -203,5 +213,32 @@ func TestReadFence_ArmedReadByIDAnswersNotFoundOutsideTheAccount(t *testing.T) {
 	}
 	if _, err := repo.FindByID(t.Context(), "urn:task:dana-1"); err != nil {
 		t.Errorf("the system's read by id = %v, want it found", err)
+	}
+}
+
+// TestReadFence_ArmedReadsThePeopleWhoShareTheAccount pins the one kind of row
+// that names no account: a person's own row, which belongs to no one account
+// because a person can belong to several. A person who shares the caller's
+// account is read — by id and in a listing — and one who does not is not.
+func TestReadFence_ArmedReadsThePeopleWhoShareTheAccount(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: true})
+	table := repo.projMgr.TableName("task")
+	for _, person := range []string{"jo", "dana"} {
+		if err := repo.db.Exec("INSERT INTO "+table+" (id, type_slug, account_id, created_by) VALUES (?, 'task', NULL, NULL)", person).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := asAgent(t.Context(), "mara", "acct-mara")
+	if _, err := repo.FindFlatByID(ctx, "task", "jo"); err != nil {
+		t.Errorf("her partner's own row = %v, want it found", err)
+	}
+	if _, err := repo.FindFlatByID(ctx, "task", "dana"); !errors.Is(err, repositories.ErrNotFound) {
+		t.Errorf("a person of another account = %v, want ErrNotFound", err)
+	}
+	scope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+	page, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if got := flatIDs(t, page, err); got != "jo,urn:task:instance-1,urn:task:mara-1" {
+		t.Errorf("armed listing = %s, want her own, the instance's and her partner's person row", got)
 	}
 }

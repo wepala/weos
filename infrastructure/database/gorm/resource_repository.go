@@ -164,23 +164,52 @@ func (r *ResourceRepository) scopeRead(
 		}
 		return applyVisibilityScope(query, scope, tablePrefix)
 	}
-	accountCol := "account_id"
+	accountCol, creatorCol, idCol := "account_id", "created_by", "id"
 	if tablePrefix != "" {
-		accountCol = tablePrefix + "." + accountCol
+		accountCol, creatorCol, idCol = tablePrefix+"."+accountCol, tablePrefix+"."+creatorCol, tablePrefix+"."+idCol
 	}
-	query = query.Where(accountCol+" IN ?", fenceAccounts(fenced))
+	// A row that names no account and is a person who shares the account
+	// (personInFence) passes as well.
+	noAccount := "(" + accountCol + " IS NULL OR " + accountCol + " = '')"
+	query = query.Where(
+		"("+accountCol+" IN ? OR ("+noAccount+" AND "+idCol+" IN (SELECT agent_id FROM account_members WHERE account_id = ?)))",
+		fenceAccounts(fenced), fenced.AccountID,
+	)
 	if fenced.AccountWide || fenced.IsAdmin || r.readFence.SharedInAccount(typeSlug) {
 		return query
 	}
-	creatorCol, idCol := "created_by", "id"
-	if tablePrefix != "" {
-		creatorCol, idCol = tablePrefix+"."+creatorCol, tablePrefix+"."+idCol
-	}
 	return query.Where(
-		"("+accountCol+" = ? OR "+creatorCol+" = ? OR "+idCol+
+		"("+accountCol+" = ? OR "+noAccount+" OR "+creatorCol+" = ? OR "+idCol+
 			" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?))",
 		entities.InstanceAccountID, fenced.AgentID, fenced.AgentID, `%"read"%`,
 	)
+}
+
+// personInFence reports whether a row that names no account is a person who
+// shares the fenced scope's account: a member of it, or the caller herself.
+//
+// People are not records of one account. A person's own row (pericarp's
+// agents, which the abstract "agent" type's projection shares) names no
+// account, because a person can belong to several, so the account predicate
+// alone would hide every name on the instance — the uploader of a statement,
+// the person who added a line. A member of the caller's account is visible to
+// her; a person who shares no account with her is not, as a record of another
+// account is not. A record of an account-owned type never names no account
+// once the fence is armed (arming waits for that), and its id is never a
+// person's, so this admits people and nothing else.
+func (r *ResourceRepository) personInFence(ctx context.Context, fenced *repositories.VisibilityScope, id string) bool {
+	if id == fenced.AgentID && id != "" {
+		return true
+	}
+	if fenced.AccountID == "" {
+		return false
+	}
+	var n int64
+	if err := r.db.WithContext(ctx).Table("account_members").
+		Where("account_id = ? AND agent_id = ?", fenced.AccountID, id).Count(&n).Error; err != nil {
+		return false
+	}
+	return n > 0
 }
 
 type ResourceRepositoryResult struct {
@@ -1666,10 +1695,11 @@ func (r *ResourceRepository) FindFlatByID(
 		}
 		return nil, fmt.Errorf("failed to load flat resource %s from %s: %w", id, tableName, err)
 	}
-	// The read fence, as FindByID applies it.
+	// The read fence, as FindByID applies it. A row that names no account is
+	// in it only when it is a person who shares the account (personInFence).
 	if fenced := r.fencedScope(ctx, nil); fenced != nil {
 		owner, _ := row["account_id"].(string)
-		if !inFence(fenced, owner) {
+		if !inFence(fenced, owner) && (owner != "" || !r.personInFence(ctx, fenced, id)) {
 			return nil, fmt.Errorf("flat resource %s in %s: %w", id, tableName, repositories.ErrNotFound)
 		}
 	}
