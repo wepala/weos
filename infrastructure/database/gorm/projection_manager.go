@@ -27,6 +27,7 @@ import (
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
+	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/jsonld"
 	"github.com/wepala/weos/v3/pkg/utils"
 
@@ -90,6 +91,13 @@ type projectionManager struct {
 	// clears a slug's entries. Optional — nil means link refs are only set by
 	// RegisterLink and will be wiped on schema re-parse.
 	linkSource repositories.LinkSource
+	// accountMode is the instance's ACCOUNT_MODE. Empty and "off" build no
+	// account index; see ensureAccountIndex.
+	accountMode string
+	// indexBuilds counts the account index builds still running in the
+	// background (PostgreSQL only); indexBuildMu lets one run at a time.
+	indexBuilds  sync.WaitGroup
+	indexBuildMu sync.Mutex
 }
 
 type ProjectionManagerResult struct {
@@ -102,12 +110,14 @@ func ProvideProjectionManager(params struct {
 	DB         *gorm.DB
 	Logger     entities.Logger
 	LinkSource repositories.LinkSource `optional:"true"`
+	Config     config.Config           `optional:"true"`
 }) ProjectionManagerResult {
 	return ProjectionManagerResult{
 		ProjectionManager: &projectionManager{
-			db:         params.DB,
-			logger:     params.Logger,
-			linkSource: params.LinkSource,
+			db:          params.DB,
+			logger:      params.Logger,
+			linkSource:  params.LinkSource,
+			accountMode: params.Config.EffectiveAccountMode(),
 		},
 	}
 }
@@ -872,15 +882,6 @@ func (pm *projectionManager) addMissingColumns(ctx context.Context, tableName st
 			"table", tableName, "column", col.Name)
 	}
 	return nil
-}
-
-// ensureAccountIndex indexes a projection table's account_id. Every read
-// fenced by account filters on it, so a table without the index is scanned
-// whole on every list. CREATE INDEX IF NOT EXISTS is a no-op once it exists,
-// on SQLite and on Postgres.
-func (pm *projectionManager) ensureAccountIndex(ctx context.Context, tableName string) error {
-	ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (account_id)", accountIndexName(tableName), tableName)
-	return pm.db.WithContext(ctx).Exec(ddl).Error
 }
 
 // accountIndexName names the account_id index of a projection table. Postgres

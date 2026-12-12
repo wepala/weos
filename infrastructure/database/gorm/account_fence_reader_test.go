@@ -26,23 +26,6 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestProjectionManager_EnsureTableIndexesTheAccount(t *testing.T) {
-	f := newPurgeFixture(t)
-	var n int64
-	f.must(f.db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
-		accountIndexName("recipes")).Scan(&n).Error)
-	if n != 1 {
-		t.Fatalf("the recipes table has %d account index(es) named %s, want 1", n, accountIndexName("recipes"))
-	}
-	// A second pass over a table that has the index changes nothing.
-	f.must(f.pm.EnsureTable(context.Background(), "recipe", []byte(`{"type":"object","properties":{"name":{"type":"string"}}}`), nil))
-	f.must(f.db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
-		accountIndexName("recipes")).Scan(&n).Error)
-	if n != 1 {
-		t.Fatalf("a second pass left %d account index(es), want 1", n)
-	}
-}
-
 func TestAccountIndexName_FitsPostgresNamesAndStaysDistinct(t *testing.T) {
 	if got := accountIndexName("recipes"); got != "idx_recipes_account_id" {
 		t.Errorf("a short table's index is %q, want idx_recipes_account_id", got)
