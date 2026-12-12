@@ -431,8 +431,12 @@ weos maintenance assign-owner --sole-account --account <account id> --write
 
 Gives EVERY live resource with no account — whoever created it, and the ones nobody created — the
 instance's one account, by one `Resource.AccountAssigned` event each. No stored event is rewritten.
-It takes no `--created-by`. It is what a service runs at start when `ACCOUNT_MODE` is not `off`, and
-what an operator runs by hand when that start refused.
+It takes no `--created-by`.
+
+**Core does not run it at start.** With `ACCOUNT_MODE` not `off`, the start of `weos serve` only
+counts the records with no account and logs a warning when it finds any; it writes nothing. An
+operator runs this command, or the binary that embeds core runs the same adoption at its own start
+(`OwnerBackfillService.AdoptSoleAccount`) and an operator runs this command when that start refused.
 
 - An instance with exactly one account that has members adopts into it.
 - An instance with two or more refuses, exits non-zero and says how many records it left. Name the

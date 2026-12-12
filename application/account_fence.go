@@ -201,15 +201,42 @@ type AccountFenceParams struct {
 	Reader   repositories.AccountFenceReader `optional:"true"`
 	Logger   entities.Logger
 	Registry *PresetRegistry `optional:"true"`
+	// Lifecycle is the application's; nil in a test that builds the fence by
+	// hand.
+	Lifecycle fx.Lifecycle `optional:"true"`
 }
 
 // ProvideAccountFence wires the fence from the container.
+//
+// Outside ACCOUNT_MODE=off the start counts the records that name no account,
+// so Armed says whether every record is owned in a server that runs nothing
+// but core. The start does NOT adopt: it writes nothing. A binary that embeds
+// core runs AdoptSoleAccount at its own start when it wants old history
+// adopted there (mini-me does), and an operator runs
+// `weos maintenance assign-owner --sole-account` otherwise. A count that fails
+// is logged and leaves the fence unarmed; it never stops the start.
 func ProvideAccountFence(p AccountFenceParams) *AccountFence {
 	scoped := map[string]bool{}
 	if p.Registry != nil {
 		scoped = p.Registry.InstanceScopedTypes()
 	}
-	return NewAccountFence(p.Config.EffectiveAccountMode(), p.Reader, p.Logger, scoped)
+	fence := NewAccountFence(p.Config.EffectiveAccountMode(), p.Reader, p.Logger, scoped)
+	if p.Lifecycle != nil && fence.mode != config.AccountModeOff && p.Reader != nil {
+		p.Lifecycle.Append(fx.Hook{OnStart: func(ctx context.Context) error {
+			left, err := fence.Refresh(ctx)
+			switch {
+			case err != nil:
+				p.Logger.Warn(ctx, "account fence at start: could not count the records with no account; "+
+					"the fence stays unarmed", "error", err)
+			case left > 0:
+				p.Logger.Warn(ctx, "account fence at start: records name no account, so the fence is not armed; "+
+					"adopt them with `maintenance assign-owner --sole-account`, unless this binary adopts at its own start",
+					"recordsWithNoAccount", left, "mode", fence.mode)
+			}
+			return nil
+		}})
+	}
+	return fence
 }
 
 // NewAccountFence builds a fence. instanceScoped holds the slugs of the types
@@ -232,8 +259,9 @@ func (f *AccountFence) Mode() string {
 }
 
 // Armed reports whether the instance's history is fully owned, so a read may
-// be fenced by account. It is false in "off", and false until a check (the
-// adoption at start, or Refresh) has found no record without an account.
+// be fenced by account. It is false in "off", and false until a count has
+// found no record without an account: the one the application's start makes
+// (ProvideAccountFence), the one a sole-account adoption ends with, or Refresh.
 func (f *AccountFence) Armed() bool {
 	return f != nil && f.mode != config.AccountModeOff && f.armed.Load()
 }
@@ -285,12 +313,14 @@ func (f *AccountFence) WriteAccount(ctx context.Context, typeSlug, callerAccount
 	switch len(accounts) {
 	case 0:
 		// Nobody holds an account yet (a first start, or the write that
-		// precedes the first account). There is no account to name; the
-		// adoption at the next start gives the record to the one account the
-		// instance then holds.
+		// precedes the first account). There is no account to name; the next
+		// sole-account adoption gives the record to the one account the
+		// instance then holds. Core's own start runs none: the embedding
+		// binary's start does (mini-me), or an operator runs
+		// `maintenance assign-owner --sole-account`.
 		f.armed.Store(false)
 		f.nameRail(ctx, "account fence: a write names no account and the instance holds no account yet; "+
-			"stored with none, for the adoption at the next start",
+			"stored with none, for the next sole-account adoption",
 			rail, typeSlug, "mode", f.mode)
 		return "", nil
 	case 1:

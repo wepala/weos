@@ -26,6 +26,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	"go.uber.org/fx/fxtest"
 )
 
 // fenceReader is the store the fence reads, staged by a test.
@@ -307,5 +308,38 @@ func TestAccountFence_ARefusedRailIsNamedAtErrorOnce(t *testing.T) {
 	}
 	if log.count("error") != 1 || log.count("debug") != 2 {
 		t.Fatalf("3 refusals logged %d ERROR and %d debug lines, want 1 and 2", log.count("error"), log.count("debug"))
+	}
+}
+
+// Finding wm-p5evrd: a server that only runs core never ran anything that
+// armed the fence. Its start now counts the records with no account.
+func TestProvideAccountFence_TheStartCountsTheRecordsWithNoAccount(t *testing.T) {
+	cases := []struct {
+		name      string
+		mode      string
+		ownerless int
+		armed     bool
+	}{
+		{"every record is owned", config.AccountModeSingle, 0, true},
+		{"a record names no account", config.AccountModeSingle, 2, false},
+		{"off never arms", config.AccountModeOff, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := fxtest.NewLifecycle(t)
+			fence := ProvideAccountFence(AccountFenceParams{
+				Config:    config.Config{AccountMode: tc.mode},
+				Reader:    &fenceReader{accounts: []string{"acct-a"}, ownerless: tc.ownerless},
+				Logger:    &levels{},
+				Lifecycle: lc,
+			})
+			if fence.Armed() {
+				t.Fatal("the fence is armed before the start has counted anything")
+			}
+			lc.RequireStart()
+			if fence.Armed() != tc.armed {
+				t.Fatalf("after the start: armed = %v, want %v", fence.Armed(), tc.armed)
+			}
+		})
 	}
 }
