@@ -183,6 +183,10 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 
 		// Service providers
 		fx.Provide(ProvideResourceTypeService),
+		// The account fence (ACCOUNT_MODE): the account of a write that named
+		// none, and whether the instance's history is fully owned.
+		fx.Provide(gorm.ProvideAccountFenceReader),
+		fx.Provide(ProvideAccountFence),
 		fx.Provide(ProvideResourceService),
 		fx.Provide(ProvideResourcePermissionService),
 		fx.Provide(ProvideKnowledgeGraphService),
@@ -197,7 +201,7 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// Generic notification store + inbox (#427): production and mark-read
 		// route through ResourceService, so writes hit the behavior/event
 		// pipeline and inbox reads inherit the ownership visibility scope.
-		fx.Provide(ProvideNotificationService),
+		fx.Provide(ProvideAccountNotificationService),
 
 		// Install the real ResourceService into the lazy writer proxy now that
 		// both exist. Behaviors close over the proxy at factory time; this

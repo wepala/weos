@@ -104,6 +104,9 @@ type AccountDeletedResponse struct {
 	// MembersLost is how many people belonged to the account when it went —
 	// the caller included — so the app can say who else lost it.
 	MembersLost int `json:"members_lost"`
+	// UnscopedTables names the tables the erasure could not delete from by
+	// account. It is absent from a complete erasure.
+	UnscopedTables []string `json:"unscoped_tables,omitempty"`
 }
 
 // Delete erases the caller's active account. It requires the body
@@ -184,8 +187,9 @@ func (h *AccountHandler) Delete(c echo.Context) error {
 
 	h.signOut(c)
 	return respond(c, http.StatusOK, AccountDeletedResponse{
-		AccountID:   result.AccountID,
-		MembersLost: result.MembersLost,
+		AccountID:      result.AccountID,
+		MembersLost:    result.MembersLost,
+		UnscopedTables: result.UnscopedTables,
 	})
 }
 

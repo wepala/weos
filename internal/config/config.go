@@ -143,6 +143,11 @@ type Config struct {
 	// Default: "info"
 	LogLevel string
 
+	// AccountMode says how the instance treats the account on a record
+	// (ACCOUNT_MODE): "off", "single" or "shared". Empty means "off". See
+	// AccountModeOff and its siblings.
+	AccountMode string
+
 	// Server holds configuration for the HTTP server.
 	Server ServerConfig
 
@@ -660,11 +665,40 @@ type ServerConfig struct {
 	Host string
 }
 
+// The values of ACCOUNT_MODE. It is a deployment setting, not a tenant concept.
+const (
+	// AccountModeOff keeps the behaviour before the setting existed: a write
+	// with no account is stored with none. It is the default, so a product that
+	// never sets ACCOUNT_MODE is unchanged.
+	AccountModeOff = "off"
+	// AccountModeSingle is an instance that holds one person's account. A write
+	// with no account is stored under that account and logged as an error; once
+	// the instance holds a second account it is refused.
+	AccountModeSingle = "single"
+	// AccountModeShared is an instance that may hold many accounts. A write
+	// with no account is refused.
+	AccountModeShared = "shared"
+)
+
+// EffectiveAccountMode is AccountMode with the empty value read as "off".
+func (c Config) EffectiveAccountMode() string {
+	if c.AccountMode == "" {
+		return AccountModeOff
+	}
+	return c.AccountMode
+}
+
 // Validate checks that the configuration is valid.
 // Returns an error if any required fields are missing or invalid.
 func (c *Config) Validate() error {
 	if c.DatabaseDSN == "" {
 		return ErrMissingDatabaseDSN
+	}
+
+	switch c.AccountMode {
+	case "", AccountModeOff, AccountModeSingle, AccountModeShared:
+	default:
+		return ErrInvalidAccountMode
 	}
 
 	if c.LogLevel != "" {
@@ -967,6 +1001,10 @@ func (c *Config) LoadFromEnvironment() {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			c.Storage.MaxUploadBytes = n
 		}
+	}
+
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_MODE"))); v != "" {
+		c.AccountMode = v
 	}
 
 	if v := os.Getenv("OXIGRAPH_URL"); v != "" {

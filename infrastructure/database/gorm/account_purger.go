@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -407,7 +408,7 @@ func purgeResourceIndexes(tx *gorm.DB, facts *accountFacts, _ *repositories.Purg
 // installed type is visited rather than only the types the account used, so
 // a row a projector wrote under a type the account never named directly is
 // still found.
-func (p *AccountPurger) purgeProjections(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeReport) error {
+func (p *AccountPurger) purgeProjections(tx *gorm.DB, facts *accountFacts, report *repositories.PurgeReport) error {
 	var slugs []string
 	if err := tx.Unscoped().Model(&models.ResourceType{}).Pluck("slug", &slugs).Error; err != nil {
 		return fmt.Errorf("account erasure: list resource types: %w", err)
@@ -419,12 +420,16 @@ func (p *AccountPurger) purgeProjections(tx *gorm.DB, facts *accountFacts, _ *re
 			continue
 		}
 		if !columnExists(ctx, tx, p.logger, table, "account_id") {
-			// Not an account-scoped table (a system table a type's projection
-			// shares by name, or one never reconciled), so there is nothing to
-			// delete by account. Record the skip so the purge's coverage can be
-			// audited after the fact.
-			p.logger.Info(ctx, "account erasure: skipping projection table with no account_id column",
+			// A table with no account_id cannot be deleted from by account (a
+			// system table a type's projection shares by name, or one never
+			// reconciled). It is not silently passed over: the report names
+			// it, and the caller reports the erasure as incomplete.
+			p.logger.Error(ctx, "account erasure: a projection table has no account_id column, "+
+				"so the account's rows in it could not be deleted",
 				"table", table, "slug", slug)
+			if !slices.Contains(report.SkippedTables, table) {
+				report.SkippedTables = append(report.SkippedTables, table)
+			}
 			continue
 		}
 		if err := tx.Table(table).Where("account_id = ?", facts.accountID).Delete(map[string]any{}).Error; err != nil {

@@ -516,6 +516,12 @@ func (p *consolidationPolicy) writePlan(
 	ctx context.Context, factCtx json.RawMessage, key string, plan []plannedFact, obs entities.EpisodeObservation,
 	src episodeSource,
 ) error {
+	// A fact belongs to the account whose note it was distilled from. The
+	// subscriber has no signed-in person, so the account is named here.
+	ctx = WithWriteRail(ctx, "the consolidation subscriber")
+	if src.accountID != "" {
+		ctx = SystemForAccount(ctx, src.accountID, "")
+	}
 	for i := range plan {
 		if plan[i].Written {
 			continue

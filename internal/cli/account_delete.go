@@ -167,6 +167,11 @@ func runAccountDelete(cmd *cobra.Command, args []string) error {
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(),
 		"Erased account %s: %d member(s) lost it, %d resource(s) and %d event(s) removed\n",
 		result.AccountID, result.MembersLost, result.Resources, result.Events)
+	if len(result.UnscopedTables) > 0 {
+		return fmt.Errorf("the erasure of account %s is INCOMPLETE: %d table(s) carry no account_id, so rows of the "+
+			"account may remain in them: %s", result.AccountID, len(result.UnscopedTables),
+			strings.Join(result.UnscopedTables, ", "))
+	}
 	return nil
 }
 

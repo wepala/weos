@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"strings"
 	"sync"
 
@@ -135,6 +136,10 @@ func (pm *projectionManager) EnsureTable(
 
 	if err := pm.addMissingColumns(ctx, tableName, columns); err != nil {
 		return fmt.Errorf("failed to add columns to %q: %w", tableName, err)
+	}
+
+	if err := pm.ensureAccountIndex(ctx, tableName); err != nil {
+		return fmt.Errorf("failed to index account_id on %q: %w", tableName, err)
 	}
 
 	colSet := make(map[string]bool, len(columns)+len(standardColumnNames))
@@ -867,6 +872,28 @@ func (pm *projectionManager) addMissingColumns(ctx context.Context, tableName st
 			"table", tableName, "column", col.Name)
 	}
 	return nil
+}
+
+// ensureAccountIndex indexes a projection table's account_id. Every read
+// fenced by account filters on it, so a table without the index is scanned
+// whole on every list. CREATE INDEX IF NOT EXISTS is a no-op once it exists,
+// on SQLite and on Postgres.
+func (pm *projectionManager) ensureAccountIndex(ctx context.Context, tableName string) error {
+	ddl := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (account_id)", accountIndexName(tableName), tableName)
+	return pm.db.WithContext(ctx).Exec(ddl).Error
+}
+
+// accountIndexName names the account_id index of a projection table. Postgres
+// truncates an identifier at 63 bytes, and two long table names truncated to
+// the same prefix would collide, so a long name is cut and given a checksum.
+func accountIndexName(tableName string) string {
+	const prefix, suffix, limit = "idx_", "_account_id", 63
+	if len(prefix)+len(tableName)+len(suffix) <= limit {
+		return prefix + tableName + suffix
+	}
+	sum := fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(tableName)))
+	keep := limit - len(prefix) - len(suffix) - len(sum) - 1
+	return prefix + tableName[:keep] + "_" + sum + suffix
 }
 
 // slugToTableName converts a resource type slug to a SQL table name.

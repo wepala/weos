@@ -23,8 +23,11 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
+	"go.uber.org/fx"
 )
 
 // NotificationTypeSlug is the resource type slug for a notification. The
@@ -128,6 +131,8 @@ type notificationData struct {
 type notificationService struct {
 	resources ResourceService
 	logger    entities.Logger
+	fence     *AccountFence
+	accounts  authrepos.AccountRepository
 }
 
 // ProvideNotificationService wires the notification store on top of the
@@ -136,6 +141,19 @@ type notificationService struct {
 // scope.
 func ProvideNotificationService(rs ResourceService, logger entities.Logger) NotificationService {
 	return &notificationService{resources: rs, logger: logger}
+}
+
+// ProvideAccountNotificationService is ProvideNotificationService for the
+// container: it also knows the instance's ACCOUNT_MODE and its accounts, so a
+// notification names its recipient's account where accounts are fenced.
+func ProvideAccountNotificationService(p struct {
+	fx.In
+	Resources ResourceService
+	Logger    entities.Logger
+	Fence     *AccountFence               `optional:"true"`
+	Accounts  authrepos.AccountRepository `optional:"true"`
+}) NotificationService {
+	return &notificationService{resources: p.Resources, logger: p.Logger, fence: p.Fence, accounts: p.Accounts}
 }
 
 func (s *notificationService) Notify(
@@ -192,7 +210,18 @@ func (s *notificationService) Notify(
 	// it, so an account admin cannot see a member's notification body. The
 	// standard ownership visibility scope still shows it only in the recipient's
 	// inbox (created_by match), independent of account.
-	ownerCtx := auth.ContextWithAgent(ctx, &auth.Identity{AgentID: in.Recipient})
+	//
+	// Outside ACCOUNT_MODE=off a record with no account is one the account
+	// fence cannot place, so the notification names the recipient's account
+	// there. It stays private to its recipient by the creator rule.
+	owner := &auth.Identity{AgentID: in.Recipient}
+	if s.fence.Mode() != config.AccountModeOff {
+		if account := AccountForAgent(ctx, s.accounts, in.Recipient); account != "" {
+			owner.ActiveAccountID = account
+			owner.AccountIDs = []string{account}
+		}
+	}
+	ownerCtx := WithWriteRail(auth.ContextWithAgent(ctx, owner), "the notification service")
 	created, err := s.resources.Create(ownerCtx, CreateResourceCommand{
 		TypeSlug: NotificationTypeSlug,
 		Data:     data,

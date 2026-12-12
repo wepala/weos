@@ -83,6 +83,9 @@ type resourceService struct {
 	// batches opens the store transaction a WriteBatch chunk runs in. It is
 	// optional: without it WriteBatch writes one by one (resource_batch.go).
 	batches repositories.WriteTransactor
+	// fence decides the account of a write that named none (ACCOUNT_MODE).
+	// Nil, as in a service built by hand for a test, behaves as "off".
+	fence *AccountFence
 }
 
 // referencePropsFor returns the merged list of schema-declared and
@@ -236,6 +239,7 @@ func ProvideResourceService(params struct {
 	BehaviorSettings repositories.BehaviorSettingsRepository
 	LinkRegistry     *LinkRegistry                `optional:"true"`
 	Batches          repositories.WriteTransactor `optional:"true"`
+	Fence            *AccountFence                `optional:"true"`
 }) ResourceService {
 	return &resourceService{
 		repo:             params.Repo,
@@ -251,6 +255,7 @@ func ProvideResourceService(params struct {
 		behaviorSettings: params.BehaviorSettings,
 		linkRegistry:     params.LinkRegistry,
 		batches:          params.Batches,
+		fence:            params.Fence,
 	}
 }
 
@@ -289,6 +294,11 @@ func (s *resourceService) Create(
 	if ident := auth.AgentFromCtx(ctx); ident != nil {
 		createdBy = ident.AgentID
 		accountID = ident.ActiveAccountID
+	}
+	// A write that names no account is stamped or refused by the instance's
+	// ACCOUNT_MODE, and an instance-scoped record is the instance's own.
+	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
+		return nil, err
 	}
 
 	entityID := identity.NewResource(cmd.TypeSlug)

@@ -1,0 +1,225 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package application
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/auth"
+)
+
+// fenceReader is the store the fence reads, staged by a test.
+type fenceReader struct {
+	accounts  []string
+	ownerless int
+}
+
+func (r *fenceReader) AccountsWithMembers(context.Context) ([]string, error) { return r.accounts, nil }
+func (r *fenceReader) CountOwnerless(context.Context) (int, error)           { return r.ownerless, nil }
+func (r *fenceReader) FindOwnerless(context.Context, int) ([]repositories.OwnerlessResource, error) {
+	return nil, nil
+}
+func (r *fenceReader) AccountTables(context.Context, string) ([]repositories.AccountTable, error) {
+	return nil, nil
+}
+
+// errorLog records what the fence logged as an error.
+type errorLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *errorLog) Debug(context.Context, string, ...any) {}
+func (l *errorLog) Info(context.Context, string, ...any)  {}
+func (l *errorLog) Warn(context.Context, string, ...any)  {}
+func (l *errorLog) Error(_ context.Context, msg string, kv ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	line := msg
+	for i := 0; i+1 < len(kv); i += 2 {
+		line += " " + kv[i].(string) + "=" + toString(kv[i+1])
+	}
+	l.lines = append(l.lines, line)
+}
+
+func toString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return "?"
+}
+
+func (l *errorLog) joined() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+var _ entities.Logger = (*errorLog)(nil)
+
+func newFence(mode string, accounts ...string) (*AccountFence, *errorLog) {
+	log := &errorLog{}
+	fence := NewAccountFence(mode, &fenceReader{accounts: accounts}, log, map[string]bool{"settings": true})
+	return fence, log
+}
+
+func TestAccountFence_OffLeavesAnAccountlessWriteAsItWas(t *testing.T) {
+	fence, log := newFence(config.AccountModeOff, "acct-a", "acct-b")
+	got, err := fence.WriteAccount(context.Background(), "note", "")
+	if err != nil || got != "" {
+		t.Fatalf("off: got (%q, %v), want an empty account and no error", got, err)
+	}
+	if got, _ := fence.WriteAccount(context.Background(), "settings", "acct-a"); got != "acct-a" {
+		t.Fatalf("off: an instance-scoped type's account was changed to %q", got)
+	}
+	if log.joined() != "" {
+		t.Fatalf("off logged: %s", log.joined())
+	}
+}
+
+func TestAccountFence_SharedRefusesAnAccountlessWriteAndNamesTheRail(t *testing.T) {
+	fence, log := newFence(config.AccountModeShared, "acct-a")
+	ctx := WithWriteRail(context.Background(), "the paystub sweep")
+	_, err := fence.WriteAccount(ctx, "note", "")
+	if !errors.Is(err, entities.ErrNoAccount) {
+		t.Fatalf("shared: got %v, want ErrNoAccount", err)
+	}
+	if !strings.Contains(log.joined(), "rail=the paystub sweep") {
+		t.Fatalf("the log does not name the rail: %s", log.joined())
+	}
+}
+
+func TestAccountFence_AnUnnamedRailIsNamedByItsCallingFunction(t *testing.T) {
+	fence, log := newFence(config.AccountModeShared, "acct-a")
+	if _, err := fence.WriteAccount(context.Background(), "note", ""); err == nil {
+		t.Fatal("shared: an accountless write was not refused")
+	}
+	if !strings.Contains(log.joined(), "TestAccountFence_AnUnnamedRailIsNamedByItsCallingFunction") {
+		t.Fatalf("the log does not name the calling function: %s", log.joined())
+	}
+}
+
+func TestAccountFence_SingleStampsTheSoleAccountAndLogsTheRail(t *testing.T) {
+	fence, log := newFence(config.AccountModeSingle, "acct-a")
+	got, err := fence.WriteAccount(WithWriteRail(context.Background(), "the notifier"), "note", "")
+	if err != nil || got != "acct-a" {
+		t.Fatalf("single: got (%q, %v), want acct-a", got, err)
+	}
+	if !strings.Contains(log.joined(), "rail=the notifier") {
+		t.Fatalf("the log does not name the rail: %s", log.joined())
+	}
+}
+
+func TestAccountFence_SingleRefusesOnceTheInstanceHoldsASecondAccount(t *testing.T) {
+	fence, _ := newFence(config.AccountModeSingle, "acct-a", "acct-b")
+	if _, err := fence.WriteAccount(context.Background(), "note", ""); !errors.Is(err, entities.ErrNoAccount) {
+		t.Fatalf("single with two accounts: got %v, want ErrNoAccount", err)
+	}
+}
+
+func TestAccountFence_SingleWithNoAccountYetStoresTheWriteForTheNextAdoption(t *testing.T) {
+	fence, log := newFence(config.AccountModeSingle)
+	got, err := fence.WriteAccount(context.Background(), "note", "")
+	if err != nil || got != "" {
+		t.Fatalf("single with no account: got (%q, %v), want an empty account and no error", got, err)
+	}
+	if !strings.Contains(log.joined(), "holds no account yet") {
+		t.Fatalf("the log does not say why the write has no account: %s", log.joined())
+	}
+}
+
+func TestAccountFence_TheInstancesOwnRecordsAreNeverRefused(t *testing.T) {
+	for _, mode := range []string{config.AccountModeSingle, config.AccountModeShared} {
+		fence, log := newFence(mode, "acct-a", "acct-b")
+		// An instance-scoped type, even when a signed-in person writes it.
+		got, err := fence.WriteAccount(context.Background(), "settings", "acct-a")
+		if err != nil || got != InstanceAccountID {
+			t.Fatalf("%s: an instance-scoped type got (%q, %v), want the instance", mode, got, err)
+		}
+		// A preset fixture.
+		got, err = fence.WriteAccount(WithInstanceWrite(context.Background()), "note", "")
+		if err != nil || got != InstanceAccountID {
+			t.Fatalf("%s: an instance write got (%q, %v), want the instance", mode, got, err)
+		}
+		if log.joined() != "" {
+			t.Fatalf("%s logged an instance write as a forgotten account: %s", mode, log.joined())
+		}
+	}
+}
+
+func TestAccountFence_ANamedAccountIsKept(t *testing.T) {
+	fence, log := newFence(config.AccountModeShared, "acct-a", "acct-b")
+	if got, err := fence.WriteAccount(context.Background(), "note", "acct-b"); err != nil || got != "acct-b" {
+		t.Fatalf("a caller's account: got (%q, %v)", got, err)
+	}
+	ctx := SystemForAccount(context.Background(), "acct-a", "")
+	if got, err := fence.WriteAccount(ctx, "note", ""); err != nil || got != "acct-a" {
+		t.Fatalf("SystemForAccount with no actor: got (%q, %v)", got, err)
+	}
+	if auth.AgentFromCtx(ctx) != nil {
+		t.Fatal("SystemForAccount with no actor gave the context an identity, which would scope its reads")
+	}
+	withActor := auth.AgentFromCtx(SystemForAccount(context.Background(), "acct-a", "agent-1"))
+	if withActor == nil || withActor.AgentID != "agent-1" || withActor.ActiveAccountID != "acct-a" {
+		t.Fatalf("SystemForAccount with an actor: got %+v", withActor)
+	}
+	if log.joined() != "" {
+		t.Fatalf("a named account was logged as forgotten: %s", log.joined())
+	}
+}
+
+func TestAccountFence_ArmsOnlyWhenNoRecordIsWithoutAnAccount(t *testing.T) {
+	reader := &fenceReader{accounts: []string{"acct-a"}, ownerless: 3}
+	fence := NewAccountFence(config.AccountModeSingle, reader, &errorLog{}, nil)
+	if fence.Armed() {
+		t.Fatal("the fence is armed before any check")
+	}
+	if n, err := fence.Refresh(context.Background()); err != nil || n != 3 || fence.Armed() {
+		t.Fatalf("with 3 ownerless records: n=%d err=%v armed=%v", n, err, fence.Armed())
+	}
+	reader.ownerless = 0
+	if _, err := fence.Refresh(context.Background()); err != nil || !fence.Armed() {
+		t.Fatalf("with none: err=%v armed=%v", err, fence.Armed())
+	}
+	off := NewAccountFence(config.AccountModeOff, &fenceReader{}, &errorLog{}, nil)
+	if _, _ = off.Refresh(context.Background()); off.Armed() {
+		t.Fatal("the fence armed in off mode")
+	}
+}
+
+func TestAccountFence_SessionAccount(t *testing.T) {
+	single, _ := newFence(config.AccountModeSingle, "acct-a")
+	if got, err := single.SessionAccount(context.Background(), ""); err != nil || got != "acct-a" {
+		t.Fatalf("single: got (%q, %v), want the sole account", got, err)
+	}
+	shared, _ := newFence(config.AccountModeShared, "acct-a", "acct-b")
+	if got, err := shared.SessionAccount(context.Background(), ""); err != nil || got != "" {
+		t.Fatalf("shared with no account named: got (%q, %v), want none", got, err)
+	}
+	if got, err := shared.SessionAccount(context.Background(), "acct-b"); err != nil || got != "acct-b" {
+		t.Fatalf("shared with an account named: got (%q, %v)", got, err)
+	}
+	if _, err := shared.SessionAccount(context.Background(), "acct-zzz"); err == nil {
+		t.Fatal("an account nobody holds was accepted")
+	}
+}

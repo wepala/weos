@@ -76,6 +76,10 @@ type PurgeReport struct {
 	// deleted from the authorization table, so the caller can revoke them
 	// from the running enforcer's copy as well.
 	Groupings []AccountGrouping
+	// SkippedTables lists the projection tables the purge could not delete
+	// from by account, because they have no account_id column. Rows of the
+	// account may remain in them, so an erasure that lists one is incomplete.
+	SkippedTables []string
 }
 
 // AccountGrouping is one role an agent held in the account being erased.

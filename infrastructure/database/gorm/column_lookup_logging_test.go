@@ -201,25 +201,31 @@ func TestProjectionListing_LogsDroppedFilterAndSortFallback(t *testing.T) {
 	}
 }
 
-func TestAccountPurger_LogsProjectionTablesWithNoAccountID(t *testing.T) {
+func TestAccountPurger_ReportsProjectionTablesWithNoAccountID(t *testing.T) {
 	f := newPurgeFixture(t)
 	f.account("acct-harbor")
 	// The agent type's projection shares the auth identity table by name, and
-	// that table carries no account_id column, so the purge must skip it.
+	// that table carries no account_id column, so the purge cannot delete the
+	// account's rows from it. It is not passed over in silence: the report
+	// names the table, and the log says so at error level.
 	f.must(f.db.Create(&models.ResourceType{ID: "urn:type:agent", Name: "Agent", Slug: "agent", Status: "active"}).Error)
 	if columnExists(context.Background(), f.db, &testLogger{}, "agents", "account_id") {
 		t.Fatal("precondition: the agents table has an account_id column")
 	}
 
 	logger := &fieldLogger{}
-	if _, err := NewAccountPurgerForTest(f.db, f.pm, logger).Purge(context.Background(), "acct-harbor"); err != nil {
+	report, err := NewAccountPurgerForTest(f.db, f.pm, logger).Purge(context.Background(), "acct-harbor")
+	if err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
-	const skip = "skipping projection table with no account_id"
-	if got := logger.find("info", skip, map[string]any{"table": "agents", "slug": "agent"}); len(got) != 1 {
-		t.Errorf("Info lines for the skipped agents table = %d, want 1; log: %+v", len(got), logger.entries)
+	if len(report.SkippedTables) != 1 || report.SkippedTables[0] != "agents" {
+		t.Errorf("the report's skipped tables = %v, want [agents]", report.SkippedTables)
 	}
-	if got := logger.find("info", skip, map[string]any{"table": "recipes"}); len(got) != 0 {
+	const skip = "a projection table has no account_id column"
+	if got := logger.find("error", skip, map[string]any{"table": "agents", "slug": "agent"}); len(got) != 1 {
+		t.Errorf("Error lines for the agents table = %d, want 1; log: %+v", len(got), logger.entries)
+	}
+	if got := logger.find("error", skip, map[string]any{"table": "recipes"}); len(got) != 0 {
 		t.Errorf("logged the recipes table, which has account_id, as skipped: %+v", got)
 	}
 }

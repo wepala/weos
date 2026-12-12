@@ -66,6 +66,11 @@ MCP_SERVICES=person,organization weos mcp
 
 ---
 
+`--account <account id>` (or `MCP_ACCOUNT`) names the account every record this session writes
+belongs to. The stdio transport has no signed-in person, so without it a write names no account:
+with `ACCOUNT_MODE=single` the session writes for the instance's one account, and with
+`ACCOUNT_MODE=shared` the write is refused. An id no account with members holds stops the server.
+
 ## `weos resource-type` (alias: `rt`)
 
 Manage resource type definitions.
@@ -413,6 +418,28 @@ this release, run these two commands, then start the instance; the workers repla
 weos worker checkpoint reset oxigraph
 weos worker checkpoint reset lexical-index
 ```
+
+### `--sole-account`: adopt everything that names no account
+
+```bash
+weos maintenance assign-owner --sole-account            # preview: counts only, writes nothing
+weos maintenance assign-owner --sole-account --write    # adopt
+weos maintenance assign-owner --sole-account --account <account id> --write
+```
+
+Gives EVERY live resource with no account — whoever created it, and the ones nobody created — the
+instance's one account, by one `Resource.AccountAssigned` event each. No stored event is rewritten.
+It takes no `--created-by`. It is what a service runs at start when `ACCOUNT_MODE` is not `off`, and
+what an operator runs by hand when that start refused.
+
+- An instance with exactly one account that has members adopts into it.
+- An instance with two or more refuses, exits non-zero and says how many records it left. Name the
+  account the old history joins with `--account`.
+- An instance with no account yet adopts nothing; the start after its first account does.
+- Records of a resource type declared instance-scoped are given to the instance (`instance`), never
+  to a person's account.
+- `--limit <n>` stops after `n` assignments. The next run finishes the rest, and a run that finds
+  nothing prints `nothing left to adopt` and writes nothing.
 
 ## `weos maintenance adopt-account`
 
