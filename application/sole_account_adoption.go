@@ -326,13 +326,20 @@ func (s *OwnerBackfillService) projectionGaps(
 	return gaps, nil
 }
 
+// adoptionFinishTimeout bounds the final count and fence refresh of an
+// adoption, which run on a context detached from the run's cancellation.
+var adoptionFinishTimeout = 30 * time.Second
+
 // finishAdoption counts what is left, arms the fence when nothing is, and
 // logs the run's one summary line.
 func (s *OwnerBackfillService) finishAdoption(
 	ctx context.Context, report AdoptSoleAccountReport, started time.Time, runErr error,
 ) (AdoptSoleAccountReport, error) {
-	// A canceled run still reports what it left, on a context of its own.
-	countCtx := context.WithoutCancel(ctx)
+	// A canceled run still reports what it left, on a context of its own,
+	// bounded so a database that never answers cannot keep the run from
+	// returning.
+	countCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), adoptionFinishTimeout)
+	defer cancel()
 	if left, err := s.fenceReader.CountOwnerless(countCtx); err == nil {
 		report.Left = left
 	}

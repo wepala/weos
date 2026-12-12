@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
@@ -394,5 +395,37 @@ func TestAdoptSoleAccount_FillsTheInstancesOwnRecordsEvenWhenPeoplesAreRefused(t
 	if report.Filled != 1 || h.repo.typeRowOwner(broken) != InstanceAccountID {
 		t.Fatalf("report = %+v, type row owner %q; want the instance's record filled",
 			report, h.repo.typeRowOwner(broken))
+	}
+}
+
+// stuckCountReader never answers a count until its context ends: a database
+// that holds the connection.
+type stuckCountReader struct{ fenceReader }
+
+func (r *stuckCountReader) CountOwnerless(ctx context.Context) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+// Copilot 4900615203: a canceled adoption still counts what it left, on a
+// context of its own, and that context had no deadline. A count that never
+// answers must not keep the CLI or the start hook from returning.
+func TestAdoptSoleAccount_ACanceledRunsFinalCountIsBounded(t *testing.T) {
+	saved := adoptionFinishTimeout
+	adoptionFinishTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { adoptionFinishTimeout = saved })
+
+	svc := &OwnerBackfillService{fenceReader: &stuckCountReader{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = svc.finishAdoption(ctx, AdoptSoleAccountReport{}, time.Now(), ctx.Err())
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the final count of a canceled adoption never returned")
 	}
 }
