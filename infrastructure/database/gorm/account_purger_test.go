@@ -675,3 +675,52 @@ func TestAccountPurger_ConsolidationPlansGoWithTheAccount(t *testing.T) {
 		t.Errorf("another account's consolidation plan was deleted (%d rows left)", n)
 	}
 }
+
+// Copilot 4898122418: the id fallback read the account's resources from the
+// canonical table alone. A resource whose canonical row is gone, or still
+// names the account it was adopted from, is the erased account's by its
+// events — and those events are deleted. Its row in a table that cannot
+// name an account must go with them. A resource whose history moved it out
+// of the account stays, and so does any row whose id is not a resource the
+// account's resource events name (a surviving person's identity row).
+func TestAccountPurger_DeletesByIDTheResourcesTheAccountsEventsName(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-other")
+	f.person("agent-survivor", "acct-harbor", "acct-other")
+	f.must(f.db.Create(&models.ResourceType{ID: "urn:type:agent", Name: "Agent", Slug: "agent", Status: "active"}).Error)
+	row := func(id string) { f.must(f.db.Exec("INSERT INTO agents (id, name) VALUES (?, 'x')", id).Error) }
+
+	// No canonical row at all; its events name the account.
+	row("urn:agent:canonical-gone")
+	f.typedEvent("ev-gone-1", "urn:agent:canonical-gone", "Resource.Created", esinfra.JSONB{"AccountID": "acct-harbor"})
+	// Adopted into the account; the canonical row still names the old one.
+	f.must(f.db.Create(&models.Resource{ID: "urn:agent:stale", TypeSlug: "agent", Data: `{"name":"x"}`,
+		Status: "active", CreatedBy: "agent-1", AccountID: "acct-other"}).Error)
+	row("urn:agent:stale")
+	f.typedEvent("ev-stale-1", "urn:agent:stale", "Resource.Created", esinfra.JSONB{"AccountID": "acct-other"})
+	f.typedEvent("ev-stale-2", "urn:agent:stale", "Resource.AccountAdopted",
+		esinfra.JSONB{"FromAccountID": "acct-other", "AccountID": "acct-harbor"})
+	// Moved out of the account: another account's now.
+	row("urn:agent:moved")
+	f.typedEvent("ev-moved-1", "urn:agent:moved", "Resource.Created", esinfra.JSONB{"AccountID": "acct-harbor"})
+	f.typedEvent("ev-moved-2", "urn:agent:moved", "Resource.AccountAdopted",
+		esinfra.JSONB{"FromAccountID": "acct-harbor", "AccountID": "acct-other"})
+	// A surviving member's identity row, whose own event names the account.
+	f.must(f.db.Model(&authmodels.AgentModel{}).Where("id = ?", "agent-survivor").Update("name", "Ruth").Error)
+	f.typedEvent("ev-survivor-1", "agent-survivor", "Agent.JoinedAccount", esinfra.JSONB{"AccountID": "acct-harbor"})
+
+	if _, err := NewAccountPurgerForTest(f.db, f.pm, &testLogger{}).Purge(context.Background(), "acct-harbor"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	for _, id := range []string{"urn:agent:canonical-gone", "urn:agent:stale"} {
+		if n := f.count("agents", "id = ?", id); n != 0 {
+			t.Errorf("%s, the erased account's by its events, is still in the table with no account_id", id)
+		}
+	}
+	for _, id := range []string{"urn:agent:moved", "agent-survivor"} {
+		if n := f.count("agents", "id = ?", id); n != 1 {
+			t.Errorf("%s was deleted, but it is not the erased account's", id)
+		}
+	}
+}
