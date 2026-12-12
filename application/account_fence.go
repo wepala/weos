@@ -75,6 +75,16 @@ func isInstanceWrite(ctx context.Context) bool {
 	return v
 }
 
+// withoutInstanceWrite returns ctx with no WithInstanceWrite mark. A record
+// written for a person while the instance writes — a notification a fixture
+// raises for its recipient — is that person's, not the instance's.
+func withoutInstanceWrite(ctx context.Context) context.Context {
+	if !isInstanceWrite(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, instanceWriteKey{}, false)
+}
+
 type writeRailKey struct{}
 
 // WithWriteRail names the rail a write comes from — a boot pass, a ticker, a

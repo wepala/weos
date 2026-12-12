@@ -224,7 +224,9 @@ func (s *notificationService) Notify(
 	// AccountForAgent has already used it where the recipient is a member of
 	// it, so it is cleared before the write: a recipient whose account does
 	// not resolve gets the fence's judgement (refused in shared mode), never
-	// the sender's account by inheritance.
+	// the sender's account by inheritance. For the same reason the mark of an
+	// instance write (a preset's fixtures being seeded) is cleared: under it
+	// the notification would be stored as the instance's, with no creator.
 	owner := &auth.Identity{AgentID: in.Recipient}
 	if s.fence.Mode() != config.AccountModeOff {
 		if account := AccountForAgent(ctx, s.accounts, in.Recipient); account != "" {
@@ -232,7 +234,8 @@ func (s *notificationService) Notify(
 			owner.AccountIDs = []string{account}
 		}
 	}
-	ownerCtx := WithWriteRail(auth.ContextWithAgent(withoutWriteAccount(ctx), owner), "the notification service")
+	ownerCtx := WithWriteRail(auth.ContextWithAgent(withoutInstanceWrite(withoutWriteAccount(ctx)), owner),
+		"the notification service")
 	created, err := s.resources.Create(ownerCtx, CreateResourceCommand{
 		TypeSlug: NotificationTypeSlug,
 		Data:     data,

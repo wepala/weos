@@ -241,3 +241,26 @@ func TestNotify_AnUnresolvedRecipientDoesNotInheritTheSendersAccount(t *testing.
 		})
 	}
 }
+
+// Copilot 4900615055: a notification raised while a preset's fixtures are
+// seeded (WithInstanceWrite) is its recipient's, not the instance's. Stored
+// under InstanceAccountID it would lose its creator, and the empty-creator
+// fallback would let anyone read it.
+func TestNotify_ANotificationRaisedDuringAnInstanceWriteIsTheRecipients(t *testing.T) {
+	accounts := memberships{of: map[string][]string{"agent-ruth": {"acct-harbor"}}}
+	for _, mode := range []string{config.AccountModeSingle, config.AccountModeShared} {
+		t.Run(mode, func(t *testing.T) {
+			store := &fencedNotifyStore{
+				fence: NewAccountFence(mode, &fenceReader{accounts: []string{"acct-harbor"}}, noopLogger{}, nil),
+			}
+			svc := &notificationService{resources: store, logger: noopLogger{}, accounts: accounts, fence: store.fence}
+			seeding := WithInstanceWrite(asAgent("agent-installer", "acct-harbor"))
+			if _, err := svc.Notify(seeding, NotificationInput{Recipient: "agent-ruth", Title: "A task is yours"}); err != nil {
+				t.Fatal(err)
+			}
+			if len(store.accounts) != 1 || store.accounts[0] != "acct-harbor" {
+				t.Fatalf("stored under %v, want the recipient's account acct-harbor", store.accounts)
+			}
+		})
+	}
+}
