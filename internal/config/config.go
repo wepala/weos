@@ -667,7 +667,7 @@ type ServerConfig struct {
 
 // The values of ACCOUNT_MODE. It is a deployment setting, not a tenant concept.
 const (
-	// AccountModeOff keeps the behaviour before the setting existed: a write
+	// AccountModeOff keeps the behavior before the setting existed: a write
 	// with no account is stored with none. It is the default, so a product that
 	// never sets ACCOUNT_MODE is unchanged.
 	AccountModeOff = "off"

@@ -164,6 +164,7 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		outcome, note, err := s.assignWhere(ctx, r.ID, target, everyone)
 		if err != nil {
 			s.logger.Error(ctx, "the sole-account adoption stopped", "id", r.ID, "type", r.TypeSlug, "error", err)
+			// finishAdoption returns the runErr it is given, which is nil here, so nothing is lost.
 			report, _ = s.finishAdoption(ctx, report, started, nil)
 			return report, fmt.Errorf("adopt into the sole account: %s (%s): %w", r.ID, r.TypeSlug, err)
 		}
@@ -193,7 +194,7 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 func (s *OwnerBackfillService) finishAdoption(
 	ctx context.Context, report AdoptSoleAccountReport, started time.Time, runErr error,
 ) (AdoptSoleAccountReport, error) {
-	// A cancelled run still reports what it left, on a context of its own.
+	// A canceled run still reports what it left, on a context of its own.
 	countCtx := context.WithoutCancel(ctx)
 	if left, err := s.fenceReader.CountOwnerless(countCtx); err == nil {
 		report.Left = left
