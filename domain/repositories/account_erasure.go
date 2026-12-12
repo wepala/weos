@@ -77,10 +77,20 @@ type PurgeReport struct {
 	// from the running enforcer's copy as well.
 	Groupings []AccountGrouping
 	// SkippedTables lists the projection tables the purge could not delete
-	// from by account, because they have no account_id column. Rows of the
-	// account may remain in them, so an erasure that lists one is incomplete.
+	// from at all: they have neither an account_id column nor an id column,
+	// so the account's rows can be found neither by account nor by resource.
+	// Rows of the account may remain in them, so an erasure that lists one is
+	// incomplete; UnaddressedTableRemedy says what an operator does next. A
+	// table with an id column and no account_id is NOT listed: the purge
+	// deletes the account's rows from it by resource id.
 	SkippedTables []string
 }
+
+// UnaddressedTableRemedy is what an operator does about a table in
+// PurgeReport.SkippedTables. It is one sentence, for a log line, a command's
+// error and an API answer to share.
+const UnaddressedTableRemedy = "look at each table by hand: delete the rows that belong to the erased account, " +
+	"or drop the table if no resource type uses it; running the erasure again changes nothing"
 
 // AccountGrouping is one role an agent held in the account being erased.
 type AccountGrouping struct {

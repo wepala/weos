@@ -104,8 +104,10 @@ type AccountDeletedResponse struct {
 	// MembersLost is how many people belonged to the account when it went —
 	// the caller included — so the app can say who else lost it.
 	MembersLost int `json:"members_lost"`
-	// UnscopedTables names the tables the erasure could not delete from by
-	// account. It is absent from a complete erasure.
+	// UnscopedTables names the tables the erasure could not delete from: they
+	// have neither an account_id nor an id column. It is absent from a
+	// complete erasure. What an operator does about one is in the server's
+	// log (repositories.UnaddressedTableRemedy): it is not the caller's to do.
 	UnscopedTables []string `json:"unscoped_tables,omitempty"`
 }
 

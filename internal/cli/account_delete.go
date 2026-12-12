@@ -24,6 +24,7 @@ import (
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/application/presets"
+	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/spf13/cobra"
@@ -168,11 +169,18 @@ func runAccountDelete(cmd *cobra.Command, args []string) error {
 		"Erased account %s: %d member(s) lost it, %d resource(s) and %d event(s) removed\n",
 		result.AccountID, result.MembersLost, result.Resources, result.Events)
 	if len(result.UnscopedTables) > 0 {
-		return fmt.Errorf("the erasure of account %s is INCOMPLETE: %d table(s) carry no account_id, so rows of the "+
-			"account may remain in them: %s", result.AccountID, len(result.UnscopedTables),
-			strings.Join(result.UnscopedTables, ", "))
+		return errors.New(incompleteErasureMessage(result.AccountID, result.UnscopedTables))
 	}
 	return nil
+}
+
+// incompleteErasureMessage is what the command fails with when the erasure
+// left tables it could not delete from. Everything else of the account is
+// gone by then, so the message names what to do, not only what happened.
+func incompleteErasureMessage(accountID string, tables []string) string {
+	return fmt.Sprintf("the erasure of account %s is INCOMPLETE: %d table(s) have neither an account_id nor an id "+
+		"column, so rows of the account may remain in them: %s. Everything else of the account is erased. Next, %s.",
+		accountID, len(tables), strings.Join(tables, ", "), repositories.UnaddressedTableRemedy)
 }
 
 // buildErasure builds the graph this command erases from: the application

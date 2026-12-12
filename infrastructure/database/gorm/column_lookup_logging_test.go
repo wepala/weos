@@ -201,31 +201,96 @@ func TestProjectionListing_LogsDroppedFilterAndSortFallback(t *testing.T) {
 	}
 }
 
-func TestAccountPurger_ReportsProjectionTablesWithNoAccountID(t *testing.T) {
+// Finding wm-9ftnrj. A projection table with no account_id used to be passed
+// over and reported, which left the erasure INCOMPLETE with nothing an operator
+// could do about it: by then the account's records and events were gone. The
+// purge knows the ids of the account's resources, so it deletes their rows
+// from such a table by id.
+func TestAccountPurger_DeletesByIDFromAProjectionTableWithNoAccountID(t *testing.T) {
 	f := newPurgeFixture(t)
 	f.account("acct-harbor")
+	f.account("acct-other")
 	// The agent type's projection shares the auth identity table by name, and
-	// that table carries no account_id column, so the purge cannot delete the
-	// account's rows from it. It is not passed over in silence: the report
-	// names the table, and the log says so at error level.
+	// that table carries no account_id column.
 	f.must(f.db.Create(&models.ResourceType{ID: "urn:type:agent", Name: "Agent", Slug: "agent", Status: "active"}).Error)
 	if columnExists(context.Background(), f.db, &testLogger{}, "agents", "account_id") {
-		t.Fatal("precondition: the agents table has an account_id column")
+		t.Fatal("the fixture changed: the agents table has an account_id column")
 	}
+	resource := func(urn, account string) {
+		f.must(f.db.Create(&models.Resource{ID: urn, TypeSlug: "agent", Data: `{"name":"x"}`, Status: "active",
+			CreatedBy: "agent-1", AccountID: account}).Error)
+		f.must(f.db.Exec("INSERT INTO agents (id, name) VALUES (?, 'x')", urn).Error)
+	}
+	resource("urn:agent:harbor-1", "acct-harbor")
+	resource("urn:agent:other-1", "acct-other")
+	// An identity row of the auth module, which is no resource at all.
+	f.must(f.db.Exec("INSERT INTO agents (id, name) VALUES ('ksuid-of-a-person', 'Ruth')").Error)
 
 	logger := &fieldLogger{}
 	report, err := NewAccountPurgerForTest(f.db, f.pm, logger).Purge(context.Background(), "acct-harbor")
 	if err != nil {
-		t.Fatalf("Purge: %v", err)
+		t.Fatalf("purge: %v", err)
 	}
-	if len(report.SkippedTables) != 1 || report.SkippedTables[0] != "agents" {
-		t.Errorf("the report's skipped tables = %v, want [agents]", report.SkippedTables)
+	if len(report.SkippedTables) != 0 {
+		t.Errorf("the report's skipped tables = %v, want none: the rows were deleted by id", report.SkippedTables)
 	}
-	const skip = "a projection table has no account_id column"
-	if got := logger.find("error", skip, map[string]any{"table": "agents", "slug": "agent"}); len(got) != 1 {
-		t.Errorf("Error lines for the agents table = %d, want 1; log: %+v", len(got), logger.entries)
+	if n := f.count("agents", "id = ?", "urn:agent:harbor-1"); n != 0 {
+		t.Errorf("the erased account's row is still in the table with no account_id")
 	}
-	if got := logger.find("error", skip, map[string]any{"table": "recipes"}); len(got) != 0 {
-		t.Errorf("logged the recipes table, which has account_id, as skipped: %+v", got)
+	if n := f.count("agents", "id IN ?", []string{"urn:agent:other-1", "ksuid-of-a-person"}); n != 2 {
+		t.Errorf("%d of the 2 rows that are not the erased account's survived", n)
+	}
+	if got := logger.find("error", "account erasure", nil); len(got) != 0 {
+		t.Errorf("a complete erasure logged an error: %+v", got)
+	}
+}
+
+// A column added to an old table holds no value in the rows written before
+// it, until a reproject. An erasure before that reproject must still delete
+// the account's rows.
+func TestAccountPurger_DeletesRowsWhoseAccountColumnWasNeverFilled(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.account("acct-other")
+	f.recipe("urn:recipe:harbor-1", "acct-harbor", "agent-1")
+	f.recipe("urn:recipe:other-1", "acct-other", "agent-2")
+	f.must(f.db.Exec("UPDATE recipes SET account_id = NULL").Error)
+
+	if _, err := NewAccountPurgerForTest(f.db, f.pm, &testLogger{}).Purge(context.Background(), "acct-harbor"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if n := f.count("recipes", "id = ?", "urn:recipe:harbor-1"); n != 0 {
+		t.Error("the erased account's row, with no account in its column, is still there")
+	}
+	if n := f.count("recipes", "id = ?", "urn:recipe:other-1"); n != 1 {
+		t.Error("another account's row was deleted")
+	}
+}
+
+// A table the purge cannot address at all — no account_id and no id — is
+// still reported, and the log names what to do about it.
+func TestAccountPurger_ReportsATableItCannotAddressAndNamesTheRemedy(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.account("acct-harbor")
+	f.must(f.db.Create(&models.ResourceType{ID: "urn:type:ledger", Name: "Ledger", Slug: "ledger", Status: "active"}).Error)
+	f.must(f.db.Exec("CREATE TABLE ledgers (entry TEXT)").Error)
+
+	logger := &fieldLogger{}
+	report, err := NewAccountPurgerForTest(f.db, f.pm, logger).Purge(context.Background(), "acct-harbor")
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if len(report.SkippedTables) != 1 || report.SkippedTables[0] != "ledgers" {
+		t.Errorf("the report's skipped tables = %v, want [ledgers]", report.SkippedTables)
+	}
+	got := logger.find("error", "has neither an account_id nor an id column", map[string]any{"table": "ledgers", "slug": "ledger"})
+	if len(got) != 1 {
+		t.Fatalf("got %d error lines for the ledgers table, want 1: %+v", len(got), logger.entries)
+	}
+	if !strings.Contains(got[0].msg, repositories.UnaddressedTableRemedy) {
+		t.Errorf("the line does not name the remedy: %q", got[0].msg)
+	}
+	if got := logger.find("error", "account erasure", map[string]any{"table": "recipes"}); len(got) != 0 {
+		t.Errorf("a table with account_id logged an erasure error: %+v", got)
 	}
 }
