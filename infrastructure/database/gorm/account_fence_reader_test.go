@@ -21,6 +21,9 @@ import (
 	"time"
 
 	"github.com/wepala/weos/v3/infrastructure/models"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestProjectionManager_EnsureTableIndexesTheAccount(t *testing.T) {
@@ -115,5 +118,38 @@ func TestAccountFenceReader_ReadsTheAccountsAndTheRecordsWithNone(t *testing.T) 
 	}
 	if agents := tables[byName["agents"]]; agents.HasAccount {
 		t.Errorf("agents = %+v, want a table reported as carrying no account", agents)
+	}
+}
+
+// Finding wm-sts14p: the fence asks for the accounts on every write that
+// names none. The probe for the members table is made until the table exists,
+// and never after: a table that exists does not go away.
+func TestAccountFenceReader_ProbesForTheMembersTableOnlyUntilItExists(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), gormConfig())
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	reader := &AccountFenceReader{db: db}
+	ctx := context.Background()
+
+	accounts, err := reader.AccountsWithMembers(ctx)
+	if err != nil || len(accounts) != 0 {
+		t.Fatalf("with no members table: got (%v, %v), want no account and no error", accounts, err)
+	}
+	if reader.membersTable.Load() {
+		t.Fatal("a missing members table was remembered as present")
+	}
+	if err := db.Exec("CREATE TABLE account_members (account_id TEXT, agent_id TEXT)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO account_members VALUES ('acct-harbor', 'agent-1')").Error; err != nil {
+		t.Fatal(err)
+	}
+	accounts, err = reader.AccountsWithMembers(ctx)
+	if err != nil || len(accounts) != 1 || accounts[0] != "acct-harbor" {
+		t.Fatalf("once the table exists: got (%v, %v), want [acct-harbor]", accounts, err)
+	}
+	if !reader.membersTable.Load() {
+		t.Fatal("the members table was found and not remembered: every later write probes for it again")
 	}
 }

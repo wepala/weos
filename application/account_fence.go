@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -181,6 +182,9 @@ type AccountFence struct {
 	// fence applies only then: until an instance's old history is adopted, a
 	// predicate on the account would hide a person's own records from them.
 	armed atomic.Bool
+	// named holds the rails already named at ERROR in this process, so a rail
+	// that forgets its account on every tick is named once and not per write.
+	named sync.Map
 }
 
 // AccountFenceParams bundles the fence's dependencies.
@@ -263,8 +267,8 @@ func (f *AccountFence) WriteAccount(ctx context.Context, typeSlug, callerAccount
 	}
 	rail := writeRail(ctx)
 	if f.mode == config.AccountModeShared {
-		f.logger.Error(ctx, "account fence: refused a write that names no account",
-			"rail", rail, "type", typeSlug, "mode", f.mode)
+		f.nameRail(ctx, "account fence: refused a write that names no account",
+			rail, typeSlug, "mode", f.mode)
 		return "", fmt.Errorf("%w: a %s written by %s", entities.ErrNoAccount, typeSlug, rail)
 	}
 	accounts, err := f.memberAccounts(ctx)
@@ -278,21 +282,35 @@ func (f *AccountFence) WriteAccount(ctx context.Context, typeSlug, callerAccount
 		// adoption at the next start gives the record to the one account the
 		// instance then holds.
 		f.armed.Store(false)
-		f.logger.Error(ctx, "account fence: a write names no account and the instance holds no account yet; "+
+		f.nameRail(ctx, "account fence: a write names no account and the instance holds no account yet; "+
 			"stored with none, for the adoption at the next start",
-			"rail", rail, "type", typeSlug, "mode", f.mode)
+			rail, typeSlug, "mode", f.mode)
 		return "", nil
 	case 1:
-		f.logger.Error(ctx, "account fence: a write names no account; stored under the instance's one account",
-			"rail", rail, "type", typeSlug, "mode", f.mode, "account", accounts[0])
+		f.nameRail(ctx, "account fence: a write names no account; stored under the instance's one account",
+			rail, typeSlug, "mode", f.mode, "account", accounts[0])
 		return accounts[0], nil
 	default:
-		f.logger.Error(ctx, "account fence: refused a write that names no account, "+
+		f.nameRail(ctx, "account fence: refused a write that names no account, "+
 			"because the instance holds more than one account",
-			"rail", rail, "type", typeSlug, "mode", f.mode, "accounts", len(accounts))
+			rail, typeSlug, "mode", f.mode, "accounts", len(accounts))
 		return "", fmt.Errorf("%w: a %s written by %s, on an instance that holds %d accounts",
 			entities.ErrNoAccount, typeSlug, rail, len(accounts))
 	}
+}
+
+// nameRail logs a write that named no account. The first one a rail makes of
+// a type, with a given outcome, is an ERROR: it is the line that tells an
+// operator which rail to fix. The same rail's later writes are logged at
+// debug, so one rail on a ticker does not fill the log or keep an error-level
+// alert firing. The count is per process: a restart names each rail again.
+func (f *AccountFence) nameRail(ctx context.Context, msg, rail, typeSlug string, kv ...any) {
+	fields := append([]any{"rail", rail, "type", typeSlug}, kv...)
+	if _, seen := f.named.LoadOrStore(msg+"\x00"+rail+"\x00"+typeSlug, struct{}{}); seen {
+		f.logger.Debug(ctx, msg, fields...)
+		return
+	}
+	f.logger.Error(ctx, msg, append(fields, "repeats", "logged at debug")...)
 }
 
 // SoleAccount returns the instance's one account with members, or "" when it

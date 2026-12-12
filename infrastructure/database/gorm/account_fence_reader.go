@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
@@ -31,6 +32,10 @@ import (
 // does: core reads that projection without owning its model.
 type AccountFenceReader struct {
 	db *gorm.DB
+	// membersTable is set once the members table has been seen. The fence
+	// lists the accounts on every write that names none, and a table that
+	// exists does not go away, so the probe is made only until it succeeds.
+	membersTable atomic.Bool
 }
 
 // ProvideAccountFenceReader returns the fence's reader over db.
@@ -39,8 +44,11 @@ func ProvideAccountFenceReader(db *gorm.DB) repositories.AccountFenceReader {
 }
 
 func (r *AccountFenceReader) AccountsWithMembers(ctx context.Context) ([]string, error) {
-	if !r.db.Migrator().HasTable("account_members") {
-		return nil, nil
+	if !r.membersTable.Load() {
+		if !r.db.Migrator().HasTable("account_members") {
+			return nil, nil
+		}
+		r.membersTable.Store(true)
 	}
 	var ids []string
 	err := r.db.WithContext(ctx).Table("account_members").

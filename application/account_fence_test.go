@@ -223,3 +223,72 @@ func TestAccountFence_SessionAccount(t *testing.T) {
 		t.Fatal("an account nobody holds was accepted")
 	}
 }
+
+// levels records every line the fence logged, with its level.
+type levels struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *levels) add(level, msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, level+" "+msg)
+}
+func (l *levels) Debug(_ context.Context, msg string, _ ...any) { l.add("debug", msg) }
+func (l *levels) Info(_ context.Context, msg string, _ ...any)  { l.add("info", msg) }
+func (l *levels) Warn(_ context.Context, msg string, _ ...any)  { l.add("warn", msg) }
+func (l *levels) Error(_ context.Context, msg string, _ ...any) { l.add("error", msg) }
+func (l *levels) count(level string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range l.lines {
+		if strings.HasPrefix(line, level+" ") {
+			n++
+		}
+	}
+	return n
+}
+
+// Finding wm-sts14p: one rail that forgot its account writes on every tick.
+// It is named at ERROR once per process and type, and at debug after that.
+func TestAccountFence_ARailIsNamedAtErrorOnceAndAtDebugAfterThat(t *testing.T) {
+	log := &levels{}
+	fence := NewAccountFence(config.AccountModeSingle, &fenceReader{accounts: []string{"acct-a"}}, log, nil)
+	ticker := WithWriteRail(context.Background(), "the reminder ticker")
+	for i := 0; i < 5; i++ {
+		if got, err := fence.WriteAccount(ticker, "note", ""); err != nil || got != "acct-a" {
+			t.Fatalf("write %d: got (%q, %v)", i, got, err)
+		}
+	}
+	if log.count("error") != 1 || log.count("debug") != 4 {
+		t.Fatalf("5 writes by one rail logged %d ERROR and %d debug lines, want 1 and 4:\n%s",
+			log.count("error"), log.count("debug"), strings.Join(log.lines, "\n"))
+	}
+	// Another rail, and the same rail on another type, are each named once.
+	if _, err := fence.WriteAccount(WithWriteRail(context.Background(), "the importer"), "note", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fence.WriteAccount(ticker, "task", ""); err != nil {
+		t.Fatal(err)
+	}
+	if log.count("error") != 3 {
+		t.Fatalf("a second rail and a second type logged %d ERROR lines in all, want 3", log.count("error"))
+	}
+}
+
+// A refusal is logged the same way: the caller gets the error every time.
+func TestAccountFence_ARefusedRailIsNamedAtErrorOnce(t *testing.T) {
+	log := &levels{}
+	fence := NewAccountFence(config.AccountModeShared, &fenceReader{accounts: []string{"acct-a", "acct-b"}}, log, nil)
+	ctx := WithWriteRail(context.Background(), "the reminder ticker")
+	for i := 0; i < 3; i++ {
+		if _, err := fence.WriteAccount(ctx, "note", ""); !errors.Is(err, entities.ErrNoAccount) {
+			t.Fatalf("write %d: err = %v, want ErrNoAccount", i, err)
+		}
+	}
+	if log.count("error") != 1 || log.count("debug") != 2 {
+		t.Fatalf("3 refusals logged %d ERROR and %d debug lines, want 1 and 2", log.count("error"), log.count("debug"))
+	}
+}
