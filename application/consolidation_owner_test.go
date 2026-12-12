@@ -147,3 +147,44 @@ func TestConsolidationHandler_TheErasureLockReadIsTheCurrentOwners(t *testing.T)
 		t.Fatalf("facts written for a note whose current account is being erased: %v", store.accounts)
 	}
 }
+
+// movingExtractor answers like fakeExtractor, after appending event to the
+// note's history: an adoption committed while the model was answering.
+type movingExtractor struct {
+	events *fakeEventStore
+	event  domain.EventEnvelope[any]
+}
+
+func (m *movingExtractor) ExtractFacts(
+	_ context.Context, _ entities.EpisodeObservation, _ []entities.ExistingFact,
+) ([]entities.FactCandidate, error) {
+	m.events.byAggregate["urn:note:1"] = append(m.events.byAggregate["urn:note:1"], m.event)
+	return []entities.FactCandidate{{Statement: "Dana keeps the key under the planter"}}, nil
+}
+
+// Copilot 4900615021: the owner was read once, before the model call. A note
+// moved to another account during the call had its fact written into the
+// account it left, and that account's erasure lock was the one read. The owner
+// is read again before each fact write.
+func TestConsolidationHandler_ANoteMovedDuringTheModelCallGetsItsFactInItsNewAccount(t *testing.T) {
+	t.Parallel()
+	published, tx := episode("note", "urn:note:1", "tx1", "ev1")
+	tx[0].Payload.(map[string]any)["AccountID"] = "acct-old"
+	events := &fakeEventStore{
+		tx:          map[string][]domain.EventEnvelope[any]{"tx1": tx},
+		byAggregate: map[string][]domain.EventEnvelope[any]{"urn:note:1": append([]domain.EventEnvelope[any]{}, tx...)},
+	}
+	store := &accountFactStore{statefulFactStore: newStatefulFactStore(t)}
+	policy := &consolidationPolicy{
+		eventStore: events, store: store, typeRepo: factTypeRepo(t), eligible: testEligible(),
+		journal: newMemoryConsolidationJournal(), logger: noopLogger{},
+		extractor: &movingExtractor{events: events, event: ownerEvent("Resource.AccountAdopted", 3,
+			map[string]any{"FromAccountID": "acct-old", "AccountID": "acct-new"})},
+	}
+	if err := policy.handle(context.Background(), published); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.accounts) != 1 || store.accounts[0] != "acct-new" {
+		t.Fatalf("facts written for %v, want one for the note's new account acct-new", store.accounts)
+	}
+}

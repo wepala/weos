@@ -431,7 +431,7 @@ func (p *consolidationPolicy) handle(ctx context.Context, event domain.EventEnve
 			"discarding this answer", "resource", obs.ResourceID)
 		return nil
 	}
-	if live, err := p.sourceLive(ctx, src); err != nil || !live {
+	if live, err := p.sourceLive(ctx, &src); err != nil || !live {
 		return err
 	}
 	raw, err := json.Marshal(plan)
@@ -520,21 +520,25 @@ func (p *consolidationPolicy) writePlan(
 	src episodeSource,
 ) error {
 	// A fact belongs to the account whose note it was distilled from. The
-	// subscriber has no signed-in person, so the account is named here.
+	// subscriber has no signed-in person, so the account is named here, for
+	// each write: sourceLive reads the note's owner again just before it, so
+	// a note adopted or moved during the model call is written for the
+	// account it is in now.
 	ctx = WithWriteRail(ctx, "the consolidation subscriber")
-	if src.accountID != "" {
-		ctx = SystemForAccount(ctx, src.accountID, "")
-	}
 	for i := range plan {
 		if plan[i].Written {
 			continue
 		}
-		if live, err := p.sourceLive(ctx, src); err != nil {
+		if live, err := p.sourceLive(ctx, &src); err != nil {
 			return err
 		} else if !live {
 			return p.journal.Discard(ctx, key)
 		}
-		if err := p.writePlanned(ctx, factCtx, plan[i], obs); err != nil {
+		writeCtx := ctx
+		if src.accountID != "" {
+			writeCtx = SystemForAccount(ctx, src.accountID, "")
+		}
+		if err := p.writePlanned(writeCtx, factCtx, plan[i], obs); err != nil {
 			return err
 		}
 		plan[i].Written = true
@@ -546,7 +550,7 @@ func (p *consolidationPolicy) writePlan(
 			return err
 		}
 	}
-	if live, err := p.sourceLive(ctx, src); err != nil {
+	if live, err := p.sourceLive(ctx, &src); err != nil {
 		return err
 	} else if !live {
 		return p.journal.Discard(ctx, key)
@@ -655,11 +659,14 @@ func episodeAccountID(txEvents []domain.EventEnvelope[any], resourceID string) s
 
 // sourceLive reads the episode back and reports whether it may still write:
 // its resource's events are still in the event store — account erasure
-// deletes them — and its account's erasure has not begun. The event store,
-// not the read model, is read: a projection can lag the commit the episode
-// came from, and would make a live episode look gone. It logs the episode it
-// drops.
-func (p *consolidationPolicy) sourceLive(ctx context.Context, src episodeSource) (bool, error) {
+// deletes them — and its account's erasure has not begun. It reads the
+// resource's owner again (currentAccountOf) into src first, so the erasure
+// lock read, and the account the next write names, are those of the account
+// the resource is in now, not the one it was in before the model call. The
+// event store, not the read model, is read: a projection can lag the commit
+// the episode came from, and would make a live episode look gone. It logs the
+// episode it drops.
+func (p *consolidationPolicy) sourceLive(ctx context.Context, src *episodeSource) (bool, error) {
 	events, err := p.eventStore.GetEventsByTransactionID(ctx, src.transactionID)
 	if err != nil {
 		return false, fmt.Errorf("consolidation: read back episode of %s before writing: %w", src.resourceID, err)
@@ -671,6 +678,11 @@ func (p *consolidationPolicy) sourceLive(ctx context.Context, src episodeSource)
 			"dropping its episode", "resource", src.resourceID)
 		return false, nil
 	}
+	owner, err := p.currentAccountOf(ctx, src.resourceID, events)
+	if err != nil {
+		return false, err
+	}
+	src.accountID = owner
 	if p.erasures != nil && src.accountID != "" {
 		locked, err := p.erasures.IsLocked(ctx, src.accountID)
 		if err != nil {
