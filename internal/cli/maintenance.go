@@ -280,6 +280,18 @@ func runMaintenanceAdoptSoleAccount(cmd *cobra.Command, accountID string, dryRun
 		AccountID: accountID, DryRun: dryRun, Limit: limit,
 	})
 	printAdoptSoleAccountReport(cmd.OutOrStdout(), report)
+	return adoptSoleAccountOutcome(report, err, accountID)
+}
+
+// adoptSoleAccountOutcome decides the command's exit from what the run did.
+//
+// A run that only left rows for a reproject did its work and exits zero: the
+// report names the repair, and a start-up that runs this command must not be
+// stopped by rows only an offline reproject can mend. A refusal, a store that
+// kept failing, a resource whose assignment returned an error, and a row owned
+// by another account (which no command repairs) all exit non-zero, after
+// every other resource was assigned.
+func adoptSoleAccountOutcome(report application.AdoptSoleAccountReport, err error, accountID string) error {
 	switch {
 	case errors.Is(err, application.ErrSoleAccountAmbiguous):
 		return fmt.Errorf("refused: %s", report.Reason)
@@ -288,8 +300,11 @@ func runMaintenanceAdoptSoleAccount(cmd *cobra.Command, accountID string, dryRun
 	case err != nil:
 		return err
 	}
-	if n := len(report.NeedsReproject) + len(report.ForeignRows); n > 0 {
-		return fmt.Errorf("%d resource(s) were left with an incomplete projection; see the lists above", n)
+	if n := len(report.Failed); n > 0 {
+		return fmt.Errorf("%d resource(s) could not be assigned; each is listed above with its error", n)
+	}
+	if n := len(report.ForeignRows); n > 0 {
+		return fmt.Errorf("%d resource(s) have a projection row owned by another account; see the list above", n)
 	}
 	return nil
 }
@@ -325,9 +340,24 @@ func printAdoptSoleAccountReport(out io.Writer, r application.AdoptSoleAccountRe
 	}
 	printNeedsReproject(out, r.NeedsReproject)
 	printForeignRows(out, r.ForeignRows)
+	printAdoptionFailures(out, r.Failed)
 	if !r.DryRun {
 		_, _ = fmt.Fprintf(out, "took %s\n", r.Elapsed.Round(time.Millisecond))
 	}
+}
+
+// printAdoptionFailures lists the resources a sole-account adoption could
+// not assign. The run went on past each one.
+func printAdoptionFailures(out io.Writer, failed []application.AssignOwnerSkip) {
+	if len(failed) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(out, "\nThese resources could not be assigned, and still name no account. The run went on past them:")
+	for _, f := range failed {
+		_, _ = fmt.Fprintf(out, "  %s (%s): %s\n", f.ID, f.TypeSlug, f.Reason)
+	}
+	_, _ = fmt.Fprintln(out, "\nRun this command again. A resource that fails again with the same error needs its record")
+	_, _ = fmt.Fprintln(out, "looked at: `weos worker reproject`, with the instance stopped, rebuilds a record from its events.")
 }
 
 // startOwnerBackfill starts the application against the store, for a real

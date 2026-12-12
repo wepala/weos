@@ -44,9 +44,20 @@ var (
 	// more than one account when the command names none.
 	ErrSoleAccountAmbiguous = errors.New("adopt into the sole account: the instance holds more than one account, " +
 		"so it cannot tell whose records these are")
+	// ErrAdoptionStopped ends an adoption after adoptionMaxConsecutiveFailures
+	// assignments in a row failed: the store is failing, not one record.
+	ErrAdoptionStopped = errors.New("adopt into the sole account: stopped after too many assignments in a row failed")
 	// ErrSoleAccountUnknown refuses an account the command names that does not
 	// exist or has no member.
 	ErrSoleAccountUnknown = errors.New("adopt into the sole account: no account with that id has a member on this instance")
+)
+
+const (
+	// adoptionMaxConsecutiveFailures is how many assignments in a row may fail
+	// before the run stops. One unreadable resource is skipped and reported; a
+	// store that fails every write must not be tried once per resource through
+	// years of history.
+	adoptionMaxConsecutiveFailures = 10
 )
 
 // AdoptSoleAccountCommand selects every live resource with no account.
@@ -86,6 +97,9 @@ type AdoptSoleAccountReport struct {
 	// NeedsReproject and ForeignRows are as in AssignOwnerReport.
 	NeedsReproject []AssignOwnerSkip
 	ForeignRows    []AssignOwnerForeignRow
+	// Failed lists the resources whose assignment returned an error, each
+	// with the error. The run went on past them; the next run tries them again.
+	Failed []AssignOwnerSkip
 	// Elapsed is how long the run took.
 	Elapsed time.Duration
 }
@@ -146,6 +160,7 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		return report, fmt.Errorf("adopt into the sole account: %w", err)
 	}
 	everyone := func(*entities.Resource) bool { return true }
+	failuresInARow := 0
 	for _, r := range ownerless {
 		if err := ctx.Err(); err != nil {
 			return s.finishAdoption(ctx, report, started, err)
@@ -163,11 +178,24 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		}
 		outcome, note, err := s.assignWhere(ctx, r.ID, target, everyone)
 		if err != nil {
-			s.logger.Error(ctx, "the sole-account adoption stopped", "id", r.ID, "type", r.TypeSlug, "error", err)
-			// finishAdoption returns the runErr it is given, which is nil here, so nothing is lost.
-			report, _ = s.finishAdoption(ctx, report, started, nil)
-			return report, fmt.Errorf("adopt into the sole account: %s (%s): %w", r.ID, r.TypeSlug, err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return s.finishAdoption(ctx, report, started, ctxErr)
+			}
+			// One resource that cannot be assigned does not stop the rest: it
+			// is reported, and the next run tries it again.
+			report.Failed = append(report.Failed, AssignOwnerSkip{ID: r.ID, TypeSlug: r.TypeSlug, Reason: err.Error()})
+			s.logger.Error(ctx, "the sole-account adoption could not assign a resource and went on to the next",
+				"id", r.ID, "type", r.TypeSlug, "error", err)
+			failuresInARow++
+			if failuresInARow >= adoptionMaxConsecutiveFailures {
+				s.logger.Error(ctx, "the sole-account adoption stopped: too many assignments in a row failed",
+					"failures", failuresInARow, "last", r.ID)
+				return s.finishAdoption(ctx, report, started, fmt.Errorf(
+					"%w (%d, the last on %s): %w", ErrAdoptionStopped, failuresInARow, r.ID, err))
+			}
+			continue
 		}
+		failuresInARow = 0
 		switch outcome {
 		case assignedOwner:
 			report.Assigned++
@@ -209,7 +237,8 @@ func (s *OwnerBackfillService) finishAdoption(
 		s.logger.Info(ctx, "sole-account adoption finished",
 			"account", report.AccountID, "accounts", report.Accounts, "ownerless", report.Ownerless,
 			"assigned", report.Assigned, "assignedToInstance", report.AssignedToInstance,
-			"left", report.Left, "refused", report.Refused, "dryRun", report.DryRun,
+			"left", report.Left, "failed", len(report.Failed), "needsReproject", len(report.NeedsReproject),
+			"refused", report.Refused, "dryRun", report.DryRun,
 			"elapsed", report.Elapsed.String())
 	}
 	return report, runErr

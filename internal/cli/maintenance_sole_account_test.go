@@ -87,3 +87,58 @@ func TestMCP_OffersTheSessionAccount(t *testing.T) {
 		t.Error("mcp has no --account flag")
 	}
 }
+
+// Finding wm-vymlog: a run that only left rows for a reproject did its work.
+// A start-up that runs the command must not be stopped by it, and the
+// operator is told the repair.
+func TestAdoptSoleAccountOutcome_RowsLeftForAReprojectAreNotAFailure(t *testing.T) {
+	report := application.AdoptSoleAccountReport{
+		AccountID: "acct-1", Accounts: 1, Ownerless: 3, Assigned: 2, Left: 1,
+		NeedsReproject: []application.AssignOwnerSkip{{ID: "urn:task:1", TypeSlug: "task", Reason: "the record is behind its events"}},
+	}
+	if err := adoptSoleAccountOutcome(report, nil, ""); err != nil {
+		t.Fatalf("a run that left 1 row for a reproject failed: %v", err)
+	}
+	var out bytes.Buffer
+	printAdoptSoleAccountReport(&out, report)
+	for _, want := range []string{"urn:task:1", "weos worker reproject", "run this command again"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestAdoptSoleAccountOutcome_AResourceThatCouldNotBeAssignedFailsAfterTheRest(t *testing.T) {
+	report := application.AdoptSoleAccountReport{
+		AccountID: "acct-1", Accounts: 1, Ownerless: 3, Assigned: 2, Left: 1,
+		Failed: []application.AssignOwnerSkip{{ID: "urn:task:9", TypeSlug: "task", Reason: "resource not found"}},
+	}
+	err := adoptSoleAccountOutcome(report, nil, "")
+	if err == nil || !strings.Contains(err.Error(), "1 resource(s) could not be assigned") {
+		t.Fatalf("err = %v, want a failure that counts the 1 resource", err)
+	}
+	var out bytes.Buffer
+	printAdoptSoleAccountReport(&out, report)
+	for _, want := range []string{"urn:task:9 (task): resource not found", "assigned 2 record(s)", "Run this command again"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestAdoptSoleAccountOutcome_ARefusalAndAStoppedRunFail(t *testing.T) {
+	refused := application.AdoptSoleAccountReport{Accounts: 2, Refused: true, Reason: "the instance holds 2 accounts"}
+	if err := adoptSoleAccountOutcome(refused, application.ErrSoleAccountAmbiguous, ""); err == nil ||
+		!strings.Contains(err.Error(), "refused: the instance holds 2 accounts") {
+		t.Fatalf("a refusal: err = %v", err)
+	}
+	if err := adoptSoleAccountOutcome(application.AdoptSoleAccountReport{}, application.ErrAdoptionStopped, ""); err == nil {
+		t.Fatal("a run stopped by a failing store did not fail")
+	}
+	foreign := application.AdoptSoleAccountReport{
+		ForeignRows: []application.AssignOwnerForeignRow{{ID: "urn:task:4", TypeSlug: "task"}},
+	}
+	if err := adoptSoleAccountOutcome(foreign, nil, ""); err == nil {
+		t.Fatal("a row owned by another account has no repair, and the run did not fail")
+	}
+}

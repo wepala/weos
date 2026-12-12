@@ -17,6 +17,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -29,6 +30,9 @@ import (
 type adoptionReader struct {
 	repo     *backfillRepo
 	accounts []string
+	// ghosts are listed as having no account and cannot be read: a resource
+	// whose assignment fails.
+	ghosts []string
 }
 
 func (r *adoptionReader) AccountsWithMembers(context.Context) ([]string, error) {
@@ -48,6 +52,9 @@ func (r *adoptionReader) FindOwnerless(_ context.Context, limit int) ([]reposito
 		if row.accountID == "" {
 			out = append(out, repositories.OwnerlessResource{ID: id, TypeSlug: row.typeSlug, CreatedAt: row.createdAt})
 		}
+	}
+	for _, id := range r.ghosts {
+		out = append(out, repositories.OwnerlessResource{ID: id, TypeSlug: "task"})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if limit > 0 && len(out) > limit {
@@ -217,5 +224,46 @@ func TestAdoptSoleAccount_TheInstancesOwnRecordsGoToTheInstanceEvenWhenPeoplesAr
 		if got := h.repo.recordOwner(id); got != InstanceAccountID {
 			t.Errorf("%s is owned by %q, want the instance", id, got)
 		}
+	}
+}
+
+// Finding wm-vymlog: one resource the run cannot assign must not stop the
+// rest. An old instance holds such rows, and a run that stops at the first
+// leaves every record after it without an account on every start.
+func TestAdoptSoleAccount_AResourceItCannotAssignIsReportedAndTheRestAreAssigned(t *testing.T) {
+	h := adoptionHarness(t, nil, []string{"urn:account:owner"}, adoptionIDs...)
+	h.svc.fenceReader.(*adoptionReader).ghosts = []string{"urn:task:0-unreadable"}
+	report, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if err != nil {
+		t.Fatalf("a run that met one unassignable resource returned %v, want its report and no error", err)
+	}
+	if report.Assigned != 3 {
+		t.Fatalf("assigned %d of the 3 resources that could be assigned: %+v", report.Assigned, report)
+	}
+	if len(report.Failed) != 1 || report.Failed[0].ID != "urn:task:0-unreadable" || report.Failed[0].Reason == "" {
+		t.Fatalf("failed = %+v, want the one unreadable resource with its reason", report.Failed)
+	}
+	if report.Left != 1 {
+		t.Errorf("left = %d, want the 1 resource that could not be assigned", report.Left)
+	}
+	if h.svc.fence.Armed() {
+		t.Error("the fence is armed while a record is still without an account")
+	}
+}
+
+// A store that fails every assignment is not skipped one record at a time
+// through the whole history: the run stops and says so.
+func TestAdoptSoleAccount_ARunOfFailuresStopsTheRun(t *testing.T) {
+	h := adoptionHarness(t, nil, []string{"urn:account:owner"})
+	reader := h.svc.fenceReader.(*adoptionReader)
+	for i := 0; i < adoptionMaxConsecutiveFailures+5; i++ {
+		reader.ghosts = append(reader.ghosts, fmt.Sprintf("urn:task:ghost-%02d", i))
+	}
+	report, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{})
+	if !errors.Is(err, ErrAdoptionStopped) {
+		t.Fatalf("err = %v, want ErrAdoptionStopped", err)
+	}
+	if len(report.Failed) != adoptionMaxConsecutiveFailures {
+		t.Fatalf("the run tried %d resources before it stopped, want %d", len(report.Failed), adoptionMaxConsecutiveFailures)
 	}
 }

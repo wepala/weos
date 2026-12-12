@@ -441,6 +441,13 @@ what an operator runs by hand when that start refused.
 - `--limit <n>` stops after `n` assignments. The next run finishes the rest, and a run that finds
   nothing prints `nothing left to adopt` and writes nothing.
 
+**What a run that could not finish says.** One resource that cannot be assigned does not stop the
+others. The run assigns the rest, lists each resource it could not assign with the error, and exits
+non-zero. It stops early only when 10 assignments in a row fail, which means the store is failing.
+A run that only left rows for a reproject exits zero: it prints the resources and the repair
+(`weos worker reproject` with the instance stopped, then this command again). A row another account
+owns has no automatic repair, so a run that lists one exits non-zero.
+
 ## `weos maintenance adopt-account`
 
 Move every resource of an account with no members to another account. An account with no
