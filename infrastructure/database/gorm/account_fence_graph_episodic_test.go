@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/infrastructure/models"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
 )
@@ -240,4 +241,126 @@ func TestFindAccessibleIDs_ArmedFencesWorkNamedForAnAccount(t *testing.T) {
 	if s := sortedJoin(got); s != sortedJoin(all) {
 		t.Errorf("unarmed, work named for acct-mara = %s, want every id as before", s)
 	}
+}
+
+// ruleReadFence is a fence that states its sharing rule for every type at
+// once, as the production AccountFence does (repositories.AccountSharingRule),
+// so a read takes the per-row type path. Its SharedInAccount answers false
+// for every type, so a read that fell back to it would lose shared records.
+type ruleReadFence struct {
+	stubReadFence
+	byDefault  bool
+	exceptions []string
+}
+
+func (f ruleReadFence) AccountSharing() (bool, []string) { return f.byDefault, f.exceptions }
+
+// newLeakyFenceRepo is newFenceRepo plus the two records of Dana's account
+// that the unarmed per-agent rule hands Mara (finding wm-8fwapb): a fact
+// consolidation wrote for Dana with no creator, and Dana's task that Mara
+// holds a read grant on.
+func newLeakyFenceRepo(t *testing.T, fence repositories.ReadFence) *ResourceRepository {
+	t.Helper()
+	repo := newFenceRepo(t, fence)
+	if err := repo.Save(t.Context(),
+		makeTestResourceForAgent(t, "urn:task:dana-fact", "task", `{"name":"x"}`, "", "acct-dana")); err != nil {
+		t.Fatal(err)
+	}
+	grant := models.ResourcePermission{
+		ID: "perm-mara-dana-1", ResourceID: "urn:task:dana-1", AgentID: "mara", Actions: `["read"]`, GrantedBy: "dana",
+	}
+	if err := repo.db.Create(&grant).Error; err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+
+// leakCases are the fences the leak tests run under, with the records Mara
+// reads under each: never the creator-less fact or the granted task of
+// Dana's account.
+var leakCases = []struct {
+	name  string
+	fence repositories.ReadFence
+	ids   string
+}{
+	{"member-private", stubReadFence{armed: true, shared: map[string]bool{}},
+		"urn:task:instance-1,urn:task:mara-1"},
+	{"shared", stubReadFence{armed: true, shared: map[string]bool{"task": true, "": true}},
+		"urn:task:instance-1,urn:task:jo-1,urn:task:mara-1"},
+	{"sharing rule, task shared by exception", ruleReadFence{stubReadFence{armed: true}, false, []string{"task"}},
+		"urn:task:instance-1,urn:task:jo-1,urn:task:mara-1"},
+	{"sharing rule, task private by exception", ruleReadFence{stubReadFence{armed: true}, true, []string{"task"}},
+		"urn:task:instance-1,urn:task:mara-1"},
+}
+
+// TestFindAccessibleIDs_ArmedKeepsOutTheRecordsThePerAgentRuleLeaked pins
+// finding wm-8fwapb: armed, the graph filter returns neither a creator-less
+// record of another account nor another account's record the caller holds a
+// read grant on, under the stub's type fallback and under the per-row type
+// rule the production fence states. Unarmed, the per-agent rule still
+// returns both, as it always did.
+func TestFindAccessibleIDs_ArmedKeepsOutTheRecordsThePerAgentRuleLeaked(t *testing.T) {
+	t.Parallel()
+	all := []string{"urn:task:mara-1", "urn:task:jo-1", "urn:task:dana-1", "urn:task:dana-fact", "urn:task:instance-1"}
+	ctx := asAgent(t.Context(), "mara", "acct-mara")
+	scope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+	for _, tc := range leakCases {
+		got, err := newLeakyFenceRepo(t, tc.fence).FindAccessibleIDs(ctx, all, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := sortedJoin(got); s != tc.ids {
+			t.Errorf("armed, %s = %s, want %s", tc.name, s, tc.ids)
+		}
+	}
+	got, err := newLeakyFenceRepo(t, stubReadFence{armed: false}).FindAccessibleIDs(ctx, all, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := sortedJoin(got); s != "urn:task:dana-1,urn:task:dana-fact,urn:task:instance-1,urn:task:mara-1" {
+		t.Errorf("unarmed = %s, want the per-agent rule unchanged", s)
+	}
+}
+
+// TestEventLog_ArmedKeepsOutTheEventsThePerAgentRuleLeaked is the episodic
+// half of finding wm-8fwapb: armed, recall answers no event of a
+// creator-less record of another account, nor of another account's record
+// the caller holds a read grant on.
+func TestEventLog_ArmedKeepsOutTheEventsThePerAgentRuleLeaked(t *testing.T) {
+	t.Parallel()
+	ctx := asAgent(t.Context(), "mara", "acct-mara")
+	for _, tc := range leakCases {
+		resources := newLeakyFenceRepo(t, tc.fence)
+		log := eventLogOver(t, resources,
+			"urn:task:mara-1", "urn:task:jo-1", "urn:task:dana-1", "urn:task:dana-fact", "urn:task:instance-1")
+		page, err := log.Query(ctx, repositories.EventLogFilter{Limit: 50})
+		// The instance's own records are no person's episodes.
+		want := strings.TrimPrefix(tc.ids, "urn:task:instance-1,")
+		if got := eventAggregates(t, page, err); got != want {
+			t.Errorf("armed, %s = %s, want %s", tc.name, got, want)
+		}
+	}
+}
+
+// eventLogOver is an event log over resources' database holding one event
+// per aggregate.
+func eventLogOver(t *testing.T, resources *ResourceRepository, aggregates ...string) *EventLogRepository {
+	t.Helper()
+	db := resources.db
+	if err := db.AutoMigrate(&infrastructure.GormEventModel{}); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for i, agg := range aggregates {
+		row := infrastructure.GormEventModel{
+			ID: "evt-" + agg, AggregateID: agg, EventType: "Resource.Created", Position: int64(i + 1),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute), Payload: map[string]any{"name": agg},
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := &EventLogRepository{db: db}
+	log.SetResourceRepository(resources)
+	return log
 }
