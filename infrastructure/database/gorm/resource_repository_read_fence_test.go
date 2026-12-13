@@ -495,3 +495,159 @@ func TestReadFence_TheSharingRuleAppliesToEachRowsOwnType(t *testing.T) {
 		}
 	}
 }
+
+// Copilot review 6318509329: the canonical label fallback loaded the target
+// under the caller's context, and a writer the fence refuses — one that acts
+// in no account, whose write ACCOUNT_MODE=single stored under the instance's
+// one account — failed the lookup, so the label was stored NULL though the
+// row's owner reads the target. The target is now loaded as the system loads
+// it and judged against the writer's scope alone; that scope still keeps out
+// another account's record.
+func TestReadFence_TheCanonicalLabelFallbackIgnoresTheCallersAccount(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: true})
+	accountless := asAgent(t.Context(), "mara", "")
+	ref := repositories.ForwardReference{TargetTypeSlug: "task", DisplayProperty: "name"}
+	writer := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+	val, found, err := repo.lookupDisplayFromCanonical(accountless, ref, "urn:task:mara-1", writer)
+	if err != nil || !found || val != "x" {
+		t.Errorf("label of her own task under an accountless context = (%q, %v, %v), want x", val, found, err)
+	}
+	val, found, err = repo.lookupDisplayFromCanonical(accountless, ref, "urn:task:dana-1", writer)
+	if err != nil || found || val != "" {
+		t.Errorf("label of another account's task = (%q, %v, %v), want none", val, found, err)
+	}
+}
+
+// newLabelFenceRepo holds, in Mara's account, a member-private course jo
+// wrote and an account-shared course instance jo wrote that references it. The
+// instance's row caches the course's name, resolved as jo, who reads it.
+func newLabelFenceRepo(t *testing.T) *ResourceRepository {
+	t.Helper()
+	repo, ctx := setupReferenceProjectionTest(t)
+	for _, stmt := range []string{
+		"CREATE TABLE account_members (account_id TEXT, agent_id TEXT, role_id TEXT)",
+		"INSERT INTO account_members VALUES ('acct-mara', 'mara', 'owner'), ('acct-mara', 'jo', 'member')",
+	} {
+		if err := repo.db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range [][3]string{
+		{"urn:course:jo-plan", "course", `{"name":"Leave the firm by June"}`},
+		{"urn:course-instance:jo-1", "course-instance", `{"name":"Weekly review","courseId":"urn:course:jo-plan"}`},
+		{"urn:course-instance:jo-2", "course-instance", `{"name":"Monthly review","courseId":"urn:course:shared-plan"}`},
+		{"urn:course:shared-plan", "course", `{"name":"Open the second office"}`},
+	} {
+		if err := repo.Save(ctx, makeTestResourceForAgent(t, r[0], r[1], r[2], "jo", "acct-mara")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The shared plan is the instance's, so every member reads it; its label
+	// is written after it exists.
+	if err := repo.db.Exec("UPDATE resources SET account_id = ?, created_by = '' WHERE id = ?",
+		entities.InstanceAccountID, "urn:course:shared-plan").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.Exec("UPDATE course_instances SET course_id_display = ? WHERE id = ?",
+		"Open the second office", "urn:course-instance:jo-2").Error; err != nil {
+		t.Fatal(err)
+	}
+	// Course instances are shared in the account; courses are member-private.
+	repo.SetReadFence(sharingRuleFence{stubReadFence: stubReadFence{armed: true}, byDefault: false,
+		exceptions: []string{"course-instance"}})
+	return repo
+}
+
+func labelOf(t *testing.T, rows []map[string]any, id string) any {
+	t.Helper()
+	for _, row := range rows {
+		if row["id"] == id {
+			return row["courseIdDisplay"]
+		}
+	}
+	t.Fatalf("row %s not listed", id)
+	return nil
+}
+
+// Copilot review 6318509329: an account-shared row caches the label of the
+// record it references, resolved as the row's creator. Another member who
+// lists the row read the name of a member-private record she cannot read
+// herself. A flat listing and a flat read by id now clear a label whose target
+// the reader cannot read; the reference itself stays, and a target she reads —
+// the instance's, her own, or one granted to her — keeps its label.
+func TestReadFence_AFlatRowHidesTheLabelOfATargetTheReaderCannotRead(t *testing.T) {
+	t.Parallel()
+	repo := newLabelFenceRepo(t)
+	mara := asAgent(t.Context(), "mara", "acct-mara")
+	maraScope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+
+	page, err := repo.FindAllByTypeFlat(mara, "course-instance", "", 50, repositories.SortOptions{}, maraScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := labelOf(t, page.Data, "urn:course-instance:jo-1"); got != nil {
+		t.Errorf("mara's flat listing shows jo's private course as %v, want no label", got)
+	}
+	if got := labelOf(t, page.Data, "urn:course-instance:jo-2"); got != "Open the second office" {
+		t.Errorf("mara's flat listing labels the instance's course %v, want its name", got)
+	}
+	row, err := repo.FindFlatByID(mara, "course-instance", "urn:course-instance:jo-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := row["courseIdDisplay"]; got != nil {
+		t.Errorf("mara's flat read by id shows jo's private course as %v, want no label", got)
+	}
+	if got := row["courseId"]; got != "urn:course:jo-plan" {
+		t.Errorf("mara's flat read by id has reference %v, want it kept", got)
+	}
+
+	// jo, who wrote the course, still reads its label.
+	jo := asAgent(t.Context(), "jo", "acct-mara")
+	page, err = repo.FindAllByTypeFlat(jo, "course-instance", "", 50, repositories.SortOptions{},
+		&repositories.VisibilityScope{AgentID: "jo", AccountID: "acct-mara"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := labelOf(t, page.Data, "urn:course-instance:jo-1"); got != "Leave the firm by June" {
+		t.Errorf("jo's flat listing labels her course %v, want its name", got)
+	}
+
+	// A read grant gives mara the label.
+	if err := repo.db.Exec("INSERT INTO resource_permissions (id, resource_id, agent_id, actions, granted_by) VALUES (?, ?, ?, ?, ?)",
+		"perm-1", "urn:course:jo-plan", "mara", `["read"]`, "jo").Error; err != nil {
+		t.Fatal(err)
+	}
+	row, err = repo.FindFlatByID(mara, "course-instance", "urn:course-instance:jo-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := row["courseIdDisplay"]; got != "Leave the firm by June" {
+		t.Errorf("with a read grant, mara's flat read by id labels the course %v, want its name", got)
+	}
+}
+
+// The label check changes nothing unarmed: a listing and a read by id show
+// the cached label as before the fence.
+func TestReadFence_UnarmedAFlatRowKeepsItsCachedLabel(t *testing.T) {
+	t.Parallel()
+	repo := newLabelFenceRepo(t)
+	repo.SetReadFence(stubReadFence{armed: false})
+	mara := asAgent(t.Context(), "mara", "acct-mara")
+	page, err := repo.FindAllByTypeFlat(mara, "course-instance", "", 50, repositories.SortOptions{},
+		&repositories.VisibilityScope{AccountID: "acct-mara", AccountWide: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := labelOf(t, page.Data, "urn:course-instance:jo-1"); got != "Leave the firm by June" {
+		t.Errorf("unarmed listing labels the course %v, want the cached name", got)
+	}
+	row, err := repo.FindFlatByID(mara, "course-instance", "urn:course-instance:jo-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := row["courseIdDisplay"]; got != "Leave the firm by June" {
+		t.Errorf("unarmed read by id labels the course %v, want the cached name", got)
+	}
+}

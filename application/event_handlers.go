@@ -11,6 +11,7 @@ import (
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/pkg/jsonld"
 
+	"github.com/akeemphilbert/pericarp/pkg/auth"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"go.uber.org/fx"
 )
@@ -165,6 +166,20 @@ func ensureProjection(
 
 // --- Resource projection handlers ---
 
+// projectionReadContext is ctx for a projection handler's read of the record
+// it maintains: the system's read, with no identity and no account named, so
+// the account fence does not judge it as the writer's. The handler runs under
+// the writer's context, and the record it reads back is the one the write
+// path has already accepted and stamped with its account. An accountless
+// signed-in create that ACCOUNT_MODE=single stored under the instance's one
+// account was otherwise refused here with ErrNoActiveAccount once the fence
+// was armed, and its projection never written (Copilot review 6318509329).
+// Only the handler's own lookup uses it: the writer's reads are still fenced,
+// and the write that follows keeps the writer's context.
+func projectionReadContext(ctx context.Context) context.Context {
+	return withoutWriteAccount(auth.ContextWithAgent(ctx, nil))
+}
+
 func subscribeResourceHandlers(
 	d *domain.EventDispatcher,
 	eventStore domain.EventStore,
@@ -223,7 +238,7 @@ func handleResourceAccountAssigned(
 	repo repositories.ResourceRepository,
 	logger entities.Logger,
 ) error {
-	existing, err := repo.FindByID(ctx, env.AggregateID)
+	existing, err := repo.FindByID(projectionReadContext(ctx), env.AggregateID)
 	if err != nil {
 		if errors.Is(err, repositories.ErrNotFound) {
 			logger.Info(ctx, "Resource.AccountAssigned for a resource with no record, skipping",
@@ -288,7 +303,7 @@ func handleResourceAccountAdopted(
 		return fmt.Errorf("projecting Resource.AccountAdopted for %s: the resource repository %T cannot write "+
 			"an account adoption", env.AggregateID, repo)
 	}
-	existing, err := repo.FindByID(ctx, env.AggregateID)
+	existing, err := repo.FindByID(projectionReadContext(ctx), env.AggregateID)
 	if err != nil {
 		if errors.Is(err, repositories.ErrNotFound) {
 			logger.Info(ctx, "Resource.AccountAdopted for a resource with no record, skipping",
@@ -462,7 +477,7 @@ func handleResourcePublished(
 		// re-runs this handler over history): if the canonical row already
 		// exists, converge through the Update path — its projection writes
 		// upsert — instead of failing Save's plain inserts.
-		current, findErr := repo.FindByID(ctx, env.AggregateID)
+		current, findErr := repo.FindByID(projectionReadContext(ctx), env.AggregateID)
 		switch {
 		case findErr == nil:
 			if rowIsAhead(ctx, logger, current, state.MaxSeq) {
@@ -477,7 +492,7 @@ func handleResourcePublished(
 	}
 
 	// Update: read existing resource for fields not in the transaction events.
-	existing, err := repo.FindByID(ctx, env.AggregateID)
+	existing, err := repo.FindByID(projectionReadContext(ctx), env.AggregateID)
 	if err != nil {
 		return fmt.Errorf("projection read failed: %w", err)
 	}

@@ -871,14 +871,20 @@ func (r *ResourceRepository) lookupDisplayFromProjection(
 // allowed through, matching the pre-migration backward-compat path in
 // checkInstanceAccess.
 //
-// FindByID's contract: returns (entity, nil) on success or (nil, err) on
+// loadCanonical's contract: returns (entity, nil) on success or (nil, err) on
 // any failure. It never returns (nil, nil), so a non-error return guarantees
 // entity is non-nil.
 func (r *ResourceRepository) lookupDisplayFromCanonical(
 	ctx context.Context, ref repositories.ForwardReference, fkVal string,
 	scope *repositories.VisibilityScope,
 ) (string, bool, error) {
-	entity, err := r.FindByID(ctx, fkVal)
+	// The record is loaded as the system loads it, and judged below against
+	// the writer's scope alone: the caller's context is the writer's, and a
+	// writer the fence would refuse (one that acts in no account, whose write
+	// ACCOUNT_MODE=single stored under the instance's one account) would
+	// otherwise fail the lookup though the row's owner can read the target
+	// (Copilot review 6318509329).
+	entity, err := r.loadCanonical(ctx, fkVal)
 	if err != nil {
 		if errors.Is(err, repositories.ErrNotFound) {
 			return "", false, nil
@@ -991,7 +997,22 @@ func (r *ResourceRepository) FindByID(
 			return nil, err
 		}
 	}
-	// Always read from the canonical resources table (has the JSON-LD data).
+	entity, err := r.loadCanonical(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// A record outside the caller's account answers as one that does not
+	// exist, so its id cannot be probed.
+	if fenced != nil && !inFence(fenced, entity.AccountID()) {
+		return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
+	}
+	return entity, nil
+}
+
+// loadCanonical reads a resource from the canonical resources table, which
+// holds its JSON-LD document, with no read fence: the repository's own lookup,
+// whose caller judges what it may show.
+func (r *ResourceRepository) loadCanonical(ctx context.Context, id string) (*entities.Resource, error) {
 	var model models.Resource
 	err := r.db.WithContext(ctx).
 		Where("id = ? ", id).First(&model).Error
@@ -1000,11 +1021,6 @@ func (r *ResourceRepository) FindByID(
 			return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to find resource: %w", err)
-	}
-	// A record outside the caller's account answers as one that does not
-	// exist, so its id cannot be probed.
-	if fenced != nil && !inFence(fenced, model.AccountID) {
-		return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
 	}
 	return model.ToResource()
 }
@@ -1846,12 +1862,95 @@ func (r *ResourceRepository) FindFlatByID(
 			}
 		}
 	}
+	// The caller's own scope, not the account-wide one the fence reads the
+	// row under: the service judges the row, and the labels it caches are
+	// judged here (hideUnreadableLabels).
+	if r.fenceArmed() {
+		if err := r.hideUnreadableLabels(ctx, typeSlug, []map[string]any{row},
+			r.readFence.ScopeFromContext(ctx)); err != nil {
+			return nil, err
+		}
+	}
 	camelRow := make(map[string]any, len(row))
 	for k, v := range row {
 		camelRow[utils.SnakeToCamel(k)] = v
 	}
 	r.decodeListReferences(typeSlug, camelRow)
 	return camelRow, nil
+}
+
+// hideUnreadableLabels clears, on flat projection rows (snake_case keys) read
+// under scope, the cached display label of each reference whose target the
+// reader cannot read (Copilot review 6318509329).
+//
+// A row's labels are resolved when the row is written, as its creator. Inside
+// an armed fence a row of an account-shared type is read by every member, so
+// the label of a member-private record it references — a goal's name — would
+// reach a member who cannot read that record herself. A label is kept when
+// the target passes the read a listing of it draws for the reader (scopeRead:
+// the account and the instance, the per-member rule where it applies, each
+// target's own type), or when the target is not a canonical record at all (a
+// person's row, which the label lookup judges by the account's members). The
+// reference itself is the row's, and stays.
+//
+// One query per referenced type for the whole page, never one per row. It
+// changes nothing unarmed, nor for a scope that reads every row of its account
+// (memberRuleApplies), nor when every type is shared in the account.
+func (r *ResourceRepository) hideUnreadableLabels(
+	ctx context.Context, typeSlug string, rows []map[string]any, scope *repositories.VisibilityScope,
+) error {
+	fenced := r.fencedScope(ctx, scope)
+	if fenced == nil || !memberRuleApplies(fenced) || len(rows) == 0 {
+		return nil
+	}
+	if rule, ok := r.readFence.(repositories.AccountSharingRule); ok {
+		if byDefault, exceptions := rule.AccountSharing(); byDefault && len(exceptions) == 0 {
+			return nil
+		}
+	}
+	type cachedLabel struct {
+		row    map[string]any
+		column string
+		target string
+	}
+	var labels []cachedLabel
+	idsByType := map[string][]string{}
+	for _, ref := range r.projMgr.ForwardReferences(typeSlug) {
+		if !r.projMgr.HasColumn(typeSlug, ref.DisplayColumn) {
+			continue
+		}
+		for _, row := range rows {
+			if display, _ := row[ref.DisplayColumn].(string); display == "" {
+				continue
+			}
+			fk, _ := row[ref.FKColumn].(string)
+			if fk = firstReferenceID(fk); fk == "" {
+				continue
+			}
+			labels = append(labels, cachedLabel{row: row, column: ref.DisplayColumn, target: fk})
+			idsByType[ref.TargetTypeSlug] = append(idsByType[ref.TargetTypeSlug], fk)
+		}
+	}
+	hidden := map[string]bool{}
+	for target, ids := range idsByType {
+		readable := r.scopeRead(ctx, r.db.WithContext(ctx).Table("resources").Select("id").
+			Where("id IN ?", ids), fenced, target, "")
+		var unreadable []string
+		if err := r.db.WithContext(ctx).Table("resources").
+			Where("id IN ?", ids).Where("id NOT IN (?)", readable).
+			Pluck("id", &unreadable).Error; err != nil {
+			return fmt.Errorf("check the labels of %s references to %s: %w", typeSlug, target, err)
+		}
+		for _, id := range unreadable {
+			hidden[id] = true
+		}
+	}
+	for _, l := range labels {
+		if hidden[l.target] {
+			l.row[l.column] = nil
+		}
+	}
+	return nil
 }
 
 // decodeListReferences turns a list-valued reference back into a []string on
@@ -1924,6 +2023,9 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 	hasMore := len(rows) > limit
 	if hasMore {
 		rows = rows[:limit]
+	}
+	if err := r.hideUnreadableLabels(ctx, typeSlug, rows, scope); err != nil {
+		return repositories.PaginatedResponse[map[string]any]{}, err
 	}
 
 	// Convert snake_case keys to camelCase and build cursor.
