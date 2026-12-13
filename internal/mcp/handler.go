@@ -68,14 +68,17 @@ func NewConfiguredServer(
 }
 
 // HandlerForServer serves an already-configured MCP server over Streamable
-// HTTP.
+// HTTP. Every call runs as the identity of the HTTP request that carried it,
+// not as whoever opened the session (caller.go); the middleware that does so
+// is added here, after every other, so it runs first.
 func HandlerForServer(server *gomcp.Server, logger *slog.Logger) http.Handler {
-	return gomcp.NewStreamableHTTPHandler(func(_ *http.Request) *gomcp.Server {
+	server.AddReceivingMiddleware(requestCaller)
+	return withRequestCaller(gomcp.NewStreamableHTTPHandler(func(_ *http.Request) *gomcp.Server {
 		return server
 	}, &gomcp.StreamableHTTPOptions{
 		Logger:         logger,
 		SessionTimeout: 30 * time.Minute,
-	})
+	}))
 }
 
 // NewHTTPHandler returns an http.Handler that serves the MCP protocol over

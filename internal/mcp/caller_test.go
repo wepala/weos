@@ -1,0 +1,264 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package mcp
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/wepala/weos/v3/application"
+	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/auth"
+	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type whoamiOut struct {
+	Agent   string `json:"agent"`
+	Account string `json:"account"`
+}
+
+// whoamiServer serves one tool that answers the caller on its context.
+func whoamiServer() *gomcp.Server {
+	server := gomcp.NewServer(&gomcp.Implementation{Name: "weos", Version: "test"}, nil)
+	gomcp.AddTool(server, &gomcp.Tool{Name: "whoami"}, func(
+		ctx context.Context, _ *gomcp.CallToolRequest, _ struct{},
+	) (*gomcp.CallToolResult, whoamiOut, error) {
+		out := whoamiOut{}
+		if id := auth.AgentFromCtx(ctx); id != nil {
+			out.Agent, out.Account = id.AgentID, id.ActiveAccountID
+		}
+		return nil, out, nil
+	})
+	return server
+}
+
+// signIn stands in for the auth middleware in front of the MCP route: it puts
+// on each request the identity its X-Test-Agent / X-Test-Account headers name.
+func signIn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if agent := r.Header.Get("X-Test-Agent"); agent != "" {
+			account := r.Header.Get("X-Test-Account")
+			r = r.WithContext(auth.ContextWithAgent(r.Context(),
+				&auth.Identity{AgentID: agent, AccountIDs: []string{account}, ActiveAccountID: account}))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// asWho is a client transport that sends, on every request, the person and
+// account it currently holds.
+type asWho struct {
+	mu             sync.Mutex
+	agent, account string
+}
+
+func (a *asWho) set(agent, account string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.agent, a.account = agent, account
+}
+
+func (a *asWho) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	agent, account := a.agent, a.account
+	a.mu.Unlock()
+	r = r.Clone(r.Context())
+	if agent != "" {
+		r.Header.Set("X-Test-Agent", agent)
+		r.Header.Set("X-Test-Account", account)
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func connect(t *testing.T, url string, who *asWho) *gomcp.ClientSession {
+	t.Helper()
+	client := gomcp.NewClient(&gomcp.Implementation{Name: "test", Version: "0"}, nil)
+	session, err := client.Connect(context.Background(), &gomcp.StreamableClientTransport{
+		Endpoint: url, HTTPClient: &http.Client{Transport: who},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func whoami(t *testing.T, session *gomcp.ClientSession) (whoamiOut, *gomcp.CallToolResult) {
+	t.Helper()
+	res, err := session.CallTool(context.Background(), &gomcp.CallToolParams{Name: "whoami"})
+	if err != nil {
+		t.Fatalf("whoami: %v", err)
+	}
+	out := whoamiOut{}
+	if m, ok := res.StructuredContent.(map[string]any); ok {
+		out.Agent, _ = m["agent"].(string)
+		out.Account, _ = m["account"].(string)
+	}
+	return out, res
+}
+
+func TestHandlerForServer_EachCallIsAnsweredAsTheRequestThatCarriedIt(t *testing.T) {
+	srv := httptest.NewServer(signIn(HandlerForServer(whoamiServer(), nil)))
+	// Registered before the sessions, so it runs after they close.
+	t.Cleanup(srv.Close)
+	who := &asWho{}
+	who.set("mara", "acct-mara")
+	session := connect(t, srv.URL, who)
+
+	if got, _ := whoami(t, session); got != (whoamiOut{"mara", "acct-mara"}) {
+		t.Fatalf("first call answered as %+v", got)
+	}
+	// She changes the account she works in: the session opened under the
+	// old one is answered for the new one.
+	who.set("mara", "acct-dana")
+	if got, _ := whoami(t, session); got != (whoamiOut{"mara", "acct-dana"}) {
+		t.Errorf("after the switch the call was answered as %+v", got)
+	}
+	// A request carrying the session id with nobody signed in is not
+	// answered as the person who opened the session.
+	who.set("", "")
+	if got, _ := whoami(t, session); got != (whoamiOut{}) {
+		t.Errorf("a call with nobody signed in was answered as %+v", got)
+	}
+}
+
+func TestHandlerForServer_TwoPeopleAtOnceAreEachAnsweredAsThemselves(t *testing.T) {
+	srv := httptest.NewServer(signIn(HandlerForServer(whoamiServer(), nil)))
+	// Registered before the sessions, so it runs after they close.
+	t.Cleanup(srv.Close)
+	mara, dana := &asWho{}, &asWho{}
+	mara.set("mara", "acct-mara")
+	dana.set("dana", "acct-dana")
+	ms, ds := connect(t, srv.URL, mara), connect(t, srv.URL, dana)
+	var wrong atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if got, _ := whoami(t, ms); got.Account != "acct-mara" {
+				wrong.Add(1)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if got, _ := whoami(t, ds); got.Account != "acct-dana" {
+				wrong.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := wrong.Load(); n != 0 {
+		t.Errorf("%d calls were answered for the other person's account", n)
+	}
+}
+
+func TestRequestCaller_ACallWhoseRequestHasEndedIsRefused(t *testing.T) {
+	called := false
+	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
+		called = true
+		return &gomcp.CallToolResult{}, nil
+	}
+	header := http.Header{}
+	header.Set(callerHeader, "a-request-that-has-ended")
+	req := &gomcp.ServerRequest[*gomcp.CallToolParamsRaw]{
+		Params: &gomcp.CallToolParamsRaw{Name: "whoami"},
+		Extra:  &gomcp.RequestExtra{Header: header},
+	}
+	res, err := requestCaller(next)(context.Background(), methodCallTool, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if called {
+		t.Fatal("the tool ran with no caller")
+	}
+	if r, ok := res.(*gomcp.CallToolResult); !ok || !r.IsError {
+		t.Fatalf("want a refusal, got %#v", res)
+	}
+}
+
+// guarded runs AccountGuard(mode) over a tool call on ctx and reports the
+// refusal's text, or "" when the tool ran.
+func guarded(t *testing.T, mode string, ctx context.Context) string {
+	t.Helper()
+	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
+		return &gomcp.CallToolResult{}, nil
+	}
+	req := &gomcp.ServerRequest[*gomcp.CallToolParamsRaw]{Params: &gomcp.CallToolParamsRaw{Name: "resource_list"}}
+	res, err := AccountGuard(mode)(next)(ctx, methodCallTool, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r, _ := res.(*gomcp.CallToolResult)
+	if r == nil || !r.IsError {
+		return ""
+	}
+	return r.Content[0].(*gomcp.TextContent).Text
+}
+
+func person(agent, account string) context.Context {
+	return auth.ContextWithAgent(context.Background(),
+		&auth.Identity{AgentID: agent, AccountIDs: []string{account}, ActiveAccountID: account})
+}
+
+func TestAccountGuard(t *testing.T) {
+	stdio := context.Background()
+	stdioForAccount := application.SystemForAccount(context.Background(), "acct-mara", "")
+	cases := []struct {
+		name, mode string
+		ctx        context.Context
+		refusal    string
+	}{
+		{"off, a connection naming no account", config.AccountModeOff, stdio, ""},
+		{"off, a person in no account", config.AccountModeOff, person("dana", ""), ""},
+		{"shared, a connection naming no account", config.AccountModeShared, stdio, MsgNoAccountForConnection},
+		{"shared, a connection opened for an account", config.AccountModeShared, stdioForAccount, ""},
+		{"shared, a person in no account", config.AccountModeShared, person("dana", ""), MsgNoAccountForPerson},
+		{"shared, a person in an account", config.AccountModeShared, person("mara", "acct-mara"), ""},
+		{"single, a connection on an instance with no account yet", config.AccountModeSingle, stdio, ""},
+		{"single, a person in no account", config.AccountModeSingle, person("dana", ""), MsgNoAccountForPerson},
+		{"single, the sole account", config.AccountModeSingle, stdioForAccount, ""},
+	}
+	for _, c := range cases {
+		if got := guarded(t, c.mode, c.ctx); got != c.refusal {
+			t.Errorf("%s: refusal %q, want %q", c.name, got, c.refusal)
+		}
+	}
+	if !strings.Contains(MsgNoAccountForConnection, "cannot tell which account") ||
+		!strings.Contains(MsgNoAccountForPerson, "cannot tell which account") {
+		t.Error("a refusal does not say the account is what is missing")
+	}
+}
+
+func TestAccountGuard_TheCatalogIsNeverRefused(t *testing.T) {
+	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
+		return &gomcp.ListToolsResult{}, nil
+	}
+	req := &gomcp.ServerRequest[*gomcp.ListToolsParams]{Params: &gomcp.ListToolsParams{}}
+	res, err := AccountGuard(config.AccountModeShared)(next)(context.Background(), methodListTools, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := res.(*gomcp.ListToolsResult); !ok {
+		t.Fatalf("tools/list was refused: %#v", res)
+	}
+}

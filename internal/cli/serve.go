@@ -866,6 +866,10 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		if mcpErr != nil {
 			return nil, nil, fmt.Errorf("failed to create MCP server: %w", mcpErr)
 		}
+		// A tool call that resolves no account is refused before any tool
+		// runs, on an instance that fences by account — over HTTP and in the
+		// in-app assistant's sessions alike, which share this server.
+		mcpSrv.AddReceivingMiddleware(mcpserver.AccountGuard(appCfg.EffectiveAccountMode()))
 		mcpHandler := mcpserver.HandlerForServer(mcpSrv, slog.Default())
 
 		// The in-app agent shares this exact tool surface (epic #397): the
