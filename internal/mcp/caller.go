@@ -51,6 +51,20 @@ var requestCallers sync.Map
 // msgCallEnded refuses a call whose HTTP request ended before the call ran:
 // its caller can no longer be read, and the session's first caller must not
 // stand in for it.
+//
+// Refusing is the decision, not carrying the identity for the call's lifetime
+// (finding wm-dkrjlk), because:
+//   - HandlerForServer sets no EventStore, so go-sdk delivers no reply to a
+//     call whose POST has ended and stores none: the refusal is never seen
+//     and never replayed. The client sees its own request fail.
+//   - Running the call instead would run a tool — a write, perhaps — whose
+//     result nobody receives, and the client's retry would run it twice.
+//   - The SDK does not say when the last message of a POST is dispatched, so
+//     an identity kept past the request would need a lifetime of its own, a
+//     new store with its own leak and mismatch.
+//
+// Revisit this if an EventStore is ever set: a stored refusal would then be
+// replayed to a resumed stream, and the identity should outlive the request.
 const msgCallEnded = "The request that carried this call ended before the call ran, " +
 	"so the twin cannot tell who is asking. Call again."
 
