@@ -295,10 +295,11 @@ func (s *knowledgeGraphService) Query(
 		res.Triples = filtered
 	}
 	if res.Bindings != nil {
-		// Scoped callers: require a permission-filterable resource IRI in each
-		// returned row, so predicate/literal-only projections can't leak data
-		// from forbidden resources. System callers get rows unchanged.
-		requireGatedIRI := auth.AgentFromCtx(ctx) != nil
+		// Guarded callers (guardedCaller): require a permission-filterable
+		// resource IRI in each returned row, so predicate/literal-only
+		// projections can't leak data from forbidden resources. Unguarded
+		// callers get rows unchanged.
+		requireGatedIRI := s.guardedCaller(ctx)
 		filtered, ferr := s.filterBindings(ctx, res.Bindings, requireGatedIRI)
 		if ferr != nil {
 			return repositories.KGQueryResult{}, ferr
@@ -306,8 +307,8 @@ func (s *knowledgeGraphService) Query(
 		res.Bindings = filtered
 	}
 	// res.Boolean (ASK) needs no post-filtering here: guardScopedQuery rejects
-	// ASK for scoped callers (a bare boolean has no IRI for the filter to
-	// remove, so it can't be made safe after the fact). Only system callers
+	// ASK for guarded callers (a bare boolean has no IRI for the filter to
+	// remove, so it can't be made safe after the fact). Only unguarded callers
 	// reach this point with an ASK, and they get the unfiltered answer to
 	// match every other service.
 	return res, nil
@@ -320,15 +321,47 @@ func (s *knowledgeGraphService) Query(
 // an aggregate literal (COUNT/SUM/…), or a row deliberately built to omit the
 // forbidden subject. Those shapes are refused for scoped callers. Row-
 // projecting SELECT/CONSTRUCT/DESCRIBE queries and the structured KG tools
-// (expand/search/describe/path) remain available. System callers (nil
-// identity) are unaffected.
+// (expand/search/describe/path) remain available. System callers (no
+// identity and no account named) are unaffected; see guardedCaller for work
+// named for an account.
 var ErrKGQueryNotPermitted = errors.New("knowledge graph query form not permitted for this caller")
 
+// readFenceArmedOf reports whether rsvc reads inside an armed account fence.
+// Only the application's resource service can say; any other ResourceService
+// (a test double) reports false, the unarmed answer.
+func readFenceArmedOf(rsvc ResourceService) bool {
+	f, ok := rsvc.(interface{ readFenceArmed() bool })
+	return ok && f.readFenceArmed()
+}
+
+// guardedCaller reports whether a free-form query is guarded: refused in the
+// shapes the post-filter cannot redact, and answered only in rows that carry
+// a gated resource IRI. A caller with an identity always is. Work named for
+// an account with no person behind it (SystemForAccount: the stdio server
+// started with --account) is too, once the fence is armed and one graph
+// store holds every account — otherwise an ASK, a COUNT or a literal-only
+// row would answer over every account's triples. In per-account store mode
+// the account's own store is the fence, and unarmed (ACCOUNT_MODE=off
+// included) such work reads as it always did. The system — no identity and
+// no account named — is never guarded.
+func (s *knowledgeGraphService) guardedCaller(ctx context.Context) bool {
+	if auth.AgentFromCtx(ctx) != nil {
+		return true
+	}
+	if writeAccountFrom(ctx) == "" {
+		return false
+	}
+	if s.stores != nil && s.stores.PerAccount() {
+		return false
+	}
+	return readFenceArmedOf(s.resource)
+}
+
 // guardScopedQuery rejects free-form SPARQL shapes that would leak forbidden
-// graph state past the post-execution permission filter. No-op for system
-// callers (nil identity).
+// graph state past the post-execution permission filter. No-op for an
+// unguarded caller: the system, and the cases guardedCaller leaves alone.
 func (s *knowledgeGraphService) guardScopedQuery(ctx context.Context, sparql string) error {
-	if auth.AgentFromCtx(ctx) == nil {
+	if !s.guardedCaller(ctx) {
 		return nil // system caller: full, unfiltered access
 	}
 	switch detectQuerySummary(sparql) {

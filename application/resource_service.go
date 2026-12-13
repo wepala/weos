@@ -475,6 +475,14 @@ func (s *resourceService) FilterAccessibleResourceIDs(
 	return append(passthrough, allowed...), nil
 }
 
+// readFenceArmed reports whether reads are fenced by account. The graph
+// service asks it (readFenceArmedOf) to decide whether work named for an
+// account is guarded like a signed-in caller on a graph store every account
+// shares.
+func (s *resourceService) readFenceArmed() bool {
+	return s.fence.Armed()
+}
+
 // partitionGatedResourceURNs separates ids into (gated, passthrough) using
 // isGatedResourceURN. Gated ids are `urn:<typeSlug>:<ksuid>` resources AND
 // the `urn:person:*` / `urn:org:*` forms (they carry FOAF/vCard PII). Only
