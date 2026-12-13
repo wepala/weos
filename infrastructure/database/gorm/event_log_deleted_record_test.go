@@ -541,3 +541,152 @@ func TestEventLog_DeletedRecordRecallSearchesByIndex_Postgres(t *testing.T) {
 		}
 	}
 }
+
+// twinRecordLog holds each subject record twice, with the same creation: a
+// live twin (urn:<type>:<subject>-live, its row in place) and a deleted twin
+// (urn:<type>:<subject>-gone, deleted in the account it was created in). Mara
+// holds a read grant on both of jo's task twins. A notification is written
+// under its recipient's identity (application.notificationService), so its
+// creator is its recipient: jo-note is jo's, whoever sent it.
+func twinRecordLog(t *testing.T, fence repositories.ReadFence) *EventLogRepository {
+	t.Helper()
+	db := newTestDB(t)
+	for _, stmt := range []string{
+		"CREATE TABLE account_members (account_id TEXT, agent_id TEXT, role_id TEXT)",
+		"INSERT INTO account_members VALUES ('acct-mara', 'mara', 'owner'), ('acct-mara', 'jo', 'member'), " +
+			"('acct-dana', 'dana', 'owner'), ('acct-side', 'mara', 'owner')",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.AutoMigrate(&models.Resource{}, &models.ResourcePermission{}, &models.EventReference{}); err != nil {
+		t.Fatal(err)
+	}
+	pm := &projectionManager{db: db, logger: &testLogger{}}
+	for _, slug := range []string{"task", "notification"} {
+		if err := pm.EnsureTable(t.Context(), slug, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resources := &ResourceRepository{db: db, projMgr: pm, logger: &testLogger{}}
+	store, err := infrastructure.NewGormEventStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, s := range []struct{ subject, slug, creator, account string }{
+		{"mara-task", "task", "mara", "acct-mara"},
+		{"jo-task", "task", "jo", "acct-mara"},
+		{"jo-note", "notification", "jo", "acct-mara"},
+		{"mara-note", "notification", "mara", "acct-mara"},
+		{"dana-task", "task", "dana", "acct-dana"},
+		{"nobody-task", "task", "", "acct-mara"},
+		{"instance-task", "task", "", entities.InstanceAccountID},
+		{"side-task", "task", "mara", "acct-side"},
+	} {
+		for _, twin := range []string{"-live", "-gone"} {
+			id := "urn:" + s.slug + ":" + s.subject + twin
+			r, err := new(entities.Resource).With(id, s.slug, json.RawMessage(`{"name":"x"}`), s.creator, s.account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := resources.Save(ctx, makeTestResourceForAgent(t, id, s.slug, `{"name":"x"}`, s.creator, s.account)); err != nil {
+				t.Fatal(err)
+			}
+			if twin == "-gone" {
+				if err := r.MarkDeleted(); err != nil {
+					t.Fatal(err)
+				}
+				if err := resources.Delete(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.Append(ctx, id, -1, r.GetUncommittedEvents()...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i, id := range []string{"urn:task:jo-task-live", "urn:task:jo-task-gone"} {
+		grant := models.ResourcePermission{
+			ID: fmt.Sprintf("perm-mara-%d", i), ResourceID: id, AgentID: "mara", Actions: `["read"]`, GrantedBy: "jo",
+		}
+		if err := db.Create(&grant).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	resources.SetReadFence(fence)
+	log := &EventLogRepository{db: db}
+	log.SetResourceRepository(resources)
+	return log
+}
+
+// recalledSubjects splits a caller's recall into the subjects of the live
+// twins and of the deleted twins it holds.
+func recalledSubjects(t *testing.T, log *EventLogRepository, ctx context.Context) (live, gone map[string]bool) {
+	t.Helper()
+	page, err := log.Query(ctx, repositories.EventLogFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, gone = map[string]bool{}, map[string]bool{}
+	for _, e := range page.Data {
+		id := e.AggregateID[strings.LastIndex(e.AggregateID, ":")+1:]
+		if s, ok := strings.CutSuffix(id, "-gone"); ok {
+			gone[s] = true
+		} else {
+			live[strings.TrimSuffix(id, "-live")] = true
+		}
+	}
+	return live, gone
+}
+
+// TestEventLog_ADeleteNeverWidensWhatTheCreatorRead pins finding wm-7k6nhz:
+// for every caller under every fence, the deleted records recalled are among
+// the records the same caller recalled while they lived. The live rule inside
+// an account (scopeRead) reads a type shared in the account to every member,
+// and any other type — member-private, or a notification — by its creator or
+// a read grant; the creator passes it under every sharing rule, so the
+// creator's rule for a deleted record (creator, deleted in her account) is
+// never wider. A member-private record of jo's, the notification addressed
+// to jo, and a record mara holds a grant on stay hidden from mara deleted,
+// as the first two are live.
+func TestEventLog_ADeleteNeverWidensWhatTheCreatorRead(t *testing.T) {
+	t.Parallel()
+	private := stubReadFence{armed: true, shared: map[string]bool{}}
+	fences := []struct {
+		name  string
+		fence repositories.ReadFence
+	}{
+		{"member-private", private},
+		{"tasks shared", stubReadFence{armed: true, shared: map[string]bool{"task": true, "": true}}},
+		{"shared by default, notifications private", ruleReadFence{stubReadFence{armed: true}, true, []string{"notification"}}},
+		{"private by default, tasks shared", ruleReadFence{stubReadFence{armed: true}, false, []string{"task"}}},
+		{"admin", adminReadFence{private}},
+		{"work for the account", namedReadFence{private}},
+	}
+	callers := map[string]context.Context{
+		"mara in acct-mara":  asAgent(t.Context(), "mara", "acct-mara"),
+		"jo in acct-mara":    asAgent(t.Context(), "jo", "acct-mara"),
+		"dana in acct-dana":  asAgent(t.Context(), "dana", "acct-dana"),
+		"mara in acct-side":  asAgent(t.Context(), "mara", "acct-side"),
+		"work for acct-mara": forAccount(t.Context(), "acct-mara"),
+	}
+	for _, f := range fences {
+		log := twinRecordLog(t, f.fence)
+		for who, ctx := range callers {
+			live, gone := recalledSubjects(t, log, ctx)
+			for s := range gone {
+				if !live[s] {
+					t.Errorf("%s, %s: recalls deleted %s, which it did not recall live (live %v)", f.name, who, s, live)
+				}
+			}
+		}
+	}
+	// Not vacuous: the creator recalls her own deleted records, a
+	// notification of hers included, and nothing of jo's.
+	_, gone := recalledSubjects(t, twinRecordLog(t, private), callers["mara in acct-mara"])
+	if !gone["mara-task"] || !gone["mara-note"] || len(gone) != 2 {
+		t.Errorf("member-private, mara in acct-mara recalls deleted %v, want mara-task and mara-note alone", gone)
+	}
+}
