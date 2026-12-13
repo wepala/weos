@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	apimw "github.com/wepala/weos/v3/api/middleware"
@@ -93,6 +94,24 @@ func respondNoAccount(c echo.Context) error {
 func respondNoActiveAccount(c echo.Context) error {
 	return respondErrorCode(c, http.StatusConflict,
 		"Choose or create an account to work in, then try again.", "account_required")
+}
+
+// isAccountFilterRefusal reports whether a listing was refused because its
+// filter names an account other than the one the caller works in
+// (entities.ErrNotAccountMember, entities.ErrAccountNotWorkedIn).
+func isAccountFilterRefusal(err error) bool {
+	return errors.Is(err, entities.ErrNotAccountMember) || errors.Is(err, entities.ErrAccountNotWorkedIn)
+}
+
+// respondAccountFilterRefusal answers such a listing with a 403 whose code
+// says which: the caller is no member of the account it named, or works in
+// another. The sentence is the service's, which names both accounts.
+func respondAccountFilterRefusal(c echo.Context, err error) error {
+	code := "account_not_worked_in"
+	if errors.Is(err, entities.ErrNotAccountMember) {
+		code = "account_not_member"
+	}
+	return respondErrorCode(c, http.StatusForbidden, err.Error(), code)
 }
 
 // respondForbidden is a shorthand for 403 Forbidden responses.

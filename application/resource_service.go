@@ -672,6 +672,9 @@ func (s *resourceService) ListFlatWithFilters(
 	ctx context.Context, typeSlug string, filters []repositories.FilterCondition,
 	cursor string, limit int, sort repositories.SortOptions,
 ) (repositories.PaginatedResponse[map[string]any], error) {
+	if err := s.checkAccountFilter(ctx, filters); err != nil {
+		return repositories.PaginatedResponse[map[string]any]{}, err
+	}
 	scope := s.buildVisibilityScope(ctx)
 	return s.repo.FindAllByTypeFlatWithFilters(ctx, typeSlug, filters, cursor, limit, sort, scope)
 }
@@ -680,8 +683,55 @@ func (s *resourceService) ListWithFilters(
 	ctx context.Context, typeSlug string, filters []repositories.FilterCondition,
 	cursor string, limit int, sort repositories.SortOptions,
 ) (repositories.PaginatedResponse[*entities.Resource], error) {
+	if err := s.checkAccountFilter(ctx, filters); err != nil {
+		return repositories.PaginatedResponse[*entities.Resource]{}, err
+	}
 	scope := s.buildVisibilityScope(ctx)
 	return s.repo.FindAllByTypeWithFilters(ctx, typeSlug, filters, cursor, limit, sort, scope)
+}
+
+// checkAccountFilter refuses a listing that names, by an "accountId eq"
+// condition, an account other than the one its caller answers for, outside
+// ACCOUNT_MODE=off. The fence reads the caller's account alone, so without
+// the refusal such a listing answers with nothing and does not say why: a
+// caller who is not a member of the named account is told so
+// (entities.ErrNotAccountMember), and a member who works in another account is
+// told that (entities.ErrAccountNotWorkedIn). The system — a caller that
+// names no account — and a condition naming the instance's own account pass.
+func (s *resourceService) checkAccountFilter(ctx context.Context, filters []repositories.FilterCondition) error {
+	if s.fence.Mode() == config.AccountModeOff {
+		return nil
+	}
+	scope := ScopeFromContext(ctx)
+	if scope == nil || scope.AccountID == "" {
+		return nil
+	}
+	for _, f := range filters {
+		named := f.Value
+		if f.Field != "accountId" || f.Operator != "eq" || f.DocumentProperty || named == "" ||
+			named == scope.AccountID || named == InstanceAccountID {
+			continue
+		}
+		identity := auth.AgentFromCtx(ctx)
+		if identity == nil {
+			return fmt.Errorf("%w: this connection answers for account %s, not %s",
+				entities.ErrAccountNotWorkedIn, scope.AccountID, named)
+		}
+		role := ""
+		if s.accountRepo != nil {
+			var err error
+			if role, err = s.accountRepo.FindMemberRole(ctx, named, identity.AgentID); err != nil {
+				return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, named, err)
+			}
+		}
+		if role == "" {
+			return fmt.Errorf("%w: you are not a member of account %s, so its records are not yours to read",
+				entities.ErrNotAccountMember, named)
+		}
+		return fmt.Errorf("%w: you are working in account %s, not %s; work in %s to read its records",
+			entities.ErrAccountNotWorkedIn, scope.AccountID, named, named)
+	}
+	return nil
 }
 
 // ListByIDs reads the named resources through the repository's

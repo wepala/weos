@@ -1,0 +1,155 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package application
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/auth"
+)
+
+// listingRepo records whether a listing reached the repository.
+type listingRepo struct {
+	repositories.ResourceRepository
+	listed int
+}
+
+func (r *listingRepo) FindAllByTypeWithFilters(
+	context.Context, string, []repositories.FilterCondition, string, int,
+	repositories.SortOptions, *repositories.VisibilityScope,
+) (repositories.PaginatedResponse[*entities.Resource], error) {
+	r.listed++
+	return repositories.PaginatedResponse[*entities.Resource]{}, nil
+}
+
+func (r *listingRepo) FindAllByTypeFlatWithFilters(
+	context.Context, string, []repositories.FilterCondition, string, int,
+	repositories.SortOptions, *repositories.VisibilityScope,
+) (repositories.PaginatedResponse[map[string]any], error) {
+	r.listed++
+	return repositories.PaginatedResponse[map[string]any]{}, nil
+}
+
+func accountFilterService(mode string) (*resourceService, *listingRepo) {
+	repo := &listingRepo{}
+	return &resourceService{
+		repo:        repo,
+		accountRepo: exactMembers{roles: permissionMembers},
+		fence:       NewAccountFence(mode, nil, &errorLog{}, nil),
+	}, repo
+}
+
+func asMember(agent, account string) context.Context {
+	return auth.ContextWithAgent(context.Background(),
+		&auth.Identity{AgentID: agent, AccountIDs: []string{account}, ActiveAccountID: account})
+}
+
+func accountIs(account string) []repositories.FilterCondition {
+	return []repositories.FilterCondition{{Field: "accountId", Operator: "eq", Value: account}}
+}
+
+func TestListWithFilters_ANamedAccountTheCallerIsNotAMemberOfIsRefused(t *testing.T) {
+	svc, repo := accountFilterService(config.AccountModeShared)
+	_, err := svc.ListWithFilters(asMember("mara", "acct-mara"), "transaction", accountIs("acct-dana"),
+		"", 20, repositories.SortOptions{})
+	if !errors.Is(err, entities.ErrNotAccountMember) {
+		t.Fatalf("want ErrNotAccountMember, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "not a member of account acct-dana") {
+		t.Errorf("the refusal does not name the account: %v", err)
+	}
+	if repo.listed != 0 {
+		t.Errorf("a refused listing reached the repository")
+	}
+	_, err = svc.ListFlatWithFilters(asMember("mara", "acct-mara"), "transaction", accountIs("acct-dana"),
+		"", 20, repositories.SortOptions{})
+	if !errors.Is(err, entities.ErrNotAccountMember) {
+		t.Fatalf("the flat listing: want ErrNotAccountMember, got %v", err)
+	}
+}
+
+func TestListWithFilters_AMemberWorkingInAnotherAccountIsToldSo(t *testing.T) {
+	svc, _ := accountFilterService(config.AccountModeShared)
+	// jo is a member of acct-mara and works in an account of her own.
+	_, err := svc.ListWithFilters(asMember("jo", "acct-jo"), "transaction", accountIs("acct-mara"),
+		"", 20, repositories.SortOptions{})
+	if !errors.Is(err, entities.ErrAccountNotWorkedIn) {
+		t.Fatalf("want ErrAccountNotWorkedIn, got %v", err)
+	}
+}
+
+func TestListWithFilters_AStdioSessionNamingAnotherAccountIsRefused(t *testing.T) {
+	svc, _ := accountFilterService(config.AccountModeShared)
+	ctx := SystemForAccount(context.Background(), "acct-mara", "")
+	_, err := svc.ListWithFilters(ctx, "transaction", accountIs("acct-dana"), "", 20, repositories.SortOptions{})
+	if !errors.Is(err, entities.ErrAccountNotWorkedIn) {
+		t.Fatalf("want ErrAccountNotWorkedIn, got %v", err)
+	}
+}
+
+func TestListWithFilters_TheCallersOwnAccountTheInstanceAndTheSystemPass(t *testing.T) {
+	svc, repo := accountFilterService(config.AccountModeShared)
+	cases := []struct {
+		name    string
+		ctx     context.Context
+		filters []repositories.FilterCondition
+	}{
+		{"her own account", asMember("mara", "acct-mara"), accountIs("acct-mara")},
+		{"the instance's account", asMember("mara", "acct-mara"), accountIs(InstanceAccountID)},
+		{"the system", context.Background(), accountIs("acct-dana")},
+		{"another operator", asMember("mara", "acct-mara"),
+			[]repositories.FilterCondition{{Field: "accountId", Operator: "ne", Value: "acct-dana"}}},
+	}
+	for _, c := range cases {
+		if _, err := svc.ListWithFilters(c.ctx, "transaction", c.filters, "", 20, repositories.SortOptions{}); err != nil {
+			t.Errorf("%s: refused: %v", c.name, err)
+		}
+	}
+	if repo.listed != len(cases) {
+		t.Errorf("listed %d times, want %d", repo.listed, len(cases))
+	}
+}
+
+func TestListWithFilters_OffNeverRefusesANamedAccount(t *testing.T) {
+	svc, repo := accountFilterService(config.AccountModeOff)
+	if _, err := svc.ListWithFilters(asMember("mara", "acct-mara"), "transaction", accountIs("acct-dana"),
+		"", 20, repositories.SortOptions{}); err != nil {
+		t.Fatalf("off refused a listing: %v", err)
+	}
+	if repo.listed != 1 {
+		t.Errorf("the listing never reached the repository")
+	}
+}
+
+func TestListWithFilters_AMembershipThatCannotBeReadIsAnError(t *testing.T) {
+	svc, repo := accountFilterService(config.AccountModeShared)
+	svc.accountRepo = exactMembers{err: errors.New("database is closed")}
+	_, err := svc.ListWithFilters(asMember("mara", "acct-mara"), "transaction", accountIs("acct-dana"),
+		"", 20, repositories.SortOptions{})
+	if err == nil || errors.Is(err, entities.ErrNotAccountMember) {
+		t.Fatalf("want the read's error, got %v", err)
+	}
+	if repo.listed != 0 {
+		t.Errorf("the listing reached the repository")
+	}
+}
