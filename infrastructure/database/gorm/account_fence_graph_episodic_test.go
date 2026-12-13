@@ -25,7 +25,10 @@ import (
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
 
+	pericarpdomain "github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
+	"go.uber.org/fx"
+	"gorm.io/gorm"
 )
 
 // Story wm-lj4hjr.4 (design record one-instance-many-accounts, decision 3):
@@ -363,4 +366,56 @@ func eventLogOver(t *testing.T, resources *ResourceRepository, aggregates ...str
 	log := &EventLogRepository{db: db}
 	log.SetResourceRepository(resources)
 	return log
+}
+
+// TestEventLog_FencedRecallSearchesByAggregateIndex pins finding wm-4q5o96:
+// the fenced recall filters events on aggregate_id, and the events table the
+// event store migrates carries an index on that column, so the fenced read
+// searches the index rather than scanning the table. The index comes from
+// pericarp's events model (gorm tag `index` on AggregateID, created by the
+// same AutoMigrate on SQLite and PostgreSQL), which is why the event log adds
+// no copy of it to eventLogIndexes; this test fails if that model drops it.
+func TestEventLog_FencedRecallSearchesByAggregateIndex(t *testing.T) {
+	t.Parallel()
+	resources := newFenceRepo(t, stubReadFence{armed: true, shared: map[string]bool{}})
+	if _, err := ProvideEventStore(struct {
+		fx.In
+		DB *gorm.DB
+	}{DB: resources.db}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProvideEventLogRepository(struct {
+		fx.In
+		DB         *gorm.DB
+		EventStore pericarpdomain.EventStore
+	}{DB: resources.db}); err != nil {
+		t.Fatal(err)
+	}
+	log := &EventLogRepository{db: resources.db}
+	log.SetResourceRepository(resources)
+	ctx := asAgent(t.Context(), "mara", "acct-mara")
+
+	stmt := resources.db.ToSQL(func(tx *gorm.DB) *gorm.DB {
+		q, err := log.fence(ctx, tx.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []infrastructure.GormEventModel
+		return q.Order("created_at DESC, id DESC").Limit(50).Find(&rows)
+	})
+	if !strings.Contains(stmt, "aggregate_id IN (SELECT") {
+		t.Fatalf("fenced recall = %s, want it fenced on aggregate_id", stmt)
+	}
+	var plan []struct{ Detail string }
+	if err := resources.db.Raw("EXPLAIN QUERY PLAN " + stmt).Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	details := make([]string, 0, len(plan))
+	for _, p := range plan {
+		details = append(details, p.Detail)
+	}
+	joined := strings.Join(details, " | ")
+	if !strings.Contains(joined, "SEARCH events USING INDEX") || !strings.Contains(joined, "(aggregate_id=?)") {
+		t.Errorf("fenced recall plan = %s, want a search of events by an aggregate_id index", joined)
+	}
 }
