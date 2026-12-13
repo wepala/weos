@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -388,6 +389,35 @@ func (f *AccountFence) SharedInAccount(typeSlug string) bool {
 	}
 	return f.visibility == config.AccountVisibilityAccount
 }
+
+// AccountSharing states SharedInAccount for every type at once
+// (repositories.AccountSharingRule): the answer for a type nothing declares,
+// which is ACCOUNT_VISIBILITY's, and the types whose answer differs from it.
+// Only a declared, instance-scoped or notification type can differ, so those
+// are the candidates, each judged by SharedInAccount itself.
+func (f *AccountFence) AccountSharing() (bool, []string) {
+	if f == nil {
+		return false, nil
+	}
+	byDefault := f.visibility == config.AccountVisibilityAccount
+	candidates := map[string]bool{NotificationTypeSlug: true}
+	for slug := range f.scopes {
+		candidates[slug] = true
+	}
+	for slug := range f.instanceScoped {
+		candidates[slug] = true
+	}
+	var exceptions []string
+	for slug := range candidates {
+		if f.SharedInAccount(slug) != byDefault {
+			exceptions = append(exceptions, slug)
+		}
+	}
+	sort.Strings(exceptions)
+	return byDefault, exceptions
+}
+
+var _ repositories.AccountSharingRule = (*AccountFence)(nil)
 
 // InstanceAdminAccount is INSTANCE_ADMIN_ACCOUNT, the account whose owners and
 // admins change the instance's own records; "" when the instance names none.

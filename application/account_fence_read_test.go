@@ -249,3 +249,28 @@ func TestWireLexicalReadFence_GivesTheIndexTheFence(t *testing.T) {
 		t.Fatalf("the lexical index was given %v, want the account fence", index.fence)
 	}
 }
+
+// Copilot review 6317066829: an ancestor's projection keeps each subtype's
+// rows with their own type, so the repository applies the sharing rule per
+// row from the whole rule at once. AccountSharing must give, for every type,
+// the answer SharedInAccount gives — the listed types and any other.
+func TestAccountFence_AccountSharingAgreesWithSharedInAccountForEveryType(t *testing.T) {
+	fence := armedFence(t, config.AccountModeShared)
+	declared := map[string]string{
+		"diary": AccountScopeMember, "ledger": AccountScopeAccount, NotificationTypeSlug: AccountScopeAccount,
+	}
+	for _, visibility := range []string{config.AccountVisibilityMember, config.AccountVisibilityAccount} {
+		fence.SetReadVisibility(visibility, declared)
+		byDefault, exceptions := fence.AccountSharing()
+		listed := map[string]bool{}
+		for _, slug := range exceptions {
+			listed[slug] = true
+		}
+		for _, slug := range []string{"note", "diary", "ledger", "settings", NotificationTypeSlug, "never-declared"} {
+			if got, want := byDefault != listed[slug], fence.SharedInAccount(slug); got != want {
+				t.Errorf("visibility %s: AccountSharing says %s shared = %v, SharedInAccount says %v",
+					visibility, slug, got, want)
+			}
+		}
+	}
+}

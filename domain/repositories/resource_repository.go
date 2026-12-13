@@ -78,6 +78,19 @@ type ReadFence interface {
 	SharedInAccount(typeSlug string) bool
 }
 
+// AccountSharingRule is implemented by a ReadFence that can state its
+// SharedInAccount answer for every type at once. A read of a table that holds
+// several types — an ancestor's projection keeps each subtype's rows with the
+// subtype's own type_slug — then applies the rule to each row's own type, not
+// to the type the read asked for. It is an interface of its own, so adding it
+// breaks no ReadFence implemented elsewhere; a fence without it is asked
+// SharedInAccount for the type the read names, as before.
+type AccountSharingRule interface {
+	// AccountSharing reports whether a type is shared in an account by
+	// default, and the types whose answer is the opposite of that default.
+	AccountSharing() (sharedByDefault bool, exceptions []string)
+}
+
 // ResourceIDFinder is implemented by a ResourceRepository that reads many
 // resources of one type by identifier in a single query. It is an interface of
 // its own rather than a ResourceRepository method so that adding it breaks no

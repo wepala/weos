@@ -331,3 +331,167 @@ func TestReadFence_AnAgentWithNoAccountIsRefusedExplicitly(t *testing.T) {
 		t.Errorf("unarmed, a listing with no active account = %s, want her own and the instance's as before", got)
 	}
 }
+
+// Copilot review 6317066829: a caller that acts in no account learned which
+// ids exist in any account, because the account check ran after the row was
+// loaded — an existing id answered 409 and a missing one 404. The check now
+// comes first, so both answer ErrNoActiveAccount.
+func TestReadFence_AnAgentWithNoAccountCannotProbeWhichIDsExist(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: true})
+	ctx := asAgent(t.Context(), "mara", "")
+	for _, id := range []string{"urn:task:dana-1", "urn:task:never-written"} {
+		if _, err := repo.FindByID(ctx, id); !errors.Is(err, repositories.ErrNoActiveAccount) {
+			t.Errorf("FindByID(%s) with no active account: err = %v, want ErrNoActiveAccount", id, err)
+		}
+		if _, err := repo.FindFlatByID(ctx, "task", id); !errors.Is(err, repositories.ErrNoActiveAccount) {
+			t.Errorf("FindFlatByID(%s) with no active account: err = %v, want ErrNoActiveAccount", id, err)
+		}
+	}
+}
+
+// Copilot review 6317066829: with the target's projection row missing, the
+// display label falls back to the canonical record, and that check still drew
+// the per-member rule the armed fence lifts — a label of an account-shared
+// record another member wrote, or one a creatorless writer references, was
+// stored NULL though a listing shows the record. The canonical check now draws
+// the boundary the projection lookup draws, and still nothing of another
+// account.
+func TestReadFence_TheCanonicalLabelFallbackDrawsTheFencesBoundary(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		shared bool
+		writer *repositories.VisibilityScope
+		target string
+		want   bool
+	}{
+		{"a shared type, another member's record", true,
+			&repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}, "urn:task:jo-1", true},
+		{"a creatorless writer, a record with a creator", false,
+			&repositories.VisibilityScope{AccountID: "acct-mara"}, "urn:task:jo-1", true},
+		{"a member-private type, another member's record", false,
+			&repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}, "urn:task:jo-1", false},
+		{"a shared type, another account's record", true,
+			&repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}, "urn:task:dana-1", false},
+		{"a creatorless writer, another account's record", false,
+			&repositories.VisibilityScope{AccountID: "acct-mara"}, "urn:task:dana-1", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := newFenceRepo(t, stubReadFence{armed: true, shared: map[string]bool{"task": tc.shared}})
+			entity, err := repo.FindByID(t.Context(), tc.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := repo.canonicalLookupVisible(t.Context(), entity, tc.writer)
+			if err != nil || got != tc.want {
+				t.Errorf("canonicalLookupVisible = (%v, %v), want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// Copilot review 6317066829: a joined listing returns resources.data while
+// the fence read the projection row's account. A projection row whose
+// nonempty account disagrees with its record's (a move that stopped half way,
+// a row of a third account) exposed the record's document to the row's
+// account. Such a row is now left out of joined and flat listings alike; a
+// person's row, which names no account, still lists.
+func TestReadFence_ARowWhoseAccountDisagreesWithItsRecordIsNotListed(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: true, shared: map[string]bool{"task": true}})
+	// Dana's record, under a projection row that says Mara's account.
+	if err := repo.db.Exec("UPDATE "+repo.projMgr.TableName("task")+" SET account_id = ? WHERE id = ?",
+		"acct-mara", "urn:task:dana-1").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := asAgent(t.Context(), "mara", "acct-mara")
+	scope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+	page, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if got := flatIDs(t, page, err); strings.Contains(got, "dana-1") {
+		t.Errorf("flat listing = %s, want no row whose record is in another account", got)
+	}
+	entities, err := repo.FindAllByType(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entities.Data {
+		if e.GetID() == "urn:task:dana-1" {
+			t.Errorf("joined listing returned dana's record (account %s) to mara", e.AccountID())
+		}
+	}
+	if len(entities.Data) != 3 {
+		t.Errorf("joined listing holds %d rows, want mara's, jo's and the instance's", len(entities.Data))
+	}
+	if _, err := repo.FindFlatByID(ctx, "task", "urn:task:dana-1"); !errors.Is(err, repositories.ErrNotFound) {
+		t.Errorf("FindFlatByID of the disagreeing row: err = %v, want ErrNotFound", err)
+	}
+}
+
+// sharingRuleFence is a stub fence that states its sharing rule whole, as the
+// application's fence does (repositories.AccountSharingRule).
+type sharingRuleFence struct {
+	stubReadFence
+	byDefault  bool
+	exceptions []string
+}
+
+func (f sharingRuleFence) SharedInAccount(typeSlug string) bool {
+	for _, s := range f.exceptions {
+		if s == typeSlug {
+			return !f.byDefault
+		}
+	}
+	return f.byDefault
+}
+
+func (f sharingRuleFence) AccountSharing() (bool, []string) { return f.byDefault, f.exceptions }
+
+// Copilot review 6317066829: an ancestor's projection keeps a subtype's rows
+// with the subtype's own type. The sharing rule was taken from the type the
+// listing asked for, so listing an account-shared ancestor showed another
+// member's rows of a member-private subtype. The rule now applies per row,
+// whichever type is asked for.
+func TestReadFence_TheSharingRuleAppliesToEachRowsOwnType(t *testing.T) {
+	t.Parallel()
+	for _, fence := range []sharingRuleFence{
+		// visibility member: task declared shared, secret-task not declared.
+		{stubReadFence: stubReadFence{armed: true}, byDefault: false, exceptions: []string{"task"}},
+		// visibility account: secret-task declared member-private.
+		{stubReadFence: stubReadFence{armed: true}, byDefault: true, exceptions: []string{"secret-task"}},
+	} {
+		repo := newFenceRepo(t, fence)
+		// jo's row is a member-private subtype's, kept in the task projection.
+		for _, table := range []string{"resources", repo.projMgr.TableName("task")} {
+			if err := repo.db.Exec("UPDATE "+table+" SET type_slug = ? WHERE id = ?",
+				"secret-task", "urn:task:jo-1").Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx := asAgent(t.Context(), "mara", "acct-mara")
+		scope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+		page, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+		if got := flatIDs(t, page, err); got != "urn:task:instance-1,urn:task:mara-1" {
+			t.Errorf("default %v: flat listing = %s, want her own and the instance's, not jo's private row",
+				fence.byDefault, got)
+		}
+		entities, err := repo.FindAllByType(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entities.Data {
+			if e.GetID() == "urn:task:jo-1" {
+				t.Errorf("default %v: joined listing returned jo's member-private row to mara", fence.byDefault)
+			}
+		}
+		// jo still lists her own row.
+		joCtx := asAgent(t.Context(), "jo", "acct-mara")
+		page, err = repo.FindAllByTypeFlat(joCtx, "task", "", 50, repositories.SortOptions{},
+			&repositories.VisibilityScope{AgentID: "jo", AccountID: "acct-mara"})
+		if got := flatIDs(t, page, err); !strings.Contains(got, "urn:task:jo-1") || !strings.Contains(got, "urn:task:mara-1") {
+			t.Errorf("default %v: jo's flat listing = %s, want her own row and mara's shared one", fence.byDefault, got)
+		}
+	}
+}

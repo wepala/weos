@@ -191,14 +191,39 @@ func (r *ResourceRepository) scopeRead(
 		"("+accountCol+" IN ? OR ("+noAccount+" AND "+idCol+" IN (SELECT agent_id FROM account_members WHERE account_id = ?)))",
 		fenceAccounts(fenced), fenced.AccountID,
 	)
-	if !memberRuleApplies(fenced) || r.readFence.SharedInAccount(typeSlug) {
+	if !memberRuleApplies(fenced) {
 		return query
 	}
-	return query.Where(
-		"("+accountCol+" = ? OR "+noAccount+" OR "+creatorCol+" = ? OR "+idCol+
-			" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?))",
-		entities.InstanceAccountID, fenced.AgentID, fenced.AgentID, `%"read"%`,
-	)
+	memberRule := "(" + accountCol + " = ? OR " + noAccount + " OR " + creatorCol + " = ? OR " + idCol +
+		" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?))"
+	memberArgs := []any{entities.InstanceAccountID, fenced.AgentID, fenced.AgentID, `%"read"%`}
+	// The sharing rule follows each row's own type: an ancestor's projection
+	// keeps a subtype's rows with the subtype's type_slug, so the type the
+	// read asked for does not say whether a row is shared (Copilot review
+	// 6317066829). A fence that cannot state its rule whole is asked for the
+	// type the read names, as before.
+	rule, ok := r.readFence.(repositories.AccountSharingRule)
+	if !ok {
+		if r.readFence.SharedInAccount(typeSlug) {
+			return query
+		}
+		return query.Where(memberRule, memberArgs...)
+	}
+	byDefault, exceptions := rule.AccountSharing()
+	typeCol := "type_slug"
+	if tablePrefix != "" {
+		typeCol = tablePrefix + "." + typeCol
+	}
+	switch {
+	case len(exceptions) == 0 && byDefault:
+		return query
+	case len(exceptions) == 0:
+		return query.Where(memberRule, memberArgs...)
+	case byDefault:
+		return query.Where("("+typeCol+" NOT IN ? OR "+memberRule+")", append([]any{exceptions}, memberArgs...)...)
+	default:
+		return query.Where("("+typeCol+" IN ? OR "+memberRule+")", append([]any{exceptions}, memberArgs...)...)
+	}
 }
 
 // memberRuleApplies reports whether a fenced scope reads inside its account
@@ -211,6 +236,30 @@ func (r *ResourceRepository) scopeRead(
 // wm-g4d5qn); unarmed, such a scope never had the per-member rule either.
 func memberRuleApplies(fenced *repositories.VisibilityScope) bool {
 	return !fenced.AccountWide && !fenced.IsAdmin && fenced.AgentID != ""
+}
+
+// recordAgrees leaves out of a fenced read of the projection table table a
+// row whose nonempty account disagrees with its canonical record's (Copilot
+// review 6317066829). The fence reads the row's account, and a joined listing
+// returns the record's document, so a row left in one account under a record
+// of another — a move that stopped half way, a row of a third account — would
+// otherwise show that record to the row's account. A row that names no
+// account is left to scopeRead, which admits it only as a person who shares
+// the account. joined says the query already joins resources on the row's id.
+// Unarmed, it changes nothing.
+func (r *ResourceRepository) recordAgrees(
+	ctx context.Context, query *gorm.DB, scope *repositories.VisibilityScope, table string, joined bool,
+) *gorm.DB {
+	if r.fencedScope(ctx, scope) == nil {
+		return query
+	}
+	accountCol := table + ".account_id"
+	noAccount := "(" + accountCol + " IS NULL OR " + accountCol + " = '')"
+	if joined {
+		return query.Where("(" + noAccount + " OR resources.account_id = " + accountCol + ")")
+	}
+	return query.Where("(" + noAccount + " OR EXISTS (SELECT 1 FROM resources WHERE resources.id = " +
+		table + ".id AND resources.account_id = " + accountCol + "))")
 }
 
 // personInFence reports whether a row that names no account is a person who
@@ -779,6 +828,7 @@ func (r *ResourceRepository) lookupDisplayFromProjection(
 		case r.fenceArmed():
 			// The read fence draws the boundary a listing of the target draws.
 			query = r.scopeRead(ctx, query, scope, ref.TargetTypeSlug, "")
+			query = r.recordAgrees(ctx, query, scope, tableName, false)
 		default:
 			if scope.AccountID != "" && r.projMgr.HasColumn(ref.TargetTypeSlug, "account_id") {
 				query = query.Where("account_id IN ?", []string{scope.AccountID, entities.InstanceAccountID})
@@ -882,6 +932,22 @@ func (r *ResourceRepository) canonicalLookupVisible(
 	if scope == nil {
 		return true, nil
 	}
+	// Armed, the boundary is the one scopeRead draws for the projection
+	// lookup (Copilot review 6317066829): the account and the instance; inside
+	// the account the per-member rule only where it applies and the type is
+	// not shared there; a record that names no account only as a person who
+	// shares the account.
+	if fenced := r.fencedScope(ctx, scope); fenced != nil {
+		owner := entity.AccountID()
+		if !inFence(fenced, owner) && (owner != "" || !r.personInFence(ctx, fenced, entity.GetID())) {
+			return false, nil
+		}
+		if owner == "" || owner == entities.InstanceAccountID || !memberRuleApplies(fenced) ||
+			r.readFence.SharedInAccount(entity.TypeSlug()) || entity.CreatedBy() == fenced.AgentID {
+			return true, nil
+		}
+		return r.holdsReadGrant(ctx, entity.GetID(), fenced.AgentID)
+	}
 	// A record the instance owns is the reference data of every account.
 	if scope.AccountID != "" && entity.AccountID() != "" &&
 		entity.AccountID() != entities.InstanceAccountID && entity.AccountID() != scope.AccountID {
@@ -898,11 +964,17 @@ func (r *ResourceRepository) canonicalLookupVisible(
 	if entity.CreatedBy() == scope.AgentID {
 		return true, nil
 	}
+	return r.holdsReadGrant(ctx, entity.GetID(), scope.AgentID)
+}
+
+// holdsReadGrant reports whether agent holds a read grant on the resource id.
+// A failed query is an error, never a pass.
+func (r *ResourceRepository) holdsReadGrant(ctx context.Context, id, agent string) (bool, error) {
 	var grants int64
 	if err := r.db.WithContext(ctx).Table("resource_permissions").
-		Where("resource_id = ? AND agent_id = ? AND actions LIKE ?", entity.GetID(), scope.AgentID, `%"read"%`).
+		Where("resource_id = ? AND agent_id = ? AND actions LIKE ?", id, agent, `%"read"%`).
 		Count(&grants).Error; err != nil {
-		return false, fmt.Errorf("read the grants on %s for %s: %w", entity.GetID(), scope.AgentID, err)
+		return false, fmt.Errorf("read the grants on %s for %s: %w", id, agent, err)
 	}
 	return grants > 0, nil
 }
@@ -910,6 +982,15 @@ func (r *ResourceRepository) canonicalLookupVisible(
 func (r *ResourceRepository) FindByID(
 	ctx context.Context, id string,
 ) (*entities.Resource, error) {
+	// The read fence refuses a caller that acts in no account before the row
+	// is loaded, so the refusal is the same whether the id exists or not and
+	// cannot be used to probe ids (Copilot review 6317066829).
+	fenced := r.fencedScope(ctx, nil)
+	if fenced != nil {
+		if err := noActiveAccount(fenced); err != nil {
+			return nil, err
+		}
+	}
 	// Always read from the canonical resources table (has the JSON-LD data).
 	var model models.Resource
 	err := r.db.WithContext(ctx).
@@ -920,15 +1001,10 @@ func (r *ResourceRepository) FindByID(
 		}
 		return nil, fmt.Errorf("failed to find resource: %w", err)
 	}
-	// The read fence: a record outside the caller's account answers as one
-	// that does not exist, so its id cannot be probed.
-	if fenced := r.fencedScope(ctx, nil); fenced != nil {
-		if err := noActiveAccount(fenced); err != nil {
-			return nil, err
-		}
-		if !inFence(fenced, model.AccountID) {
-			return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
-		}
+	// A record outside the caller's account answers as one that does not
+	// exist, so its id cannot be probed.
+	if fenced != nil && !inFence(fenced, model.AccountID) {
+		return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
 	}
 	return model.ToResource()
 }
@@ -1152,6 +1228,7 @@ func (r *ResourceRepository) findAllFromProjection(
 		Select(selectCols).
 		Joins(fmt.Sprintf("JOIN resources ON %s.id = resources.id", tbl))
 	query = r.scopeRead(ctx, query, scope, typeSlug, tbl)
+	query = r.recordAgrees(ctx, query, scope, tbl, true)
 	if cursor != "" {
 		cd, err := decodeCursor(cursor)
 		if err == nil {
@@ -1347,6 +1424,7 @@ func (r *ResourceRepository) findAllByFieldFromProjection(
 	// names, and only once the fence is armed.
 	if r.fenceArmed() {
 		query = r.scopeRead(ctx, query, nil, typeSlug, tbl)
+		query = r.recordAgrees(ctx, query, nil, tbl, true)
 	}
 	err := query.Find(&rows).Error
 	if err != nil {
@@ -1634,6 +1712,7 @@ func (r *ResourceRepository) findAllFromProjectionWithFilters(
 	query := r.db.WithContext(ctx).Table(tableName).Select(selectCols).
 		Joins(fmt.Sprintf("JOIN resources ON %s.id = resources.id", tbl))
 	query = r.scopeRead(ctx, query, scope, typeSlug, tbl)
+	query = r.recordAgrees(ctx, query, scope, tbl, true)
 
 	for _, f := range filters {
 		if clause, args, ok := r.projectionFilterClause(ctx, typeSlug, tableName, tbl+".", "resources.data", f); ok {
@@ -1732,6 +1811,14 @@ func (r *ResourceRepository) FindFlatByID(
 		return nil, fmt.Errorf("%w: %q", repositories.ErrNoProjectionTable, typeSlug)
 	}
 	tableName := r.projMgr.TableName(typeSlug)
+	// The read fence, as FindByID applies it: a caller in no account is
+	// refused before the row is loaded, so the refusal confirms no id.
+	fenced := r.fencedScope(ctx, nil)
+	if fenced != nil {
+		if err := noActiveAccount(fenced); err != nil {
+			return nil, err
+		}
+	}
 	var row map[string]any
 	if err := r.db.WithContext(ctx).Table(tableName).
 		Where("id = ?", id).Take(&row).Error; err != nil {
@@ -1740,15 +1827,23 @@ func (r *ResourceRepository) FindFlatByID(
 		}
 		return nil, fmt.Errorf("failed to load flat resource %s from %s: %w", id, tableName, err)
 	}
-	// The read fence, as FindByID applies it. A row that names no account is
-	// in it only when it is a person who shares the account (personInFence).
-	if fenced := r.fencedScope(ctx, nil); fenced != nil {
-		if err := noActiveAccount(fenced); err != nil {
-			return nil, err
-		}
+	// A row that names no account is in the fence only when it is a person
+	// who shares the account (personInFence). A row whose account disagrees
+	// with its record's is out of it (recordAgrees).
+	if fenced != nil {
 		owner, _ := row["account_id"].(string)
 		if !inFence(fenced, owner) && (owner != "" || !r.personInFence(ctx, fenced, id)) {
 			return nil, fmt.Errorf("flat resource %s in %s: %w", id, tableName, repositories.ErrNotFound)
+		}
+		if owner != "" {
+			var n int64
+			if err := r.db.WithContext(ctx).Table("resources").
+				Where("id = ? AND account_id = ?", id, owner).Count(&n).Error; err != nil {
+				return nil, fmt.Errorf("read the account of resource %s: %w", id, err)
+			}
+			if n == 0 {
+				return nil, fmt.Errorf("flat resource %s in %s: %w", id, tableName, repositories.ErrNotFound)
+			}
 		}
 	}
 	camelRow := make(map[string]any, len(row))
@@ -1797,6 +1892,7 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 
 	query := r.db.WithContext(ctx).Table(tableName)
 	query = r.scopeRead(ctx, query, scope, typeSlug, "")
+	query = r.recordAgrees(ctx, query, scope, tableName, false)
 
 	// The flat listing reads the projection alone, so a document property's
 	// document comes from the resources row through a scalar subquery.
