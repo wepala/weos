@@ -264,3 +264,53 @@ func TestNotify_ANotificationRaisedDuringAnInstanceWriteIsTheRecipients(t *testi
 		})
 	}
 }
+
+// dedupeStore is the resource service as an armed fence reads it: an earlier
+// delivery stored under the recipient's account is found only by a lookup
+// whose context names that account.
+type dedupeStore struct {
+	notifyStore
+	storedUnder string
+	lookups     []string
+}
+
+func (s *dedupeStore) ListByField(ctx context.Context, _, _, _ string) (
+	repositories.PaginatedResponse[*entities.Resource], error) {
+	account := ""
+	if id := auth.AgentFromCtx(ctx); id != nil {
+		account = id.ActiveAccountID
+	}
+	s.lookups = append(s.lookups, account)
+	if account != s.storedUnder {
+		return repositories.PaginatedResponse[*entities.Resource]{}, nil
+	}
+	prior, err := (&entities.Resource{}).With("urn:notification:prior", NotificationTypeSlug,
+		json.RawMessage(`{"title":"x"}`), "agent-ruth", s.storedUnder)
+	if err != nil {
+		return repositories.PaginatedResponse[*entities.Resource]{}, err
+	}
+	return repositories.PaginatedResponse[*entities.Resource]{Data: []*entities.Resource{prior}}, nil
+}
+
+// Finding wm-9mwp3z: once the fence is armed, the dedupe lookup is fenced to
+// the account its context names. Run as the sender, it missed a delivery
+// stored under the recipient's account, and every retry raised a duplicate.
+// It runs as the recipient, in the account the notification is stored under.
+func TestNotify_TheDedupeLookupRunsInTheRecipientsAccount(t *testing.T) {
+	accounts := memberships{of: map[string][]string{"agent-sender": {"acct-sender"}, "agent-ruth": {"acct-ruth"}}}
+	store := &dedupeStore{storedUnder: "acct-ruth"}
+	svc := &notificationService{
+		resources: store, logger: noopLogger{}, accounts: accounts,
+		fence: armedFence(t, config.AccountModeShared),
+	}
+	got, err := svc.Notify(asAgent("agent-sender", "acct-sender"), NotificationInput{
+		Recipient: "agent-ruth", Title: "Your statement is ready", DedupeKey: "statement-7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.created) != 0 || got == nil || got.GetID() != "urn:notification:prior" {
+		t.Fatalf("a retried notification was created %d time(s) (lookups ran in %v), want the earlier delivery returned",
+			len(store.created), store.lookups)
+	}
+}
