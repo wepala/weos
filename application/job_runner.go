@@ -52,6 +52,10 @@ import (
 // On a one-process instance every claim is uncontended, so the work runs as
 // it did before the lease existed.
 
+// ErrLeaseLost is the cause of a canceled work context when this process lost
+// the job's lease while the work ran. It is repositories.ErrLeaseLost.
+var ErrLeaseLost = repositories.ErrLeaseLost
+
 // DefaultJobLeaseTTL is how long a lease holds without a renewal. A running
 // job renews it every third of the TTL.
 const DefaultJobLeaseTTL = 2 * time.Minute
@@ -231,17 +235,23 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 // holds the lease or the work of opts.Since is done. A claim that fails is
 // returned as the error with ran false.
 //
+// fn's context is canceled, with ErrLeaseLost as its cause, when this process
+// loses the lease while fn runs — a renewal finds another holder, or the
+// renewals keep failing until the lease has lapsed — so the work stops
+// before a second process runs it too. fn should return when its context
+// ends.
+//
 // A claim that meets a busy database (repositories.ErrLeaseBusy) is "not
 // now": it is tried again on a backing-off poll for up to the lease TTL, and
 // when the database is still busy after that the work is skipped, with a
 // warning, rather than recorded as failed.
 func (r *JobRunner) WithLease(ctx context.Context, job, key, account string, opts JobOptions,
 	fn func(ctx context.Context) error) (bool, error) {
-	release, ok, err := r.claimWhenNotBusy(ctx, job, key, account, opts)
+	runCtx, release, ok, err := r.claimWhenNotBusy(ctx, job, key, account, opts)
 	if err != nil || !ok {
 		return false, err
 	}
-	runErr := runGuarded(ctx, fn)
+	runErr := runGuarded(runCtx, fn)
 	release(runErr)
 	return true, runErr
 }
@@ -250,19 +260,32 @@ func (r *JobRunner) WithLease(ctx context.Context, job, key, account string, opt
 // has it — or while the database is busy (repositories.ErrLeaseBusy) — until
 // ctx ends. The returned release records the outcome and frees
 // the lease; it must be called exactly once.
+//
+// The work cannot see a lost lease through Acquire; AcquireContext also
+// returns a context that is canceled when the lease is lost.
 func (r *JobRunner) Acquire(ctx context.Context, job, key, account string, ttl time.Duration) (func(runErr error), error) {
+	_, release, err := r.AcquireContext(ctx, job, key, account, ttl)
+	return release, err
+}
+
+// AcquireContext is Acquire, and also returns the context to do the work
+// under: it is derived from ctx, and it is canceled with ErrLeaseLost as its
+// cause when this process loses the lease while the work runs (see
+// WithLease). release records the outcome, frees the lease and cancels the
+// returned context; it must be called exactly once.
+func (r *JobRunner) AcquireContext(ctx context.Context, job, key, account string, ttl time.Duration) (context.Context, func(runErr error), error) {
 	poll := 100 * time.Millisecond
 	for {
-		release, ok, err := r.claim(ctx, job, key, account, JobOptions{TTL: ttl})
+		runCtx, release, ok, err := r.claim(ctx, job, key, account, JobOptions{TTL: ttl})
 		if err != nil && !errors.Is(err, repositories.ErrLeaseBusy) {
-			return nil, err
+			return nil, nil, err
 		}
 		if ok {
-			return release, nil
+			return runCtx, release, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("wait for the lease on %s/%s: %w", job, key, ctx.Err())
+			return nil, nil, fmt.Errorf("wait for the lease on %s/%s: %w", job, key, ctx.Err())
 		case <-time.After(poll):
 		}
 		if poll < time.Second {
@@ -274,24 +297,24 @@ func (r *JobRunner) Acquire(ctx context.Context, job, key, account string, ttl t
 // claimWhenNotBusy is claim, tried again while the database answers busy, for
 // up to the lease TTL. A database still busy after that is reported as a
 // claim not taken, with no error, and a warning.
-func (r *JobRunner) claimWhenNotBusy(ctx context.Context, job, key, account string, opts JobOptions) (func(error), bool, error) {
+func (r *JobRunner) claimWhenNotBusy(ctx context.Context, job, key, account string, opts JobOptions) (context.Context, func(error), bool, error) {
 	deadline := time.Now().Add(r.ttlFor(opts))
 	poll := 100 * time.Millisecond
 	for {
-		release, ok, err := r.claim(ctx, job, key, account, opts)
+		runCtx, release, ok, err := r.claim(ctx, job, key, account, opts)
 		if !errors.Is(err, repositories.ErrLeaseBusy) {
-			return release, ok, err
+			return runCtx, release, ok, err
 		}
 		if time.Now().After(deadline) {
 			if r.logger != nil {
 				r.logger.Warn(ctx, "job lease: the database stayed busy; this run is skipped and the work runs at its next turn",
 					"job", job, "key", key, "error", err)
 			}
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, nil, false, ctx.Err()
 		case <-time.After(poll):
 		}
 		if poll < time.Second {
@@ -300,35 +323,25 @@ func (r *JobRunner) claimWhenNotBusy(ctx context.Context, job, key, account stri
 	}
 }
 
-// claim takes the lease and starts its renewal. release stops the renewal,
-// then records the outcome.
-func (r *JobRunner) claim(ctx context.Context, job, key, account string, opts JobOptions) (func(error), bool, error) {
+// claim takes the lease and starts its renewal. The returned context is
+// derived from ctx and is canceled with ErrLeaseLost when the lease is lost
+// (see WithLease). release stops the renewal, records the outcome, then
+// cancels the context.
+func (r *JobRunner) claim(ctx context.Context, job, key, account string, opts JobOptions) (context.Context, func(error), bool, error) {
 	ttl := r.ttlFor(opts)
 	ok, err := r.leases.Claim(ctx, repositories.LeaseClaim{
 		Job: job, Key: key, Account: account, Holder: r.holder, Instance: r.instance,
 		TTL: ttl, NotFinishedSince: opts.Since,
 	})
 	if err != nil || !ok {
-		return nil, false, err
+		return nil, nil, false, err
 	}
+	runCtx, cancel := context.WithCancelCause(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(ttl / 3)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				held, rerr := r.leases.Renew(context.WithoutCancel(ctx), job, key, r.holder, ttl)
-				if r.logger != nil && (rerr != nil || !held) {
-					r.logger.Warn(ctx, "job lease: the lease could not be renewed; another process may take this work over",
-						"job", job, "key", key, "held", held, "error", rerr)
-				}
-			}
-		}
+		r.renewUntilStopped(ctx, job, key, ttl, stop, cancel)
 	}()
 	var once sync.Once
 	release := func(runErr error) {
@@ -338,9 +351,52 @@ func (r *JobRunner) claim(ctx context.Context, job, key, account string, opts Jo
 			if ferr := r.leases.Finish(context.WithoutCancel(ctx), job, key, r.holder, runErr); ferr != nil && r.logger != nil {
 				r.logger.Warn(ctx, "job lease: the run's outcome could not be recorded", "job", job, "key", key, "error", ferr)
 			}
+			cancel(context.Canceled)
 		})
 	}
-	return release, true, nil
+	return runCtx, release, true, nil
+}
+
+// renewUntilStopped renews the lease every third of its TTL until stop
+// closes. When a renewal finds the lease held by another — or the renewals
+// keep failing until the lease has lapsed, so another process may have taken
+// it — it cancels the work with ErrLeaseLost and stops.
+func (r *JobRunner) renewUntilStopped(ctx context.Context, job, key string, ttl time.Duration,
+	stop <-chan struct{}, cancel context.CancelCauseFunc) {
+	t := time.NewTicker(ttl / 3)
+	defer t.Stop()
+	heldUntil := time.Now().Add(ttl)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			held, rerr := r.leases.Renew(context.WithoutCancel(ctx), job, key, r.holder, ttl)
+			switch {
+			case rerr == nil && held:
+				heldUntil = time.Now().Add(ttl)
+			case rerr == nil:
+				r.loseLease(ctx, job, key, ErrLeaseLost, cancel)
+				return
+			case !time.Now().Before(heldUntil):
+				r.loseLease(ctx, job, key, fmt.Errorf("%w: the renewals failed until it lapsed: %w", ErrLeaseLost, rerr), cancel)
+				return
+			default:
+				if r.logger != nil {
+					r.logger.Warn(ctx, "job lease: a renewal failed; the next one is tried before the lease lapses",
+						"job", job, "key", key, "error", rerr)
+				}
+			}
+		}
+	}
+}
+
+func (r *JobRunner) loseLease(ctx context.Context, job, key string, cause error, cancel context.CancelCauseFunc) {
+	if r.logger != nil {
+		r.logger.Warn(ctx, "job lease: this process lost the lease; the work is canceled so that two processes do not run it",
+			"job", job, "key", key, "error", cause)
+	}
+	cancel(cause)
 }
 
 // runGuarded runs fn, turning a panic into an error so the lease records a

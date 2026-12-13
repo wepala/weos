@@ -338,3 +338,74 @@ func TestJobLeases_ABusyDatabaseIsNotNow(t *testing.T) {
 		t.Fatalf("run = %+v, want the account run once the database answered", run)
 	}
 }
+
+// lostLeases renews nothing: renew reports the lease gone, or fails.
+type lostLeases struct {
+	*memLeases
+	renewErr error
+}
+
+func (l *lostLeases) Renew(context.Context, string, string, string, time.Duration) (bool, error) {
+	return false, l.renewErr
+}
+
+// Finding wm-wj2fzq: a holder that loses its lease stops. The work's context
+// is canceled with ErrLeaseLost when a renewal says the lease is gone, and
+// when renewals keep failing until the lease has lapsed.
+func TestWithLease_AHolderThatLosesItsLeaseIsCanceled(t *testing.T) {
+	for name, renewErr := range map[string]error{
+		"the renewal says the lease is gone":       nil,
+		"the renewals fail until the lease lapses": errors.New("connection reset"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			leases := &lostLeases{memLeases: newMemLeases(), renewErr: renewErr}
+			p := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "p1", "host:8080", 60*time.Millisecond)
+			ran, err := p.WithLease(context.Background(), "bank-pull", "conn-1", "acct-a", JobOptions{}, func(ctx context.Context) error {
+				select {
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				case <-time.After(3 * time.Second):
+					return errors.New("the work ran on after its lease was lost")
+				}
+			})
+			if !ran || !errors.Is(err, ErrLeaseLost) {
+				t.Fatalf("WithLease = (%v, %v), want the work canceled with ErrLeaseLost", ran, err)
+			}
+		})
+	}
+}
+
+func TestAcquireContext_AHolderThatLosesItsLeaseIsCanceled(t *testing.T) {
+	leases := &lostLeases{memLeases: newMemLeases()}
+	p := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "p1", "host:8080", 60*time.Millisecond)
+	runCtx, release, err := p.AcquireContext(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release(nil)
+	select {
+	case <-runCtx.Done():
+		if !errors.Is(context.Cause(runCtx), ErrLeaseLost) {
+			t.Fatalf("cause = %v, want ErrLeaseLost", context.Cause(runCtx))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the work's context was not canceled when its lease was lost")
+	}
+}
+
+// A lease that is renewed is never canceled, and release cancels nothing it
+// should not: the caller's context is untouched.
+func TestWithLease_ARenewedLeaseIsNotCanceled(t *testing.T) {
+	p := NewJobRunner(newMemLeases(), &fenceReader{}, &errorLog{}, "p1", "host:8080", 60*time.Millisecond)
+	ran, err := p.WithLease(context.Background(), "bank-pull", "conn-1", "acct-a", JobOptions{}, func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(300 * time.Millisecond):
+			return nil
+		}
+	})
+	if !ran || err != nil {
+		t.Fatalf("WithLease = (%v, %v), want a renewed lease to run to the end", ran, err)
+	}
+}
