@@ -69,6 +69,9 @@ func signIn(next http.Handler) http.Handler {
 type asWho struct {
 	mu             sync.Mutex
 	agent, account string
+	// forge, when set, is sent as the callerHeader, as a client trying to
+	// pass for another request would.
+	forge string
 }
 
 func (a *asWho) set(agent, account string) {
@@ -79,9 +82,12 @@ func (a *asWho) set(agent, account string) {
 
 func (a *asWho) RoundTrip(r *http.Request) (*http.Response, error) {
 	a.mu.Lock()
-	agent, account := a.agent, a.account
+	agent, account, forge := a.agent, a.account, a.forge
 	a.mu.Unlock()
 	r = r.Clone(r.Context())
+	if forge != "" {
+		r.Header.Set(callerHeader, forge)
+	}
 	if agent != "" {
 		r.Header.Set("X-Test-Agent", agent)
 		r.Header.Set("X-Test-Account", account)
@@ -169,6 +175,67 @@ func TestHandlerForServer_TwoPeopleAtOnceAreEachAnsweredAsThemselves(t *testing.
 	wg.Wait()
 	if n := wrong.Load(); n != 0 {
 		t.Errorf("%d calls were answered for the other person's account", n)
+	}
+}
+
+// The guard judges each call as the request that carried it only because
+// HandlerForServer adds requestCaller after it, and go-sdk runs the
+// middleware added last first. Built the way serve builds it — the guard
+// added, then HandlerForServer — a session opened by one person and carried
+// by another is judged as the other, in both directions (finding wm-tlx2fk).
+func TestHandlerForServer_TheGuardJudgesTheRequestsOwnCaller(t *testing.T) {
+	server := whoamiServer()
+	server.AddReceivingMiddleware(AccountGuard(armed(config.AccountModeShared)))
+	srv := httptest.NewServer(signIn(HandlerForServer(server, nil)))
+	t.Cleanup(srv.Close)
+
+	who := &asWho{}
+	who.set("mara", "acct-mara")
+	session := connect(t, srv.URL, who)
+	if got, res := whoami(t, session); res.IsError || got != (whoamiOut{"mara", "acct-mara"}) {
+		t.Fatalf("the opener's own call: %+v, refused %v", got, res.IsError)
+	}
+	// Dana, who belongs to no account, carries Mara's session: she is refused
+	// as herself, not let through as Mara.
+	who.set("dana", "")
+	if got, res := whoami(t, session); !res.IsError || resultText(res) != MsgNoAccountForPerson {
+		t.Errorf("a call carried by a person in no account was not refused as hers: answered as %+v, %q",
+			got, resultText(res))
+	}
+
+	// The other way: a session opened by Dana is not refused for Mara.
+	other := &asWho{}
+	other.set("dana", "")
+	opened := connect(t, srv.URL, other)
+	other.set("mara", "acct-mara")
+	if got, res := whoami(t, opened); res.IsError || got != (whoamiOut{"mara", "acct-mara"}) {
+		t.Errorf("Mara's call on a session Dana opened: %+v, refused %v", got, res.IsError)
+	}
+}
+
+// A client cannot pass for another request by sending the caller header: the
+// handler overwrites it with its own request's key, even when the value sent
+// is the live key of somebody else's request (finding wm-tlx2fk).
+func TestHandlerForServer_AForgedCallerHeaderIsOverwritten(t *testing.T) {
+	srv := httptest.NewServer(signIn(HandlerForServer(whoamiServer(), nil)))
+	t.Cleanup(srv.Close)
+	// Dana's request is in flight under a key Mara somehow learned.
+	const danasKey = "danas-request-in-flight"
+	requestCallers.Store(danasKey, &auth.Identity{AgentID: "dana", AccountIDs: []string{"acct-dana"},
+		ActiveAccountID: "acct-dana"})
+	t.Cleanup(func() { requestCallers.Delete(danasKey) })
+
+	who := &asWho{}
+	who.set("mara", "acct-mara")
+	session := connect(t, srv.URL, who)
+	for _, forged := range []string{danasKey, "any-value-at-all"} {
+		who.mu.Lock()
+		who.forge = forged
+		who.mu.Unlock()
+		got, res := whoami(t, session)
+		if res.IsError || got != (whoamiOut{"mara", "acct-mara"}) {
+			t.Errorf("a call forging %q was answered as %+v, refused %v", forged, got, res.IsError)
+		}
 	}
 }
 
