@@ -26,6 +26,7 @@ import (
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
 
 	"github.com/labstack/echo/v4"
 )
@@ -70,5 +71,76 @@ func TestResourcePermissionHandler_AGranteeOutsideTheAccountAnswers422(t *testin
 	}
 	if body.Code != "grantee_not_in_account" || !strings.Contains(body.Error, "member") {
 		t.Errorf("body = %+v, want code grantee_not_in_account and a sentence about membership", body)
+	}
+}
+
+// permissionLookupRefuser is a permission service whose every call fails
+// with err, as the read fence refuses the record's lookup.
+type permissionLookupRefuser struct {
+	application.ResourcePermissionService
+	err error
+}
+
+func (p permissionLookupRefuser) Grant(context.Context, application.GrantPermissionCommand) error {
+	return p.err
+}
+
+func (p permissionLookupRefuser) Revoke(context.Context, application.RevokePermissionCommand) error {
+	return p.err
+}
+
+func (p permissionLookupRefuser) ListForResource(context.Context, string) ([]*entities.ResourcePermission, error) {
+	return nil, p.err
+}
+
+// A record the read fence hides answers 404 on every permission route, and a
+// caller that acts in no account answers 409 account_required: neither is a
+// server failure (Copilot review 6317066829).
+func TestResourcePermissionHandler_AFencedLookupIsNotAServerFailure(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{"a record outside the account", fmt.Errorf("resource not found: %w", repositories.ErrNotFound),
+			http.StatusNotFound, "resource not found"},
+		{"a caller in no account", fmt.Errorf("resource not found: %w", repositories.ErrNoActiveAccount),
+			http.StatusConflict, "account_required"},
+	}
+	routes := []struct {
+		name string
+		call func(h *ResourcePermissionHandler, c echo.Context) error
+		req  func() *http.Request
+	}{
+		{"grant", (*ResourcePermissionHandler).Grant, func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/api/resources/urn:note:1/permissions",
+				strings.NewReader(`{"agent_id":"dana","actions":["read"]}`))
+			r.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			return r
+		}},
+		{"revoke", (*ResourcePermissionHandler).Revoke, func() *http.Request {
+			return httptest.NewRequest(http.MethodDelete, "/api/resources/urn:note:1/permissions/dana", nil)
+		}},
+		{"list", (*ResourcePermissionHandler).List, func() *http.Request {
+			return httptest.NewRequest(http.MethodGet, "/api/resources/urn:note:1/permissions", nil)
+		}},
+	}
+	for _, tc := range cases {
+		for _, route := range routes {
+			t.Run(tc.name+"/"+route.name, func(t *testing.T) {
+				h := NewResourcePermissionHandler(permissionLookupRefuser{err: tc.err})
+				rec := httptest.NewRecorder()
+				c := echo.New().NewContext(route.req(), rec)
+				c.SetParamNames("id", "agentId")
+				c.SetParamValues("urn:note:1", "dana")
+				if err := route.call(h, c); err != nil {
+					t.Fatalf("handler returned error: %v", err)
+				}
+				if rec.Code != tc.wantCode || !strings.Contains(rec.Body.String(), tc.wantBody) {
+					t.Errorf("answer = %d %s, want %d with %q", rec.Code, rec.Body.String(), tc.wantCode, tc.wantBody)
+				}
+			})
+		}
 	}
 }
