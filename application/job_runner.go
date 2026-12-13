@@ -230,9 +230,14 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 // reports whether fn ran; ran is false, with no error, when another process
 // holds the lease or the work of opts.Since is done. A claim that fails is
 // returned as the error with ran false.
+//
+// A claim that meets a busy database (repositories.ErrLeaseBusy) is "not
+// now": it is tried again on a backing-off poll for up to the lease TTL, and
+// when the database is still busy after that the work is skipped, with a
+// warning, rather than recorded as failed.
 func (r *JobRunner) WithLease(ctx context.Context, job, key, account string, opts JobOptions,
 	fn func(ctx context.Context) error) (bool, error) {
-	release, ok, err := r.claim(ctx, job, key, account, opts)
+	release, ok, err := r.claimWhenNotBusy(ctx, job, key, account, opts)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -242,13 +247,14 @@ func (r *JobRunner) WithLease(ctx context.Context, job, key, account string, opt
 }
 
 // Acquire takes the (job, key) lease, waiting its turn while another holder
-// has it, until ctx ends. The returned release records the outcome and frees
+// has it — or while the database is busy (repositories.ErrLeaseBusy) — until
+// ctx ends. The returned release records the outcome and frees
 // the lease; it must be called exactly once.
 func (r *JobRunner) Acquire(ctx context.Context, job, key, account string, ttl time.Duration) (func(runErr error), error) {
 	poll := 100 * time.Millisecond
 	for {
 		release, ok, err := r.claim(ctx, job, key, account, JobOptions{TTL: ttl})
-		if err != nil {
+		if err != nil && !errors.Is(err, repositories.ErrLeaseBusy) {
 			return nil, err
 		}
 		if ok {
@@ -257,6 +263,35 @@ func (r *JobRunner) Acquire(ctx context.Context, job, key, account string, ttl t
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("wait for the lease on %s/%s: %w", job, key, ctx.Err())
+		case <-time.After(poll):
+		}
+		if poll < time.Second {
+			poll *= 2
+		}
+	}
+}
+
+// claimWhenNotBusy is claim, tried again while the database answers busy, for
+// up to the lease TTL. A database still busy after that is reported as a
+// claim not taken, with no error, and a warning.
+func (r *JobRunner) claimWhenNotBusy(ctx context.Context, job, key, account string, opts JobOptions) (func(error), bool, error) {
+	deadline := time.Now().Add(r.ttlFor(opts))
+	poll := 100 * time.Millisecond
+	for {
+		release, ok, err := r.claim(ctx, job, key, account, opts)
+		if !errors.Is(err, repositories.ErrLeaseBusy) {
+			return release, ok, err
+		}
+		if time.Now().After(deadline) {
+			if r.logger != nil {
+				r.logger.Warn(ctx, "job lease: the database stayed busy; this run is skipped and the work runs at its next turn",
+					"job", job, "key", key, "error", err)
+			}
+			return nil, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
 		case <-time.After(poll):
 		}
 		if poll < time.Second {

@@ -101,3 +101,9 @@ type JobLeaseRepository interface {
 // ErrLeaseLost is returned when a holder records a run on a lease it no
 // longer holds: it lapsed and another process took it.
 var ErrLeaseLost = errors.New("the lease is no longer held")
+
+// ErrLeaseBusy is wrapped by a lease operation that met a database busy with
+// another process's write — a locked SQLite file, a PostgreSQL lock timeout,
+// deadlock or serialization failure. It means "not now": the caller tries
+// again, and does not record the work as failed.
+var ErrLeaseBusy = errors.New("the lease table is busy")

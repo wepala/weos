@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"time"
 
+	gosqlite "github.com/glebarez/go-sqlite"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
 
@@ -87,7 +88,7 @@ func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClai
 		now.UnixMilli(), now.Add(c.TTL).UnixMilli(),
 		repositories.LeaseRunning, now.UnixMilli(), since, repositories.LeaseSucceeded, since)
 	if res.Error != nil {
-		return false, fmt.Errorf("claim the lease on %s/%s: %w", c.Job, c.Key, res.Error)
+		return false, leaseErr(fmt.Sprintf("claim the lease on %s/%s", c.Job, c.Key), res.Error)
 	}
 	return res.RowsAffected > 0, nil
 }
@@ -97,7 +98,7 @@ func (r *JobLeaseRepository) Renew(ctx context.Context, job, key, holder string,
 		Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", job, key, holder, repositories.LeaseRunning).
 		Update("expires_at", r.now().Add(ttl).UnixMilli())
 	if res.Error != nil {
-		return false, fmt.Errorf("renew the lease on %s/%s: %w", job, key, res.Error)
+		return false, leaseErr(fmt.Sprintf("renew the lease on %s/%s", job, key), res.Error)
 	}
 	return res.RowsAffected > 0, nil
 }
@@ -118,7 +119,7 @@ func (r *JobLeaseRepository) Finish(ctx context.Context, job, key, holder string
 			"runs":        gorm.Expr("runs + 1"),
 		})
 	if res.Error != nil {
-		return fmt.Errorf("record the run of %s/%s: %w", job, key, res.Error)
+		return leaseErr(fmt.Sprintf("record the run of %s/%s", job, key), res.Error)
 	}
 	if res.RowsAffected == 0 {
 		return fmt.Errorf("record the run of %s/%s: %w", job, key, repositories.ErrLeaseLost)
@@ -189,4 +190,43 @@ func toJobLease(row models.JobLease) repositories.JobLease {
 		l.FinishedAt = &t
 	}
 	return l
+}
+
+// sqliteLockedCode is SQLite's primary result code for "database table is
+// locked" (SQLITE_LOCKED), the shared-cache sibling of SQLITE_BUSY.
+const sqliteLockedCode = 6
+
+// leaseBusy reports whether err is the database being busy with another
+// process's write rather than a fault: SQLITE_BUSY or SQLITE_LOCKED, or a
+// PostgreSQL serialization failure (40001), deadlock (40P01) or lock timeout
+// (55P03). The PostgreSQL error is read through its SQLState method, so the
+// driver is not imported here.
+func leaseBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isSQLiteBusy(err) {
+		return true
+	}
+	var se *gosqlite.Error
+	if errors.As(err, &se) && se.Code()&0xff == sqliteLockedCode {
+		return true
+	}
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) {
+		switch pg.SQLState() {
+		case "40001", "40P01", "55P03":
+			return true
+		}
+	}
+	return false
+}
+
+// leaseErr wraps a failed lease operation, marking it ErrLeaseBusy when the
+// database was only busy.
+func leaseErr(what string, err error) error {
+	if leaseBusy(err) {
+		return fmt.Errorf("%s: %w: %w", what, repositories.ErrLeaseBusy, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }

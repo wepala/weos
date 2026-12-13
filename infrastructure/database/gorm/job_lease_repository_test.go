@@ -292,3 +292,52 @@ func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease(t *testing.T) 
 func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease_Postgres(t *testing.T) {
 	checkOneOfManyRacingClaimants(t, openLeasePostgres(t, "job_lease_race"))
 }
+
+// Finding wm-f6qx9a: a claim that meets a database busy with another
+// process's write is "not now", not a failure — the error says so, so the
+// runner can try again on its poll loop.
+func TestJobLeaseRepository_AClaimOnABusyDatabaseSaysItIsBusy(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "leases.db")
+	holder, err := gorm.Open(sqlite.Open(file+"?_pragma=journal_mode(WAL)"), gormConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.AutoMigrate(&models.JobLease{}); err != nil {
+		t.Fatal(err)
+	}
+	// Another process holds the write lock.
+	tx := holder.Begin()
+	if err := tx.Exec("INSERT INTO job_leases (job, lease_key, outcome) VALUES ('other', 'k', 'running')").Error; err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	claimant, err := gorm.Open(sqlite.Open(file+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(50)"), gormConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := ProvideJobLeaseRepository(claimant).Claim(context.Background(), claimOf("p1", "host:8080"))
+	if err == nil {
+		t.Fatalf("claim on a locked database = %v with no error, want a busy error", ok)
+	}
+	if !errors.Is(err, repositories.ErrLeaseBusy) {
+		t.Fatalf("claim on a locked database = %v, want it to wrap ErrLeaseBusy", err)
+	}
+}
+
+func TestJobLeaseRepository_PostgresLockAndSerializationErrorsAreBusy(t *testing.T) {
+	for state, want := range map[string]bool{"40001": true, "40P01": true, "55P03": true, "23505": false} {
+		if got := leaseBusy(sqlStateError(state)); got != want {
+			t.Errorf("SQLSTATE %s busy = %v, want %v", state, got, want)
+		}
+	}
+	if leaseBusy(errors.New("syntax error")) {
+		t.Error("a plain error read as busy")
+	}
+}
+
+type sqlStateError string
+
+func (e sqlStateError) Error() string    { return "pg error " + string(e) }
+func (e sqlStateError) SQLState() string { return string(e) }

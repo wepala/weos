@@ -17,6 +17,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -293,5 +294,47 @@ func TestForEachAccount_AFailedRunOfTheWindowIsRunAgainByTheNextProcess(t *testi
 	}
 	if len(run.Skipped) != 1 {
 		t.Fatalf("run = %+v, want the account skipped once a run of the window succeeded", run)
+	}
+}
+
+// busyLeases answers ErrLeaseBusy to the first busy claims, then behaves.
+type busyLeases struct {
+	*memLeases
+	mu   sync.Mutex
+	busy int
+}
+
+func (b *busyLeases) Claim(ctx context.Context, c repositories.LeaseClaim) (bool, error) {
+	b.mu.Lock()
+	if b.busy > 0 {
+		b.busy--
+		b.mu.Unlock()
+		return false, fmt.Errorf("claim: %w", repositories.ErrLeaseBusy)
+	}
+	b.mu.Unlock()
+	return b.memLeases.Claim(ctx, c)
+}
+
+// Finding wm-f6qx9a: a busy database is "not now". Acquire tries again on
+// its poll loop, and ForEachAccount runs the account once the database
+// answers, never booking it as failed.
+func TestJobLeases_ABusyDatabaseIsNotNow(t *testing.T) {
+	leases := &busyLeases{memLeases: newMemLeases(), busy: 3}
+	p := NewJobRunner(leases, &fenceReader{accounts: []string{"acct-a"}}, &errorLog{}, "p1", "host:8080", time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, err := p.Acquire(ctx, "bank-pull", "conn-1", "acct-a", 0)
+	if err != nil {
+		t.Fatalf("acquire on a busy database = %v, want it to wait and take the lease", err)
+	}
+	release(nil)
+
+	leases.busy = 3
+	run, err := p.ForEachAccount(context.Background(), "notices", JobOptions{}, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Ran) != 1 || len(run.Failed) != 0 {
+		t.Fatalf("run = %+v, want the account run once the database answered", run)
 	}
 }
