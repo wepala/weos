@@ -50,6 +50,12 @@ type VisibilityScope struct {
 	AccountWide bool
 }
 
+// ErrNoActiveAccount refuses a read by an agent that acts in no account once
+// the read fence is armed: its reads would see the instance's records alone,
+// and an empty answer would not say why. The caller settles on an account
+// first (finding wm-2592fr).
+var ErrNoActiveAccount = errors.New("the caller acts in no account")
+
 // ReadFence is the account fence as a repository reads it (ACCOUNT_MODE). It
 // is armed once every record of the instance names an account; until then a
 // repository reads exactly as it did before the fence existed.

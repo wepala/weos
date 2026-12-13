@@ -314,3 +314,38 @@ func TestNotify_TheDedupeLookupRunsInTheRecipientsAccount(t *testing.T) {
 			len(store.created), store.lookups)
 	}
 }
+
+// accountlessRefusingStore refuses a read by an agent with no active account,
+// as the armed repository does (finding wm-2592fr), and finds nothing for any
+// other caller.
+type accountlessRefusingStore struct {
+	notifyStore
+}
+
+func (s *accountlessRefusingStore) ListByField(ctx context.Context, _, _, _ string) (
+	repositories.PaginatedResponse[*entities.Resource], error) {
+	if id := auth.AgentFromCtx(ctx); id != nil && id.ActiveAccountID == "" {
+		return repositories.PaginatedResponse[*entities.Resource]{}, repositories.ErrNoActiveAccount
+	}
+	return repositories.PaginatedResponse[*entities.Resource]{}, nil
+}
+
+// A recipient whose account does not resolve has no account to look a prior
+// delivery up in. The armed repository refuses a read by an agent with no
+// account, so the lookup runs as the system (the key is the recipient's own),
+// and the write is then judged by the fence, as before.
+func TestNotify_ARecipientWithNoAccountIsStillDeduplicated(t *testing.T) {
+	store := &accountlessRefusingStore{}
+	svc := &notificationService{
+		resources: store, logger: noopLogger{}, accounts: memberships{of: map[string][]string{}},
+		fence: armedFence(t, config.AccountModeSingle),
+	}
+	if _, err := svc.Notify(asAgent("agent-sender", "acct-mara"), NotificationInput{
+		Recipient: "agent-nobody", Title: "Your statement is ready", DedupeKey: "statement-7",
+	}); err != nil {
+		t.Fatalf("a notification for a recipient with no account failed: %v", err)
+	}
+	if len(store.created) != 1 {
+		t.Fatalf("created %d notification(s), want one", len(store.created))
+	}
+}

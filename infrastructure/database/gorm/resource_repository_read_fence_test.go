@@ -301,3 +301,33 @@ func TestReadFence_ADisplayLookupWithNoAgentReadsItsWholeAccount(t *testing.T) {
 		t.Errorf("a creatorless writer's label for another account's task = (%q, %v, %v), want none", val, found, err)
 	}
 }
+
+// Finding wm-2592fr: an identity with an agent and no active account read
+// only the instance's records once the fence armed, and nothing said why —
+// a person whose session never settled on an account saw an empty app. It
+// now answers ErrNoActiveAccount, on a listing, a read by id and a read by
+// field. Unarmed it reads as before the fence.
+func TestReadFence_AnAgentWithNoAccountIsRefusedExplicitly(t *testing.T) {
+	t.Parallel()
+	repo := newFenceRepo(t, stubReadFence{armed: true})
+	ctx := asAgent(t.Context(), "mara", "")
+	scope := &repositories.VisibilityScope{AgentID: "mara"}
+	if _, err := repo.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope); !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("a listing with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
+	if _, err := repo.FindAllByType(ctx, "task", "", 50, repositories.SortOptions{}, scope); !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("an entity listing with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
+	if _, err := repo.FindByID(ctx, "urn:task:instance-1"); !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("a read by id with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
+	if _, err := repo.FindAllByTypeAndField(ctx, "task", "status", "active"); !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("a read by field with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
+
+	unarmed := newFenceRepo(t, stubReadFence{armed: false})
+	page, err := unarmed.FindAllByTypeFlat(ctx, "task", "", 50, repositories.SortOptions{}, scope)
+	if got := flatIDs(t, page, err); got != "urn:task:instance-1,urn:task:mara-1" {
+		t.Errorf("unarmed, a listing with no active account = %s, want her own and the instance's as before", got)
+	}
+}

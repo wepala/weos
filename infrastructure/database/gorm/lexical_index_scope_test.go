@@ -17,6 +17,7 @@ package gorm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -624,6 +625,14 @@ func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormli
 	fenced.SetReadFence(fence)
 	assertHits(t, idx, "armed, work for harbor", "dunmore", 10, nil,
 		"urn:task:harbor", "urn:task:mate", "urn:consent:mate", "urn:task:instance")
+
+	// Finding wm-2592fr: an agent acting in no account is refused, not
+	// answered with the instance's rows alone.
+	_, err = idx.Search(context.Background(), repositories.LexicalQuery{Text: "dunmore", Limit: 10},
+		&repositories.VisibilityScope{AgentID: "agent-harbor"})
+	if !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("armed, an agent with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
 
 	fenced.SetReadFence(stubReadFence{armed: false})
 	assertHits(t, idx, "unarmed, harbor", "dunmore", 10, scopeOf(harbor),

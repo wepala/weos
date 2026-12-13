@@ -552,6 +552,9 @@ func (f *lexicalReadFence) filters(
 		}
 		fenced = &repositories.VisibilityScope{AgentID: caller.AgentID, AccountID: caller.AccountID, AccountWide: true}
 	}
+	if err := noActiveAccount(fenced); err != nil {
+		return "", nil, fmt.Errorf("lexical index: %w", err)
+	}
 	sqlText, args := lexicalFilters(typeSlugs, nil)
 	sqlText += " AND account_id IN ?"
 	args = append(args, fenceAccounts(fenced))

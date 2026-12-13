@@ -87,6 +87,14 @@ func respondNoAccount(c echo.Context) error {
 		"Choose or create an account before you save this.", "account_required")
 }
 
+// respondNoActiveAccount answers a read the account fence refused because the
+// caller acts in no account (repositories.ErrNoActiveAccount). Like a write
+// that names none, it is the caller's to fix: a 409 with the same stable code.
+func respondNoActiveAccount(c echo.Context) error {
+	return respondErrorCode(c, http.StatusConflict,
+		"Choose or create an account to work in, then try again.", "account_required")
+}
+
 // respondForbidden is a shorthand for 403 Forbidden responses.
 func respondForbidden(c echo.Context) error {
 	return respondError(c, http.StatusForbidden, "access denied")

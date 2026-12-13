@@ -179,7 +179,15 @@ func (s *notificationService) Notify(
 		// context names, and the sender's would miss a delivery stored under
 		// the recipient's (finding wm-9mwp3z).
 		storedKey = dedupeKey(in.Recipient, in.DedupeKey)
-		if existing, err := s.findByDedupeKey(ownerCtx, storedKey); err != nil {
+		lookupCtx := ownerCtx
+		if id := auth.AgentFromCtx(ownerCtx); id == nil || id.ActiveAccountID == "" {
+			// No account resolved for the recipient, so there is none to look
+			// in, and an armed fence refuses a read by an agent with no
+			// account (finding wm-2592fr). The lookup runs as the system: the
+			// key is the recipient's own, so it finds only her delivery.
+			lookupCtx = withoutInstanceWrite(withoutWriteAccount(auth.ContextWithAgent(ctx, nil)))
+		}
+		if existing, err := s.findByDedupeKey(lookupCtx, storedKey); err != nil {
 			s.logger.Error(ctx, "notification dedup lookup failed",
 				"recipient", in.Recipient, "error", err)
 			return nil, err

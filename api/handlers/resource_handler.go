@@ -111,6 +111,8 @@ func (h *ResourceHandler) Get(c echo.Context) error {
 			return respond(c, http.StatusOK, row)
 		case errors.Is(flatErr, entities.ErrAccessDenied):
 			return respondForbidden(c)
+		case errors.Is(flatErr, repositories.ErrNoActiveAccount):
+			return respondNoActiveAccount(c)
 		case errors.Is(flatErr, repositories.ErrNoProjectionTable),
 			errors.Is(flatErr, repositories.ErrNotFound):
 			// Legitimate fall-through: no projection table or row missing.
@@ -133,6 +135,8 @@ func (h *ResourceHandler) Get(c echo.Context) error {
 			return respondForbidden(c)
 		case errors.Is(err, repositories.ErrNotFound):
 			return respondError(c, http.StatusNotFound, "resource not found")
+		case errors.Is(err, repositories.ErrNoActiveAccount):
+			return respondNoActiveAccount(c)
 		default:
 			h.logger.Error(ctx, "canonical resource lookup failed",
 				"typeSlug", typeSlug, "id", id, "error", err)
@@ -190,6 +194,9 @@ func (h *ResourceHandler) List(c echo.Context) error {
 	} else {
 		result, err = h.resourceService.List(c.Request().Context(), typeSlug, cursor, limit, sort)
 	}
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -215,6 +222,9 @@ func (h *ResourceHandler) listFlat(
 		result, err = h.resourceService.ListFlat(
 			c.Request().Context(), typeSlug, cursor, limit, sort)
 	}
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		// Fall back to entity-based list if no projection table exists.
 		return h.listEntities(c, typeSlug, filters, cursor, limit, sort)
@@ -235,6 +245,9 @@ func (h *ResourceHandler) listEntities(
 			c.Request().Context(), typeSlug, filters, cursor, limit, sort)
 	} else {
 		result, err = h.resourceService.List(c.Request().Context(), typeSlug, cursor, limit, sort)
+	}
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
 	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
@@ -307,6 +320,9 @@ func (h *ResourceHandler) Update(c echo.Context) error {
 		if errors.Is(err, repositories.ErrNotFound) {
 			return respondError(c, http.StatusNotFound, "resource not found")
 		}
+		if errors.Is(err, repositories.ErrNoActiveAccount) {
+			return respondNoActiveAccount(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return respondWithResource(c, http.StatusOK, entity)
@@ -325,6 +341,9 @@ func (h *ResourceHandler) Delete(c echo.Context) error {
 		}
 		if errors.Is(err, repositories.ErrNotFound) {
 			return respondError(c, http.StatusNotFound, "resource not found")
+		}
+		if errors.Is(err, repositories.ErrNoActiveAccount) {
+			return respondNoActiveAccount(c)
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}

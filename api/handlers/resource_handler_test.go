@@ -525,3 +525,30 @@ func TestResourceHandler_Update_ARecordOutsideTheFenceAnswers404(t *testing.T) {
 		t.Fatalf("code = %d, want 404: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// Finding wm-2592fr: once the fence is armed, a read by a person acting in no
+// account is refused with ErrNoActiveAccount. That is the caller's to fix, so
+// it answers 409 account_required, never a 500 or an empty page.
+func TestResourceHandler_AReadWithNoActiveAccountAnswers409(t *testing.T) {
+	refusal := fmt.Errorf("read tasks: %w", repositories.ErrNoActiveAccount)
+	svc := &stubResourceSvc{flatErr: refusal, byIDErr: refusal}
+	h := newHandler(t, svc)
+
+	c, rec := newGetRequest(t, "application/json")
+	if err := h.Get(c); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("code = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if body.Code != "account_required" || !strings.Contains(body.Error, "account") {
+		t.Errorf("body = %+v, want code account_required and a sentence about the account", body)
+	}
+}

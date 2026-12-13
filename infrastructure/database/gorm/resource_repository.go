@@ -124,9 +124,21 @@ func (r *ResourceRepository) fencedScope(
 	return &repositories.VisibilityScope{AgentID: caller.AgentID, AccountID: caller.AccountID, AccountWide: true}
 }
 
+// noActiveAccount refuses a fenced scope of an agent that acts in no account
+// (finding wm-2592fr). Its reads would see the instance's records alone, and
+// an empty answer would not say why, so the read answers
+// repositories.ErrNoActiveAccount. It is nil for every other scope, including
+// system work, which always names its account.
+func noActiveAccount(fenced *repositories.VisibilityScope) error {
+	if fenced.AgentID != "" && fenced.AccountID == "" {
+		return fmt.Errorf("read as %s: %w", fenced.AgentID, repositories.ErrNoActiveAccount)
+	}
+	return nil
+}
+
 // fenceAccounts are the owners a fenced scope reads: its account, and the
-// instance. A scope that names no account (an identity that has not settled
-// on one) reads the instance's records alone.
+// instance. A scope that names no account (work that names none) reads the
+// instance's records alone; an agent with none is refused (noActiveAccount).
 func fenceAccounts(scope *repositories.VisibilityScope) []string {
 	if scope.AccountID == "" {
 		return []string{entities.InstanceAccountID}
@@ -163,6 +175,10 @@ func (r *ResourceRepository) scopeRead(
 			return query
 		}
 		return applyVisibilityScope(query, scope, tablePrefix)
+	}
+	if err := noActiveAccount(fenced); err != nil {
+		_ = query.AddError(err) // the query now fails with err; AddError returns it
+		return query
 	}
 	accountCol, creatorCol, idCol := "account_id", "created_by", "id"
 	if tablePrefix != "" {
@@ -906,8 +922,13 @@ func (r *ResourceRepository) FindByID(
 	}
 	// The read fence: a record outside the caller's account answers as one
 	// that does not exist, so its id cannot be probed.
-	if fenced := r.fencedScope(ctx, nil); fenced != nil && !inFence(fenced, model.AccountID) {
-		return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
+	if fenced := r.fencedScope(ctx, nil); fenced != nil {
+		if err := noActiveAccount(fenced); err != nil {
+			return nil, err
+		}
+		if !inFence(fenced, model.AccountID) {
+			return nil, fmt.Errorf("resource %q: %w", id, repositories.ErrNotFound)
+		}
 	}
 	return model.ToResource()
 }
@@ -1722,6 +1743,9 @@ func (r *ResourceRepository) FindFlatByID(
 	// The read fence, as FindByID applies it. A row that names no account is
 	// in it only when it is a person who shares the account (personInFence).
 	if fenced := r.fencedScope(ctx, nil); fenced != nil {
+		if err := noActiveAccount(fenced); err != nil {
+			return nil, err
+		}
 		owner, _ := row["account_id"].(string)
 		if !inFence(fenced, owner) && (owner != "" || !r.personInFence(ctx, fenced, id)) {
 			return nil, fmt.Errorf("flat resource %s in %s: %w", id, tableName, repositories.ErrNotFound)
