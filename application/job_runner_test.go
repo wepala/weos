@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"sort"
 	"sync"
 	"testing"
@@ -55,6 +57,7 @@ func (m *memLeases) Claim(_ context.Context, c repositories.LeaseClaim) (bool, e
 	}
 	row.Account, row.Holder, row.Instance = c.Account, c.Holder, c.Instance
 	row.Outcome, row.Error, row.ClaimedAt, row.ExpiresAt = repositories.LeaseRunning, "", now, now.Add(c.TTL)
+	row.RenewedAt = now
 	return true, nil
 }
 
@@ -65,7 +68,8 @@ func (m *memLeases) Renew(_ context.Context, job, key, holder string, ttl time.D
 	if row == nil || row.Holder != holder || row.Outcome != repositories.LeaseRunning {
 		return false, nil
 	}
-	row.ExpiresAt = time.Now().Add(ttl)
+	row.RenewedAt = time.Now()
+	row.ExpiresAt = row.RenewedAt.Add(ttl)
 	return true, nil
 }
 
@@ -89,14 +93,28 @@ func (m *memLeases) Finish(_ context.Context, job, key, holder string, runErr er
 func (m *memLeases) ReclaimInstance(_ context.Context, instance, holder string) ([]repositories.JobLease, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
 	var out []repositories.JobLease
 	for _, row := range m.rows {
-		if row.Instance == instance && row.Holder != holder && row.Outcome == repositories.LeaseRunning {
+		ttl := row.ExpiresAt.Sub(row.RenewedAt)
+		if row.Instance == instance && row.Holder != holder && row.Outcome == repositories.LeaseRunning &&
+			3*now.Sub(row.RenewedAt) > 2*ttl {
 			row.Outcome = repositories.LeaseInterrupted
 			out = append(out, *row)
 		}
 	}
 	return out, nil
+}
+
+func (m *memLeases) InterruptLease(_ context.Context, job, key, holder string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row := m.rows[job+"/"+key]
+	if row == nil || row.Holder != holder || row.Outcome != repositories.LeaseRunning {
+		return false, nil
+	}
+	row.Outcome, row.ExpiresAt = repositories.LeaseInterrupted, time.Now()
+	return true, nil
 }
 
 func (m *memLeases) List(_ context.Context, job string) ([]repositories.JobLease, error) {
@@ -247,13 +265,29 @@ func TestAcquire_WaitsForTheHolderThenTakesTheLease(t *testing.T) {
 	release(nil)
 }
 
+// deadPid is the pid of a process that has exited.
+func deadPid(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Process.Pid
+}
+
+func holderOf(host string, pid int, tag string) string {
+	return fmt.Sprintf("%s:%d:%s", host, pid, tag)
+}
+
+// wm-w0fv0t: a process that starts again on the same host takes back at once
+// what its dead predecessor left running, however recently that one renewed.
 func TestReclaim_FreesWhatADeadProcessOfThisInstanceLeftRunning(t *testing.T) {
 	leases := newMemLeases()
-	dead := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "dead", "host:8080", time.Hour)
+	dead := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("box", deadPid(t), "aaaa"), "box:8080", time.Hour)
 	if _, err := dead.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0); err != nil {
 		t.Fatal(err)
 	}
-	reborn := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "reborn", "host:8080", time.Hour)
+	reborn := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("box", os.Getpid(), "bbbb"), "box:8080", time.Hour)
 	got, err := reborn.Reclaim(context.Background())
 	if err != nil || len(got) != 1 || got[0].Key != "conn-1" {
 		t.Fatalf("reclaim = (%+v, %v), want conn-1", got, err)
@@ -265,6 +299,43 @@ func TestReclaim_FreesWhatADeadProcessOfThisInstanceLeftRunning(t *testing.T) {
 		t.Fatalf("the restarted process still waits on its predecessor's lease: %v", err)
 	}
 	release(nil)
+}
+
+// Finding wm-zm499x: a starting process does not take a lease from a process
+// of its instance that is still alive and renewing.
+func TestReclaim_LeavesALiveProcessOfThisInstanceAlone(t *testing.T) {
+	for name, pid := range map[string]int{
+		"another live process on this host":                 os.Getppid(),
+		"a process with this pid, in another pid namespace": os.Getpid(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			leases := newMemLeases()
+			live := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("box", pid, "aaaa"), "box:8080", time.Hour)
+			release, err := live.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release(nil)
+			starting := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("box", os.Getpid(), "bbbb"), "box:8080", time.Hour)
+			got, err := starting.Reclaim(context.Background())
+			if err != nil || len(got) != 0 {
+				t.Fatalf("reclaim = (%+v, %v), want nothing taken from a live holder", got, err)
+			}
+		})
+	}
+	t.Run("a process on another host", func(t *testing.T) {
+		leases := newMemLeases()
+		live := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("other-box", deadPid(t), "aaaa"), "shared-id", time.Hour)
+		release, err := live.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release(nil)
+		starting := NewJobRunner(leases, &fenceReader{}, &errorLog{}, holderOf("box", os.Getpid(), "bbbb"), "shared-id", time.Hour)
+		if got, err := starting.Reclaim(context.Background()); err != nil || len(got) != 0 {
+			t.Fatalf("reclaim = (%+v, %v), want nothing taken from a holder on another host", got, err)
+		}
+	})
 }
 
 // Finding wm-ga3zlz: a run that failed inside the window is not the window's

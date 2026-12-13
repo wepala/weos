@@ -160,6 +160,12 @@ type Config struct {
 	// job leases (application.JobRunner): a process that starts again takes
 	// back the leases its own instance left running. Empty means the host name
 	// and the HTTP port.
+	//
+	// The value must be unique per process slot: one running process at a
+	// time, and the same value for the process that replaces it. Do not set
+	// one value in an environment every replica shares. A starting process
+	// never takes a lease its holder still renews, but a shared value costs
+	// that protection for a holder that has just stopped renewing.
 	JobInstanceID string
 
 	// JobLeaseTTL (JOB_LEASE_TTL, a Go duration) is how long a background job

@@ -27,9 +27,11 @@ type JobLease struct {
 	Outcome   string `gorm:"type:varchar(32)"`
 	Error     string `gorm:"type:text"`
 	// The times are Unix milliseconds, so a claim compares numbers on every
-	// database rather than a driver's text form of a time. FinishedAt is 0
-	// until a run finishes.
+	// database rather than a driver's text form of a time. RenewedAt is the
+	// holder's last claim or renewal (its heartbeat); FinishedAt is 0 until a
+	// run finishes.
 	ClaimedAt  int64
+	RenewedAt  int64
 	ExpiresAt  int64
 	FinishedAt int64
 	Runs       int

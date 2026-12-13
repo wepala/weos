@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,7 +48,9 @@ import (
 //     running job does on its own; a crashed process therefore blocks work
 //     for one TTL at most. A process that starts again on the same instance
 //     does not wait even that long: Reclaim marks what its dead predecessor
-//     left running as interrupted, and frees it at once.
+//     left running as interrupted, and frees it at once — when the
+//     predecessor ran on this host and its process is gone, or when it has
+//     stopped renewing. A live process's lease is never taken.
 //
 // On a one-process instance every claim is uncontended, so the work runs as
 // it did before the lease existed.
@@ -117,6 +120,8 @@ func NewJobRunner(leases repositories.JobLeaseRepository, accounts repositories.
 // process. The instance is WEOS_INSTANCE_ID when set, else the host name and
 // the HTTP port, so two processes on one host keep two instances and a
 // process restarted in place is the same instance as the one it replaced.
+// WEOS_INSTANCE_ID must be unique per process slot (see
+// config.Config.JobInstanceID).
 // JOB_LEASE_TTL (a Go duration) overrides the lease TTL.
 func ProvideJobRunner(cfg config.Config, leases repositories.JobLeaseRepository,
 	accounts repositories.AccountFenceReader, logger entities.Logger) *JobRunner {
@@ -166,19 +171,79 @@ func (r *JobRunner) Instance() string { return r.instance }
 // BootedAt is when this process's runner was built: the window of a boot pass.
 func (r *JobRunner) BootedAt() time.Time { return r.bootedAt }
 
-// Reclaim marks interrupted every lease a dead process of this instance left
-// running, and frees it, once per process; later calls return the first
-// answer. Only a serving process calls it — a command run beside a live
-// server on the same instance must not take that server's leases.
+// Reclaim takes back, once per process, the leases a dead process of this
+// instance left running, so their work is free to run again at once; later
+// calls return the first answer. A holder is known dead when it ran on this
+// host and its process is gone; a holder whose death cannot be seen is known
+// dead when it stopped renewing (repositories ReclaimInstance). A lease a live
+// holder still renews is never taken, and each lease taken is logged with
+// its holder. Only a serving process calls it.
 func (r *JobRunner) Reclaim(ctx context.Context) ([]repositories.JobLease, error) {
 	r.reclaimOnce.Do(func() {
-		r.reclaimed, r.reclaimErr = r.leases.ReclaimInstance(ctx, r.instance, r.holder)
-		if r.reclaimErr == nil && len(r.reclaimed) > 0 && r.logger != nil {
-			r.logger.Warn(ctx, "job leases: a process of this instance stopped with work under way; that work is free to run again",
-				"instance", r.instance, "leases", len(r.reclaimed))
+		r.reclaimed, r.reclaimErr = r.reclaim(ctx)
+		for _, l := range r.reclaimed {
+			if r.logger != nil {
+				r.logger.Warn(ctx, "job lease: a process of this instance stopped with this work under way; it is free to run again",
+					"instance", r.instance, "job", l.Job, "key", l.Key, "holder", l.Holder)
+			}
 		}
 	})
 	return r.reclaimed, r.reclaimErr
+}
+
+func (r *JobRunner) reclaim(ctx context.Context) ([]repositories.JobLease, error) {
+	out, err := r.leases.ReclaimInstance(ctx, r.instance, r.holder)
+	if err != nil {
+		return out, err
+	}
+	all, err := r.leases.List(ctx, "")
+	if err != nil {
+		return out, err
+	}
+	for _, l := range all {
+		if l.Instance != r.instance || l.Holder == r.holder || l.Outcome != repositories.LeaseRunning || !r.holderGone(l.Holder) {
+			continue
+		}
+		ok, err := r.leases.InterruptLease(ctx, l.Job, l.Key, l.Holder)
+		if err != nil {
+			return out, err
+		}
+		if ok {
+			l.Outcome = repositories.LeaseInterrupted
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// holderGone reports whether holder is a process of this host that no longer
+// runs. A holder on another host, a holder whose name does not parse, and a
+// holder with this process's own pid (a process restarted in a container,
+// or one in another pid namespace) are never known gone here.
+func (r *JobRunner) holderGone(holder string) bool {
+	host, pid, ok := holderProcess(holder)
+	myHost, myPid, mine := holderProcess(r.holder)
+	if !ok || !mine || host != myHost || pid == myPid {
+		return false
+	}
+	return processGone(pid)
+}
+
+// holderProcess splits a holder name made by processHolder, host:pid:tag.
+func holderProcess(holder string) (string, int, bool) {
+	last := strings.LastIndex(holder, ":")
+	if last < 0 {
+		return "", 0, false
+	}
+	mid := strings.LastIndex(holder[:last], ":")
+	if mid <= 0 {
+		return "", 0, false
+	}
+	pid, err := strconv.Atoi(holder[mid+1 : last])
+	if err != nil {
+		return "", 0, false
+	}
+	return holder[:mid], pid, true
 }
 
 // Leases lists the job leases of job, every job when job is empty.

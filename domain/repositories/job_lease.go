@@ -45,15 +45,18 @@ type JobLease struct {
 	Key     string
 	Account string
 	// Holder names the process that holds or last held the lease, and
-	// Instance the place it runs (a host and its listen address). A process
-	// that starts again on the same instance takes back what its dead
-	// predecessor held there (ReclaimInstance).
+	// Instance the place it runs (a host and its listen address, or
+	// WEOS_INSTANCE_ID). A process that starts again on the same instance
+	// takes back what its dead predecessor held there (ReclaimInstance,
+	// InterruptLease).
 	Holder   string
 	Instance string
 	// Outcome is one of the Lease* values.
-	Outcome    string
-	Error      string
-	ClaimedAt  time.Time
+	Outcome   string
+	Error     string
+	ClaimedAt time.Time
+	// RenewedAt is the holder's last claim or renewal: its heartbeat.
+	RenewedAt  time.Time
 	ExpiresAt  time.Time
 	FinishedAt *time.Time
 	// Runs counts the runs that finished, whatever their outcome.
@@ -90,9 +93,16 @@ type JobLeaseRepository interface {
 	// runErr is nil for a run that succeeded.
 	Finish(ctx context.Context, job, key, holder string, runErr error) error
 	// ReclaimInstance marks interrupted every lease still running under the
-	// instance by a holder other than the one given — a process of this
-	// instance that died — and releases it. It returns the leases it marked.
+	// instance by a holder other than the one given whose holder has stopped
+	// renewing it — last renewed more than two thirds of its TTL ago, where
+	// a live holder renews every third — and releases it. A lease its holder
+	// still renews is left alone, so a live process that shares the instance
+	// keeps its work. It returns the leases it marked.
 	ReclaimInstance(ctx context.Context, instance, holder string) ([]JobLease, error)
+	// InterruptLease marks the (job, key) lease interrupted and releases it,
+	// when holder still holds it running — for a holder the caller knows is
+	// dead. It reports whether it did.
+	InterruptLease(ctx context.Context, job, key, holder string) (bool, error)
 	// List returns the leases of a job, every job when job is empty, in job
 	// and key order.
 	List(ctx context.Context, job string) ([]JobLease, error)

@@ -61,8 +61,8 @@ func millis(t time.Time) int64 {
 // int4 literal: a Unix-millisecond window start then overflows int4 and the
 // claim fails. The casts make the type explicit on every dialect.
 const claimSQL = `INSERT INTO job_leases
-	(job, lease_key, account_id, holder, instance, outcome, error, claimed_at, expires_at, finished_at, runs)
-VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 0, 0)
+	(job, lease_key, account_id, holder, instance, outcome, error, claimed_at, renewed_at, expires_at, finished_at, runs)
+VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0)
 ON CONFLICT (job, lease_key) DO UPDATE SET
 	account_id = excluded.account_id,
 	holder = excluded.holder,
@@ -70,6 +70,7 @@ ON CONFLICT (job, lease_key) DO UPDATE SET
 	outcome = excluded.outcome,
 	error = '',
 	claimed_at = excluded.claimed_at,
+	renewed_at = excluded.renewed_at,
 	expires_at = excluded.expires_at
 WHERE (job_leases.outcome <> ? OR job_leases.expires_at < CAST(? AS BIGINT))
 	AND (CAST(? AS BIGINT) = 0 OR job_leases.outcome <> ? OR job_leases.finished_at < CAST(? AS BIGINT))`
@@ -85,7 +86,7 @@ func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClai
 	since := millis(c.NotFinishedSince)
 	res := r.db.WithContext(ctx).Exec(claimSQL,
 		c.Job, c.Key, c.Account, c.Holder, c.Instance, repositories.LeaseRunning,
-		now.UnixMilli(), now.Add(c.TTL).UnixMilli(),
+		now.UnixMilli(), now.UnixMilli(), now.Add(c.TTL).UnixMilli(),
 		repositories.LeaseRunning, now.UnixMilli(), since, repositories.LeaseSucceeded, since)
 	if res.Error != nil {
 		return false, leaseErr(fmt.Sprintf("claim the lease on %s/%s", c.Job, c.Key), res.Error)
@@ -94,9 +95,10 @@ func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClai
 }
 
 func (r *JobLeaseRepository) Renew(ctx context.Context, job, key, holder string, ttl time.Duration) (bool, error) {
+	now := r.now()
 	res := r.db.WithContext(ctx).Model(&models.JobLease{}).
 		Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", job, key, holder, repositories.LeaseRunning).
-		Update("expires_at", r.now().Add(ttl).UnixMilli())
+		Updates(map[string]any{"renewed_at": now.UnixMilli(), "expires_at": now.Add(ttl).UnixMilli()})
 	if res.Error != nil {
 		return false, leaseErr(fmt.Sprintf("renew the lease on %s/%s", job, key), res.Error)
 	}
@@ -127,33 +129,53 @@ func (r *JobLeaseRepository) Finish(ctx context.Context, job, key, holder string
 	return nil
 }
 
+// ReclaimInstance takes back the instance's running leases whose holder has
+// stopped renewing: last renewed more than two thirds of the lease's own TTL
+// ago. A live holder renews every third of the TTL, and a renewal may take up
+// to another third to land, so a lease that old has a holder that is gone.
+// Each lease is marked interrupted by one write fenced on its holder and its
+// last renewal, so a holder that renews meanwhile keeps its lease.
 func (r *JobLeaseRepository) ReclaimInstance(ctx context.Context, instance, holder string) ([]repositories.JobLease, error) {
 	if instance == "" {
 		return nil, nil
 	}
+	now := r.now().UnixMilli()
 	var rows []models.JobLease
 	err := r.db.WithContext(ctx).
 		Where("instance = ? AND holder <> ? AND outcome = ?", instance, holder, repositories.LeaseRunning).
+		Where("3 * (CAST(? AS BIGINT) - renewed_at) > 2 * (expires_at - renewed_at)", now).
 		Order("job, lease_key").Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("list the leases instance %s left running: %w", instance, err)
 	}
-	now := r.now().UnixMilli()
 	var out []repositories.JobLease
 	for _, row := range rows {
 		res := r.db.WithContext(ctx).Model(&models.JobLease{}).
-			Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", row.Job, row.LeaseKey, row.Holder, repositories.LeaseRunning).
+			Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ? AND renewed_at = ?",
+				row.Job, row.LeaseKey, row.Holder, repositories.LeaseRunning, row.RenewedAt).
 			Updates(map[string]any{"outcome": repositories.LeaseInterrupted, "expires_at": now})
 		if res.Error != nil {
 			return out, fmt.Errorf("take back the lease on %s/%s: %w", row.Job, row.LeaseKey, res.Error)
 		}
 		if res.RowsAffected == 0 {
-			continue // finished or taken over meanwhile
+			continue // finished, renewed or taken over meanwhile
 		}
 		row.Outcome, row.ExpiresAt = repositories.LeaseInterrupted, now
 		out = append(out, toJobLease(row))
 	}
 	return out, nil
+}
+
+// InterruptLease marks the (job, key) lease interrupted and frees it, when
+// holder still holds it running. It reports whether it did.
+func (r *JobLeaseRepository) InterruptLease(ctx context.Context, job, key, holder string) (bool, error) {
+	res := r.db.WithContext(ctx).Model(&models.JobLease{}).
+		Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", job, key, holder, repositories.LeaseRunning).
+		Updates(map[string]any{"outcome": repositories.LeaseInterrupted, "expires_at": r.now().UnixMilli()})
+	if res.Error != nil {
+		return false, leaseErr(fmt.Sprintf("interrupt the lease on %s/%s", job, key), res.Error)
+	}
+	return res.RowsAffected > 0, nil
 }
 
 func (r *JobLeaseRepository) List(ctx context.Context, job string) ([]repositories.JobLease, error) {
@@ -182,8 +204,9 @@ func fromMillis(ms int64) time.Time {
 func toJobLease(row models.JobLease) repositories.JobLease {
 	l := repositories.JobLease{
 		Job: row.Job, Key: row.LeaseKey, Account: row.AccountID, Holder: row.Holder, Instance: row.Instance,
-		Outcome: row.Outcome, Error: row.Error, ClaimedAt: fromMillis(row.ClaimedAt), ExpiresAt: fromMillis(row.ExpiresAt),
-		Runs: row.Runs,
+		Outcome: row.Outcome, Error: row.Error, ClaimedAt: fromMillis(row.ClaimedAt), RenewedAt: fromMillis(row.RenewedAt),
+		ExpiresAt: fromMillis(row.ExpiresAt),
+		Runs:      row.Runs,
 	}
 	if row.FinishedAt != 0 {
 		t := fromMillis(row.FinishedAt)

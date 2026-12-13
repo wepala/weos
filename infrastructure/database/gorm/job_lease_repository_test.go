@@ -199,7 +199,7 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		}
 	})
 
-	t.Run("a restarted process of the same instance takes back its predecessor's lease", func(t *testing.T) {
+	t.Run("a restarted process of the same instance takes back a lease its predecessor stopped renewing", func(t *testing.T) {
 		c := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-1", Account: "acct-a", Holder: "dead", Instance: "host:8080", TTL: time.Hour}
 		if !claimed(t, repo, c) {
 			t.Fatal("claim refused")
@@ -208,12 +208,15 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		if !claimed(t, repo, live) {
 			t.Fatal("claim refused")
 		}
+		// More than two thirds of the TTL with no renewal: a live holder renews
+		// every third, so this one has stopped. The lease has not lapsed.
+		clock.at = clock.at.Add(41 * time.Minute)
 		got, err := repo.ReclaimInstance(ctx, "host:8080", "reborn")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 1 || got[0].Key != "conn-1" || got[0].Outcome != repositories.LeaseInterrupted {
-			t.Fatalf("reclaimed = %+v, want conn-1 alone, interrupted", got)
+		if len(got) != 1 || got[0].Key != "conn-1" || got[0].Outcome != repositories.LeaseInterrupted || got[0].Holder != "dead" {
+			t.Fatalf("reclaimed = %+v, want conn-1 alone, interrupted, naming its holder", got)
 		}
 		again := c
 		again.Holder = "reborn"
@@ -224,6 +227,49 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		other.Holder = "reborn"
 		if claimed(t, repo, other) {
 			t.Fatal("the restart took a lease another live instance holds")
+		}
+	})
+
+	t.Run("a lease its holder still renews is not reclaimed by another process of the instance", func(t *testing.T) {
+		c := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-3", Account: "acct-a", Holder: "sibling", Instance: "host:9090", TTL: time.Hour}
+		if !claimed(t, repo, c) {
+			t.Fatal("claim refused")
+		}
+		// Claimed long ago, renewed on time ever since.
+		for range 4 {
+			clock.at = clock.at.Add(20 * time.Minute)
+			if held, err := repo.Renew(ctx, c.Job, c.Key, "sibling", time.Hour); err != nil || !held {
+				t.Fatalf("renew = (%v, %v)", held, err)
+			}
+		}
+		clock.at = clock.at.Add(39 * time.Minute)
+		got, err := repo.ReclaimInstance(ctx, "host:9090", "starting")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("reclaimed = %+v, want nothing: its holder renewed it %s ago", got, 39*time.Minute)
+		}
+		if held, err := repo.Renew(ctx, c.Job, c.Key, "sibling", time.Hour); err != nil || !held {
+			t.Fatalf("the live holder lost its lease to a starting process: renew = (%v, %v)", held, err)
+		}
+	})
+
+	t.Run("an interrupt is fenced on the holder", func(t *testing.T) {
+		c := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-4", Account: "acct-a", Holder: "gone", Instance: "host:7070", TTL: time.Hour}
+		if !claimed(t, repo, c) {
+			t.Fatal("claim refused")
+		}
+		if ok, err := repo.InterruptLease(ctx, c.Job, c.Key, "someone-else"); err != nil || ok {
+			t.Fatalf("interrupt naming the wrong holder = (%v, %v), want refused", ok, err)
+		}
+		if ok, err := repo.InterruptLease(ctx, c.Job, c.Key, "gone"); err != nil || !ok {
+			t.Fatalf("interrupt = (%v, %v), want taken", ok, err)
+		}
+		again := c
+		again.Holder = "next"
+		if !claimed(t, repo, again) {
+			t.Fatal("an interrupted lease was not free at once")
 		}
 	})
 }
