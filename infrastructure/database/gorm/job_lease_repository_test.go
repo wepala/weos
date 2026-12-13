@@ -57,6 +57,26 @@ func claimOf(holder, instance string) repositories.LeaseClaim {
 	return repositories.LeaseClaim{Job: "category-backfill", Key: "acct-a", Account: "acct-a", Holder: holder, Instance: instance, TTL: time.Minute}
 }
 
+// claimed claims c and fails the test on an error: a claim that errors is
+// never read as a claim that was refused.
+func claimed(t *testing.T, repo *JobLeaseRepository, c repositories.LeaseClaim) bool {
+	t.Helper()
+	ok, err := repo.Claim(context.Background(), c)
+	if err != nil {
+		t.Fatalf("claim %s/%s by %s: %v", c.Job, c.Key, c.Holder, err)
+	}
+	return ok
+}
+
+func listed(t *testing.T, repo *JobLeaseRepository, job string) []repositories.JobLease {
+	t.Helper()
+	rows, err := repo.List(context.Background(), job)
+	if err != nil {
+		t.Fatalf("list %s: %v", job, err)
+	}
+	return rows
+}
+
 func checkLeaseRules(t *testing.T, db *gorm.DB) {
 	ctx := context.Background()
 	clock := &leaseClock{at: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)}
@@ -103,9 +123,8 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		if err := repo.Finish(ctx, c.Job, c.Key, "p3", errors.New("bank refused")); err != nil {
 			t.Fatalf("finish: %v", err)
 		}
-		rows, _ := repo.List(ctx, c.Job)
 		var got repositories.JobLease
-		for _, r := range rows {
+		for _, r := range listed(t, repo, c.Job) {
 			if r.Key == "acct-r" {
 				got = r
 			}
@@ -120,7 +139,7 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		c.Key = "acct-w"
 		boot := clock.at
 		c.NotFinishedSince = boot
-		if ok, _ := repo.Claim(ctx, c); !ok {
+		if !claimed(t, repo, c) {
 			t.Fatal("first claim of the window refused")
 		}
 		clock.at = clock.at.Add(time.Second)
@@ -129,30 +148,38 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		}
 		other := c
 		other.Holder = "p6"
-		if ok, _ := repo.Claim(ctx, other); ok {
+		if claimed(t, repo, other) {
 			t.Fatal("a second process of the same window ran the work again")
 		}
 		clock.at = clock.at.Add(time.Hour)
 		other.NotFinishedSince = clock.at
-		if ok, _ := repo.Claim(ctx, other); !ok {
+		if !claimed(t, repo, other) {
 			t.Fatal("the next window's claim was refused")
 		}
-		_ = repo.Finish(ctx, c.Job, c.Key, "p6", nil)
-		rows, _ := repo.List(ctx, c.Job)
-		for _, r := range rows {
-			if r.Key == "acct-w" && r.Runs != 2 {
-				t.Fatalf("runs = %d, want 2 — one per window", r.Runs)
+		if err := repo.Finish(ctx, c.Job, c.Key, "p6", nil); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		found := false
+		for _, r := range listed(t, repo, c.Job) {
+			if r.Key == "acct-w" {
+				found = true
+				if r.Runs != 2 {
+					t.Fatalf("runs = %d, want 2 — one per window", r.Runs)
+				}
 			}
+		}
+		if !found {
+			t.Fatal("the windowed lease is not in the job record")
 		}
 	})
 
 	t.Run("a restarted process of the same instance takes back its predecessor's lease", func(t *testing.T) {
 		c := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-1", Account: "acct-a", Holder: "dead", Instance: "host:8080", TTL: time.Hour}
-		if ok, _ := repo.Claim(ctx, c); !ok {
+		if !claimed(t, repo, c) {
 			t.Fatal("claim refused")
 		}
 		live := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-2", Account: "acct-b", Holder: "live", Instance: "host:8081", TTL: time.Hour}
-		if ok, _ := repo.Claim(ctx, live); !ok {
+		if !claimed(t, repo, live) {
 			t.Fatal("claim refused")
 		}
 		got, err := repo.ReclaimInstance(ctx, "host:8080", "reborn")
@@ -164,12 +191,12 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		}
 		again := c
 		again.Holder = "reborn"
-		if ok, _ := repo.Claim(ctx, again); !ok {
+		if !claimed(t, repo, again) {
 			t.Fatal("the restarted process waited for its predecessor's lease to lapse")
 		}
 		other := live
 		other.Holder = "reborn"
-		if ok, _ := repo.Claim(ctx, other); ok {
+		if claimed(t, repo, other) {
 			t.Fatal("the restart took a lease another live instance holds")
 		}
 	})
@@ -179,12 +206,13 @@ func TestJobLeaseRepository_Rules(t *testing.T) {
 	checkLeaseRules(t, openLeaseSQLite(t))
 }
 
-func TestJobLeaseRepository_Rules_Postgres(t *testing.T) {
+func openLeasePostgres(t *testing.T, name string) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL lease rules are skipped")
+		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL lease tests are skipped")
 	}
-	fresh, err := testpg.FreshDatabase(t, dsn, "job_lease")
+	fresh, err := testpg.FreshDatabase(t, dsn, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,13 +220,16 @@ func TestJobLeaseRepository_Rules_Postgres(t *testing.T) {
 	if err := db.AutoMigrate(&models.JobLease{}); err != nil {
 		t.Fatal(err)
 	}
-	checkLeaseRules(t, db)
+	return db
+}
+
+func TestJobLeaseRepository_Rules_Postgres(t *testing.T) {
+	checkLeaseRules(t, openLeasePostgres(t, "job_lease"))
 }
 
 // Two processes on one database: every claim is one conditional write, so of
 // many racing claimants exactly one takes the lease.
-func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease(t *testing.T) {
-	db := openLeaseSQLite(t)
+func checkOneOfManyRacingClaimants(t *testing.T, db *gorm.DB) {
 	repo := ProvideJobLeaseRepository(db)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -208,6 +239,9 @@ func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease(t *testing.T) 
 		go func(i int) {
 			defer wg.Done()
 			c := claimOf(string(rune('a'+i)), "host")
+			// A window, so the racing claims carry the Unix-millisecond
+			// parameter a boot pass's claim carries.
+			c.NotFinishedSince = time.Now()
 			ok, err := repo.Claim(context.Background(), c)
 			if err != nil {
 				t.Errorf("claim %d: %v", i, err)
@@ -223,4 +257,12 @@ func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease(t *testing.T) 
 	if taken != 1 {
 		t.Fatalf("%d claimants took the lease, want exactly 1", taken)
 	}
+}
+
+func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease(t *testing.T) {
+	checkOneOfManyRacingClaimants(t, openLeaseSQLite(t))
+}
+
+func TestJobLeaseRepository_OneOfManyRacingClaimantsTakesTheLease_Postgres(t *testing.T) {
+	checkOneOfManyRacingClaimants(t, openLeasePostgres(t, "job_lease_race"))
 }

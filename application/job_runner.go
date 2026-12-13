@@ -115,7 +115,19 @@ func NewJobRunner(leases repositories.JobLeaseRepository, accounts repositories.
 // JOB_LEASE_TTL (a Go duration) overrides the lease TTL.
 func ProvideJobRunner(cfg config.Config, leases repositories.JobLeaseRepository,
 	accounts repositories.AccountFenceReader, logger entities.Logger) *JobRunner {
-	host, _ := os.Hostname()
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		// With no host name, "host:port" would be the same instance on every
+		// host, and a starting process would take back a live process's leases
+		// on another host. A name of this process's own keeps the instance
+		// apart: the cost is that a restart cannot take back its predecessor's
+		// leases and waits for them to lapse. WEOS_INSTANCE_ID avoids both.
+		host = "unknown-host-" + randomHex(4)
+		if logger != nil {
+			logger.Warn(context.Background(), "job runner: the host name could not be read; leases left by an earlier process of this instance lapse on their TTL instead of being taken back at start (set WEOS_INSTANCE_ID)",
+				"error", err, "host", host)
+		}
+	}
 	instance := cfg.JobInstanceID
 	if instance == "" {
 		instance = host + ":" + strconv.Itoa(cfg.Server.Port)
@@ -128,9 +140,16 @@ func ProvideJobRunner(cfg config.Config, leases repositories.JobLeaseRepository,
 }
 
 func processHolder(host string) string {
-	var nonce [6]byte
-	_, _ = rand.Read(nonce[:])
-	return fmt.Sprintf("%s:%d:%s", host, os.Getpid(), hex.EncodeToString(nonce[:]))
+	return fmt.Sprintf("%s:%d:%s", host, os.Getpid(), randomHex(6))
+}
+
+// randomHex is n random bytes, hex-encoded. crypto/rand.Read's error is not
+// checked because it has none to give: since Go 1.24 it never returns an
+// error and crashes the program instead (go.mod requires go 1.25).
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b) //nolint:errcheck // crypto/rand.Read never returns an error since Go 1.24
+	return hex.EncodeToString(b)
 }
 
 // Holder names this process in the leases it takes.

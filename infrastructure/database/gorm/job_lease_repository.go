@@ -51,6 +51,11 @@ func millis(t time.Time) int64 {
 // its last holder finished, was interrupted, or let the lease lapse — and no
 // run finished inside the claim's window. Parameters: the new row's values,
 // then now (for the lapse) and the window start twice (0 means no window).
+//
+// Every parameter outside VALUES is CAST to BIGINT. PostgreSQL types an
+// untyped parameter from its context, and in "? = 0" that context is the
+// int4 literal: a Unix-millisecond window start then overflows int4 and the
+// claim fails. The casts make the type explicit on every dialect.
 const claimSQL = `INSERT INTO job_leases
 	(job, lease_key, account_id, holder, instance, outcome, error, claimed_at, expires_at, finished_at, runs)
 VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 0, 0)
@@ -62,8 +67,8 @@ ON CONFLICT (job, lease_key) DO UPDATE SET
 	error = '',
 	claimed_at = excluded.claimed_at,
 	expires_at = excluded.expires_at
-WHERE (job_leases.outcome <> ? OR job_leases.expires_at < ?)
-	AND (? = 0 OR job_leases.finished_at < ?)`
+WHERE (job_leases.outcome <> ? OR job_leases.expires_at < CAST(? AS BIGINT))
+	AND (CAST(? AS BIGINT) = 0 OR job_leases.finished_at < CAST(? AS BIGINT))`
 
 func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClaim) (bool, error) {
 	if c.Job == "" || c.Key == "" || c.Holder == "" {
