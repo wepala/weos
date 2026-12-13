@@ -19,13 +19,13 @@ package models
 // Pessimistic Offline Lock with a timeout: a claim is one conditional write,
 // so it holds across every process on the database.
 type JobLease struct {
-	Job        string `gorm:"primaryKey;type:varchar(191)"`
-	LeaseKey   string `gorm:"primaryKey;type:varchar(191)"`
-	AccountID  string `gorm:"type:varchar(255);index"`
-	Holder     string `gorm:"type:varchar(255)"`
-	Instance   string `gorm:"type:varchar(255);index"`
-	Outcome    string `gorm:"type:varchar(32)"`
-	Error      string `gorm:"type:text"`
+	Job       string `gorm:"primaryKey;type:varchar(191)"`
+	LeaseKey  string `gorm:"primaryKey;type:varchar(191)"`
+	AccountID string `gorm:"type:varchar(255);index"`
+	Holder    string `gorm:"type:varchar(255)"`
+	Instance  string `gorm:"type:varchar(255);index"`
+	Outcome   string `gorm:"type:varchar(32)"`
+	Error     string `gorm:"type:text"`
 	// The times are Unix milliseconds, so a claim compares numbers on every
 	// database rather than a driver's text form of a time. FinishedAt is 0
 	// until a run finishes.
