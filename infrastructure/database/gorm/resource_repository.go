@@ -1059,8 +1059,10 @@ func (r *ResourceRepository) loadCanonical(ctx context.Context, id string) (*ent
 // `checkInstanceAccess`, the caller (ResourceService.FilterAccessibleResourceIDs)
 // deliberately does NOT apply the account-admin/owner bypass here — the KG
 // filter is strict-but-safe, so an admin querying the graph sees only their
-// own and explicitly-shared resources. A nil or admin scope returns the input
-// unchanged (a nil scope means a system caller).
+// own and explicitly-shared resources. Unarmed, a nil or admin scope returns
+// the input unchanged (a nil scope means a system caller). Armed, every scope
+// reads inside the account fence, and so does a nil scope whose context names
+// an account; only a context that names none is the system, read unfenced.
 //
 // Implemented as a single `WHERE id IN (...) AND <scope>` SQL round-trip so
 // the knowledge-graph filter doesn't issue per-id permission checks.
@@ -1070,12 +1072,15 @@ func (r *ResourceRepository) FindAccessibleIDs(
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	if fenced := r.fencedScope(ctx, scope); scope != nil && fenced != nil {
+	if fenced := r.fencedScope(ctx, scope); fenced != nil {
 		// Armed (story wm-lj4hjr.4): the graph filter reads inside the same
 		// account fence as every other read, with the per-member rule of each
-		// record's own type, so working memory and graph answers agree.
+		// record's own type, so working memory and graph answers agree. A nil
+		// scope is fenced too when the context names an account — work with no
+		// person behind it, such as the stdio server started with --account
+		// (finding wm-x15ai8); fencedScope leaves the true system unfenced.
 		var rows []string
-		q := r.scopeRead(ctx, r.db.WithContext(ctx).Table("resources").Where("id IN ?", ids), scope, "", "")
+		q := r.scopeRead(ctx, r.db.WithContext(ctx).Table("resources").Where("id IN ?", ids), fenced, "", "")
 		if err := q.Pluck("id", &rows).Error; err != nil {
 			return nil, fmt.Errorf("filter accessible ids: %w", err)
 		}

@@ -16,6 +16,7 @@
 package gorm
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"testing"
@@ -179,5 +180,64 @@ func TestEventLog_ArmedRefusesAnAgentInNoAccount(t *testing.T) {
 	_, err := log.Query(asAgent(t.Context(), "mara", ""), repositories.EventLogFilter{Limit: 50})
 	if err == nil {
 		t.Fatal("an agent in no account was answered, want a refusal")
+	}
+}
+
+// namedAccountKey marks a test context as work named for an account with no
+// actor, as application.SystemForAccount does (the stdio server started with
+// --account, a consolidation pass for one account).
+type namedAccountKey struct{}
+
+func forAccount(ctx context.Context, account string) context.Context {
+	return context.WithValue(ctx, namedAccountKey{}, account)
+}
+
+// namedReadFence is stubReadFence plus the account-wide scope application's
+// ScopeFromContext gives work named for an account with no actor.
+type namedReadFence struct{ stubReadFence }
+
+func (f namedReadFence) ScopeFromContext(ctx context.Context) *repositories.VisibilityScope {
+	if s := f.stubReadFence.ScopeFromContext(ctx); s != nil {
+		return s
+	}
+	if account, _ := ctx.Value(namedAccountKey{}).(string); account != "" {
+		return &repositories.VisibilityScope{AccountID: account, AccountWide: true}
+	}
+	return nil
+}
+
+// TestFindAccessibleIDs_ArmedFencesWorkNamedForAnAccount pins finding
+// wm-x15ai8: armed, work named for an account with no person behind it (the
+// graph filter hands the repository a nil scope) reads that account's records
+// and the instance's, never another account's. A true system caller, and any
+// caller with the fence unarmed, still reads every id.
+func TestFindAccessibleIDs_ArmedFencesWorkNamedForAnAccount(t *testing.T) {
+	t.Parallel()
+	all := []string{"urn:task:mara-1", "urn:task:jo-1", "urn:task:dana-1", "urn:task:instance-1"}
+	named := forAccount(t.Context(), "acct-mara")
+
+	armed := newFenceRepo(t, namedReadFence{stubReadFence{armed: true, shared: map[string]bool{}}})
+	got, err := armed.FindAccessibleIDs(named, all, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := sortedJoin(got); s != "urn:task:instance-1,urn:task:jo-1,urn:task:mara-1" {
+		t.Errorf("armed, work named for acct-mara = %s, want every record of her account and the instance's", s)
+	}
+	got, err = armed.FindAccessibleIDs(t.Context(), all, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := sortedJoin(got); s != sortedJoin(all) {
+		t.Errorf("armed, the system = %s, want every id", s)
+	}
+
+	unarmed := newFenceRepo(t, namedReadFence{stubReadFence{armed: false}})
+	got, err = unarmed.FindAccessibleIDs(named, all, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := sortedJoin(got); s != sortedJoin(all) {
+		t.Errorf("unarmed, work named for acct-mara = %s, want every id as before", s)
 	}
 }
