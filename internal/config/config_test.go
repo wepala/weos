@@ -590,3 +590,34 @@ func TestValidateAccountMode_RefusesAnAccountVisibilityNobodyDefined(t *testing.
 		t.Fatalf("err = %v, want ErrInvalidAccountVisibility", err)
 	}
 }
+
+// wm-fhaf6h. Only shared mode with a sign-in needs INSTANCE_ADMIN_ACCOUNT.
+func TestValidateSharedInstanceAdmin(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, admin string
+		signIn            bool
+		refused           bool
+	}{
+		{"shared, sign-in, unset", AccountModeShared, "", true, true},
+		{"shared, sign-in, spaces", AccountModeShared, "  ", true, true},
+		{"shared, sign-in, set", AccountModeShared, "ops-account", true, false},
+		{"shared, no sign-in, unset", AccountModeShared, "", false, false},
+		{"single, sign-in, unset", AccountModeSingle, "", true, false},
+		{"off, sign-in, unset", AccountModeOff, "", true, false},
+		{"empty mode, sign-in, unset", "", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.AccountMode = tc.mode
+			cfg.InstanceAdminAccountID = tc.admin
+			cfg.PasswordAuthEnabled = tc.signIn
+			err := cfg.ValidateSharedInstanceAdmin()
+			if tc.refused && !errors.Is(err, ErrInstanceAdminAccountRequired) {
+				t.Fatalf("err = %v, want ErrInstanceAdminAccountRequired", err)
+			}
+			if !tc.refused && err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}

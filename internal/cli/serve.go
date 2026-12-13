@@ -148,6 +148,11 @@ func init() {
 // themselves, so what they boot is what serve boots. On success the caller
 // stops the returned app; on an error nothing is left running.
 func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.App, err error) {
+	// Before anything starts: shared mode with sign-in must name the account
+	// that runs the instance (wm-fhaf6h).
+	if err := appCfg.ValidateSharedInstanceAdmin(); err != nil {
+		return nil, nil, err
+	}
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
 	var kgService application.KnowledgeGraphService

@@ -317,7 +317,8 @@ type Config struct {
 	// routes; reads stay open.
 	//
 	// Unset, the routes behave as they always have, and serve logs one warning
-	// at boot when sign-in is on. With no sign-in configured at all (local
+	// at boot when sign-in is on — except with ACCOUNT_MODE=shared, where serve
+	// refuses to start (ValidateSharedInstanceAdmin, wm-fhaf6h). With no sign-in configured at all (local
 	// development) it is ignored. The command line is not affected: whoever
 	// can run `weos resource-type` already holds the database. Surrounding
 	// spaces are trimmed at load.
@@ -734,6 +735,24 @@ func (c Config) ValidateAccountMode() error {
 	default:
 		return fmt.Errorf("%w (got %q)", ErrInvalidAccountVisibility, c.AccountVisibility)
 	}
+}
+
+// ValidateSharedInstanceAdmin refuses ACCOUNT_MODE=shared with sign-in on and
+// no INSTANCE_ADMIN_ACCOUNT (wm-fhaf6h). Unset, the owner or admin of ANY
+// account may change the records the instance owns, and on an instance with
+// sign-in every person owns the account their first sign-in made. single keeps
+// that fallback (one person's instance) and off has no instance records. With
+// no sign-in the setting is ignored — every caller is the dev user — so it is
+// not asked for. serve calls this before it starts; a command-line run is a
+// system caller and is not affected.
+func (c Config) ValidateSharedInstanceAdmin() error {
+	if c.EffectiveAccountMode() != AccountModeShared || !c.AuthEnabled() {
+		return nil
+	}
+	if strings.TrimSpace(c.InstanceAdminAccountID) == "" {
+		return ErrInstanceAdminAccountRequired
+	}
+	return nil
 }
 
 // Validate checks that the configuration is valid.
