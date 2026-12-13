@@ -621,3 +621,29 @@ func TestValidateSharedInstanceAdmin(t *testing.T) {
 		})
 	}
 }
+
+// Story wm-lj4hjr.5: the background job leases read their instance name and
+// their TTL from the environment; a TTL that is not a positive duration is
+// left at zero, which the runner reads as its default.
+func TestLoadFromEnv_JobLeaseSettings(t *testing.T) {
+	t.Setenv("WEOS_INSTANCE_ID", " replica-a ")
+	t.Setenv("JOB_LEASE_TTL", "90s")
+	c := Default()
+	c.LoadFromEnvironment()
+	if c.JobInstanceID != "replica-a" || c.JobLeaseTTL != 90*time.Second {
+		t.Fatalf("instance %q, ttl %v; want replica-a, 90s", c.JobInstanceID, c.JobLeaseTTL)
+	}
+	t.Setenv("JOB_LEASE_TTL", "soon")
+	c = Default()
+	c.LoadFromEnvironment()
+	if c.JobLeaseTTL != 0 || c.JobLeaseTTLIgnored != "soon" {
+		t.Fatalf("ttl %v, ignored %q from an unreadable JOB_LEASE_TTL; want 0, recorded", c.JobLeaseTTL, c.JobLeaseTTLIgnored)
+	}
+	// A TTL under the floor cannot be split into renewals; it is ignored too.
+	t.Setenv("JOB_LEASE_TTL", "2ns")
+	c = Default()
+	c.LoadFromEnvironment()
+	if c.JobLeaseTTL != 0 || c.JobLeaseTTLIgnored != "2ns" {
+		t.Fatalf("ttl %v, ignored %q from JOB_LEASE_TTL=2ns; want 0, recorded", c.JobLeaseTTL, c.JobLeaseTTLIgnored)
+	}
+}

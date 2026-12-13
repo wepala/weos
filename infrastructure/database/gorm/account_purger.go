@@ -518,6 +518,12 @@ func purgeSettings(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeReport
 	if err != nil {
 		return fmt.Errorf("account erasure: delete feature settings: %w", err)
 	}
+	// The record of the background work done for the account (job leases).
+	if tx.Migrator().HasTable(&models.JobLease{}) {
+		if err := tx.Where("account_id = ?", facts.accountID).Delete(&models.JobLease{}).Error; err != nil {
+			return fmt.Errorf("account erasure: delete job leases: %w", err)
+		}
+	}
 	return nil
 }
 

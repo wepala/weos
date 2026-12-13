@@ -156,6 +156,31 @@ type Config struct {
 	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
 	AccountVisibility string
 
+	// JobInstanceID (WEOS_INSTANCE_ID) names this instance to the background
+	// job leases (application.JobRunner): a process that starts again takes
+	// back the leases its own instance left running. Empty means the host name
+	// and the HTTP port.
+	//
+	// The value must be unique per process slot: one running process at a
+	// time, and the same value for the process that replaces it. Do not set
+	// one value in an environment every replica shares. A starting process
+	// never takes a lease its holder still renews, but a shared value costs
+	// that protection for a holder that has just stopped renewing.
+	//
+	// The leases compare each process's own clock, so the clocks of every
+	// host on one database must agree to well within the lease TTL (NTP
+	// does): a host whose clock runs ahead can take a lease early.
+	JobInstanceID string
+
+	// JobLeaseTTL (JOB_LEASE_TTL, a Go duration) is how long a background job
+	// lease holds without renewal. Zero means application.DefaultJobLeaseTTL.
+	JobLeaseTTL time.Duration
+
+	// JobLeaseTTLIgnored holds a JOB_LEASE_TTL that did not take — not a Go
+	// duration, or under MinJobLeaseTTL — so boot can warn that it was
+	// ignored (application.ProvideJobRunner).
+	JobLeaseTTLIgnored string
+
 	// Server holds configuration for the HTTP server.
 	Server ServerConfig
 
@@ -782,6 +807,10 @@ func (c *Config) Validate() error {
 }
 
 // Default returns a Config with default values for local development.
+// MinJobLeaseTTL is the smallest JOB_LEASE_TTL that takes: a lease is renewed
+// every third of its TTL, and a renewal must have time to land.
+const MinJobLeaseTTL = time.Second
+
 func Default() Config {
 	return Config{
 		DatabaseDSN: "weos.db",
@@ -1073,6 +1102,17 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
 		c.AccountVisibility = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEOS_INSTANCE_ID")); v != "" {
+		c.JobInstanceID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JOB_LEASE_TTL")); v != "" {
+		c.JobLeaseTTLIgnored = ""
+		if d, err := time.ParseDuration(v); err == nil && d >= MinJobLeaseTTL {
+			c.JobLeaseTTL = d
+		} else {
+			c.JobLeaseTTLIgnored = v
+		}
 	}
 
 	if v := os.Getenv("OXIGRAPH_URL"); v != "" {
