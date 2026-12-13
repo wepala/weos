@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 
 	pericarpdomain "github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -64,17 +65,70 @@ func (r *EventLogRepository) Fenced() bool {
 	return r.resources != nil
 }
 
-// fence narrows q to the events of the caller's own account's records when
-// the account fence is armed (see ResourceRepository.accountRecordIDs).
+// fence narrows q to the events the caller recalls when the account fence is
+// armed. It is the one place every episodic read is fenced: Query (episodic
+// recall), GetByID (episodic_event_get, and the seed of episodic_similar) and
+// Recent (episodic_similar's candidates) all read through it.
+//
+// An event is recalled when its aggregate's record is in the caller's own
+// account (ResourceRepository.accountRecordIDs). A deleted record has no row
+// there, so its history would leave its owner's recall with it. Finding
+// wm-u3jhal ruled that it stays for the person who created it: an event of a
+// deleted record (deletedRecordsCreatedBy) is recalled when the account
+// stamped on the event is the caller's account. Everyone else — another
+// member, an admin, a read grant, work done for the whole account, another
+// account — still gets nothing about it. An event with no stamp, or of a
+// record whose creator cannot be read, stays hidden.
 func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, error) {
 	if r.resources == nil {
 		return q, nil
 	}
-	sub, ok, err := r.resources.accountRecordIDs(ctx)
+	sub, scope, ok, err := r.resources.accountRecordIDs(ctx)
 	if err != nil || !ok {
 		return q, err
 	}
-	return q.Where("aggregate_id IN (?)", sub), nil
+	created := r.deletedRecordsCreatedBy(ctx, scope)
+	if created == nil {
+		return q.Where("aggregate_id IN (?)", sub), nil
+	}
+	return q.Where("(aggregate_id IN (?) OR (aggregate_id IN (?) AND "+
+		payloadFieldOf(r.db, "events", "AccountID")+" = ?))", sub, created, scope.AccountID), nil
+}
+
+// The stored names of the resource events the deleted-record rule reads.
+var (
+	resourceCreatedEventType = entities.ResourceCreated{}.EventType()
+	resourceDeletedEventType = entities.ResourceDeleted{}.EventType()
+)
+
+// deletedRecordsCreatedBy is the subquery of the deleted records whose
+// creator is the person scope names: every aggregate whose history records
+// a Resource.Deleted, that has no row in resources, and whose first event is
+// a Resource.Created naming that person as its creator. It is nil when the
+// scope names no person, or is work done for the whole account: the rule is
+// the creator's alone. A record whose first event is gone or is not its
+// Resource.Created has no creator it can read, and stays hidden.
+//
+// It reads two payload fields, and bounds what it parses. The deletions are
+// found through the event_type index, a row through the resources key, and
+// each deleted record's creation through the unique (aggregate_id,
+// sequence_no) index — Resource.Created is always an aggregate's event 1 —
+// so one creator is parsed per deleted record, never one per event or per
+// record of the log. The stamp the fence then compares is parsed only on the
+// events of those records. pericarp's events table has no account column, so
+// the stamp (story wm-lj4hjr.1) is read from the payload.
+func (r *EventLogRepository) deletedRecordsCreatedBy(
+	ctx context.Context, scope *repositories.VisibilityScope,
+) *gorm.DB {
+	if scope.AgentID == "" || scope.AccountWide {
+		return nil
+	}
+	return r.db.WithContext(ctx).Table("events AS d").Select("d.aggregate_id").
+		Where("d.event_type = ?", resourceDeletedEventType).
+		Where("NOT EXISTS (SELECT 1 FROM resources WHERE resources.id = d.aggregate_id)").
+		Where("EXISTS (SELECT 1 FROM events AS c WHERE c.aggregate_id = d.aggregate_id AND c.sequence_no = 1"+
+			" AND c.event_type = ? AND "+payloadFieldOf(r.db, "c", "CreatedBy")+" = ?)",
+			resourceCreatedEventType, scope.AgentID)
 }
 
 // EventLogRepositoryResult holds the repository for Fx injection.

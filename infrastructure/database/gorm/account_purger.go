@@ -792,10 +792,21 @@ func payloadAccountClause(db *gorm.DB) string {
 // payloadField is the SQL expression that reads one top-level field out of
 // an event payload as text, per dialect. field is always a constant here.
 func payloadField(db *gorm.DB, field string) string {
-	if db.Name() == "postgres" {
-		return "payload ->> '" + field + "'"
+	return payloadFieldOf(db, "", field)
+}
+
+// payloadFieldOf is payloadField on the payload column of table, a table
+// name or alias ("" for an unqualified column). table and field are always
+// constants here.
+func payloadFieldOf(db *gorm.DB, table, field string) string {
+	col := "payload"
+	if table != "" {
+		col = table + ".payload"
 	}
-	return "json_extract(payload, '$." + field + "')"
+	if db.Name() == "postgres" {
+		return col + " ->> '" + field + "'"
+	}
+	return "json_extract(" + col + ", '$." + field + "')"
 }
 
 // pluckByChunk reads column from table for every row whose keyColumn is in
