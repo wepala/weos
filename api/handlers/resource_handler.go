@@ -200,6 +200,9 @@ func (h *ResourceHandler) List(c echo.Context) error {
 	if isAccountFilterRefusal(err) {
 		return respondAccountFilterRefusal(c, err)
 	}
+	if errors.Is(err, entities.ErrAccountFilterUnchecked) {
+		return respondInternalError(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -231,6 +234,9 @@ func (h *ResourceHandler) listFlat(
 	if isAccountFilterRefusal(err) {
 		return respondAccountFilterRefusal(c, err)
 	}
+	if errors.Is(err, entities.ErrAccountFilterUnchecked) {
+		return respondInternalError(c)
+	}
 	if err != nil {
 		// Fall back to entity-based list if no projection table exists.
 		return h.listEntities(c, typeSlug, filters, cursor, limit, sort)
@@ -257,6 +263,9 @@ func (h *ResourceHandler) listEntities(
 	}
 	if isAccountFilterRefusal(err) {
 		return respondAccountFilterRefusal(c, err)
+	}
+	if errors.Is(err, entities.ErrAccountFilterUnchecked) {
+		return respondInternalError(c)
 	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())

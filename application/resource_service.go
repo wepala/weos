@@ -752,26 +752,37 @@ func namedAccounts(filters []repositories.FilterCondition) []string {
 
 // refuseNamedAccount is the refusal of a listing that names account named
 // while its caller answers for account working: the caller is not a member of
-// it, or is a member who works in another.
+// it, or is a member who works in another. It is an
+// *entities.AccountFilterRefusal, which carries both accounts. A membership
+// that cannot be read is logged, and the caller gets
+// entities.ErrAccountFilterUnchecked, which names neither the agent nor the
+// driver's error.
 func (s *resourceService) refuseNamedAccount(ctx context.Context, working, named string) error {
+	refusal := &entities.AccountFilterRefusal{Kind: entities.ErrAccountNotWorkedIn, Named: named, WorkingIn: working}
 	identity := auth.AgentFromCtx(ctx)
 	if identity == nil {
-		return fmt.Errorf("%w: this connection answers for account %s, not %s",
-			entities.ErrAccountNotWorkedIn, working, named)
+		refusal.Reason = fmt.Sprintf("this connection answers for account %s, not %s", working, named)
+		return refusal
 	}
 	role := ""
 	if s.accountRepo != nil {
 		var err error
 		if role, err = s.accountRepo.FindMemberRole(ctx, named, identity.AgentID); err != nil {
-			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, named, err)
+			if s.logger != nil {
+				s.logger.Error(ctx, "a listing names an account whose membership could not be read",
+					"agentID", identity.AgentID, "account", named, "error", err)
+			}
+			return entities.ErrAccountFilterUnchecked
 		}
 	}
 	if role == "" {
-		return fmt.Errorf("%w: you are not a member of account %s, so its records are not yours to read",
-			entities.ErrNotAccountMember, named)
+		refusal.Kind = entities.ErrNotAccountMember
+		refusal.Reason = fmt.Sprintf("you are not a member of account %s, so its records are not yours to read", named)
+		return refusal
 	}
-	return fmt.Errorf("%w: you are working in account %s, not %s; work in %s to read its records",
-		entities.ErrAccountNotWorkedIn, working, named, named)
+	refusal.Reason = fmt.Sprintf("you are working in account %s, not %s; work in %s to read its records",
+		working, named, named)
+	return refusal
 }
 
 // ListByIDs reads the named resources through the repository's

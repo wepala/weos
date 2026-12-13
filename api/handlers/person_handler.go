@@ -116,6 +116,12 @@ func (h *PersonHandler) List(c echo.Context) error {
 	if errors.Is(err, repositories.ErrNoActiveAccount) {
 		return respondNoActiveAccount(c)
 	}
+	if isAccountFilterRefusal(err) {
+		return respondAccountFilterRefusal(c, err)
+	}
+	if errors.Is(err, entities.ErrAccountFilterUnchecked) {
+		return respondInternalError(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}

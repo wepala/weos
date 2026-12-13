@@ -65,8 +65,11 @@ func (l *errorLog) Error(_ context.Context, msg string, kv ...any) {
 }
 
 func toString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
+	switch v := v.(type) {
+	case string:
+		return v
+	case error:
+		return v.Error()
 	}
 	return "?"
 }

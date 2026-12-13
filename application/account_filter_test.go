@@ -66,6 +66,7 @@ func unarmedAccountFilterService(mode string) (*resourceService, *listingRepo) {
 		repo:        repo,
 		accountRepo: exactMembers{roles: permissionMembers},
 		fence:       NewAccountFence(mode, nil, &errorLog{}, nil),
+		logger:      &errorLog{},
 	}, repo
 }
 
@@ -227,15 +228,66 @@ func TestListWithFilters_AnUnarmedInstanceNeverRefusesANamedAccount(t *testing.T
 	}
 }
 
+// A membership that cannot be read is an error, never a refusal or a pass;
+// and the caller is not handed the agent id or the driver's text: the raw
+// error is logged, and the error returned says only that the account could
+// not be checked (finding wm-8j3m93).
 func TestListWithFilters_AMembershipThatCannotBeReadIsAnError(t *testing.T) {
 	svc, repo := accountFilterService(config.AccountModeShared)
 	svc.accountRepo = exactMembers{err: errors.New("database is closed")}
+	log := &errorLog{}
+	svc.logger = log
 	_, err := svc.ListWithFilters(asMember("mara", "acct-mara"), "transaction", accountIs("acct-dana"),
 		"", 20, repositories.SortOptions{})
-	if err == nil || errors.Is(err, entities.ErrNotAccountMember) {
-		t.Fatalf("want the read's error, got %v", err)
+	if !errors.Is(err, entities.ErrAccountFilterUnchecked) {
+		t.Fatalf("want ErrAccountFilterUnchecked, got %v", err)
+	}
+	if errors.Is(err, entities.ErrNotAccountMember) || strings.Contains(err.Error(), "database is closed") ||
+		strings.Contains(err.Error(), "mara") {
+		t.Errorf("the error handed to the caller carries the read's detail: %v", err)
+	}
+	if len(log.lines) != 1 || !strings.Contains(log.lines[0], "database is closed") {
+		t.Errorf("the read's error was not logged: %q", log.lines)
 	}
 	if repo.listed != 0 {
 		t.Errorf("the listing reached the repository")
+	}
+}
+
+// The refusal carries the account the listing named and the account its
+// caller works in as fields, so a client can act on it without parsing the
+// sentence (finding wm-8j3m93).
+func TestListWithFilters_TheRefusalCarriesBothAccounts(t *testing.T) {
+	svc, _ := accountFilterService(config.AccountModeShared)
+	cases := []struct {
+		ctx       context.Context
+		named     string
+		kind      error
+		phrase    string
+		workingIn string
+	}{
+		{asMember("mara", "acct-mara"), "acct-dana", entities.ErrNotAccountMember,
+			"you are not a member of account acct-dana", "acct-mara"},
+		{asMember("jo", "acct-jo"), "acct-mara", entities.ErrAccountNotWorkedIn,
+			"you are working in account acct-jo, not acct-mara", "acct-jo"},
+		{SystemForAccount(context.Background(), "acct-mara", ""), "acct-dana", entities.ErrAccountNotWorkedIn,
+			"this connection answers for account acct-mara, not acct-dana", "acct-mara"},
+	}
+	for _, c := range cases {
+		_, err := svc.ListWithFilters(c.ctx, "transaction", accountIs(c.named), "", 20, repositories.SortOptions{})
+		var refusal *entities.AccountFilterRefusal
+		if !errors.As(err, &refusal) {
+			t.Fatalf("%s: want an *entities.AccountFilterRefusal, got %T %v", c.phrase, err, err)
+		}
+		if !errors.Is(err, c.kind) {
+			t.Errorf("%s: want %v, got %v", c.phrase, c.kind, err)
+		}
+		if refusal.Named != c.named || refusal.WorkingIn != c.workingIn {
+			t.Errorf("%s: named %q working in %q, want %q and %q",
+				c.phrase, refusal.Named, refusal.WorkingIn, c.named, c.workingIn)
+		}
+		if !strings.Contains(err.Error(), c.phrase) {
+			t.Errorf("the sentence changed: %q does not hold %q", err.Error(), c.phrase)
+		}
 	}
 }
