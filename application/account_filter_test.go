@@ -155,6 +155,52 @@ func TestListWithFilters_OffNeverRefusesANamedAccount(t *testing.T) {
 // has no account predicate: a person who names an account she is a member of
 // but does not work in gets her own records there, as she did before the
 // refusal existed. So nothing is refused (finding wm-dnui5h).
+// The refusal covers every way a REST filter names the account column
+// (finding wm-5ls9n3): the repository maps a field through CamelToSnake, so
+// account_id is the same column as accountId; and an "in" condition names
+// every account in its comma-separated list.
+func TestListWithFilters_EverySpellingAndTheInOperatorAreRefused(t *testing.T) {
+	cases := []struct {
+		name   string
+		filter repositories.FilterCondition
+		want   error
+	}{
+		{"account_id eq, not a member", repositories.FilterCondition{Field: "account_id", Operator: "eq", Value: "acct-dana"},
+			entities.ErrNotAccountMember},
+		{"in, one value not hers", repositories.FilterCondition{Field: "accountId", Operator: "in", Value: "acct-dana"},
+			entities.ErrNotAccountMember},
+		{"in, her own then another", repositories.FilterCondition{Field: "accountId", Operator: "in",
+			Value: "acct-mara, acct-dana"}, entities.ErrNotAccountMember},
+		{"account_id in, a member's other account", repositories.FilterCondition{Field: "account_id", Operator: "in",
+			Value: "acct-jo,acct-mara"}, entities.ErrAccountNotWorkedIn},
+	}
+	for _, c := range cases {
+		svc, repo := accountFilterService(config.AccountModeShared)
+		caller := asMember("mara", "acct-mara")
+		if c.want == entities.ErrAccountNotWorkedIn {
+			caller = asMember("jo", "acct-jo")
+		}
+		_, err := svc.ListWithFilters(caller, "transaction", []repositories.FilterCondition{c.filter},
+			"", 20, repositories.SortOptions{})
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: want %v, got %v", c.name, c.want, err)
+		}
+		if repo.listed != 0 {
+			t.Errorf("%s: a refused listing reached the repository", c.name)
+		}
+	}
+	// An "in" list that names only her own account and the instance's passes.
+	svc, repo := accountFilterService(config.AccountModeShared)
+	own := repositories.FilterCondition{Field: "account_id", Operator: "in", Value: "acct-mara," + InstanceAccountID}
+	if _, err := svc.ListWithFilters(asMember("mara", "acct-mara"), "transaction",
+		[]repositories.FilterCondition{own}, "", 20, repositories.SortOptions{}); err != nil {
+		t.Errorf("her own account and the instance's: refused: %v", err)
+	}
+	if repo.listed != 1 {
+		t.Errorf("the listing of her own account never reached the repository")
+	}
+}
+
 func TestListWithFilters_AnUnarmedInstanceNeverRefusesANamedAccount(t *testing.T) {
 	for _, mode := range []string{config.AccountModeShared, config.AccountModeSingle} {
 		svc, repo := unarmedAccountFilterService(mode)

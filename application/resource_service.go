@@ -12,6 +12,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/identity"
 	"github.com/wepala/weos/v3/pkg/jsonld"
+	"github.com/wepala/weos/v3/pkg/utils"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
@@ -690,8 +691,8 @@ func (s *resourceService) ListWithFilters(
 	return s.repo.FindAllByTypeWithFilters(ctx, typeSlug, filters, cursor, limit, sort, scope)
 }
 
-// checkAccountFilter refuses a listing that names, by an "accountId eq"
-// condition, an account other than the one its caller answers for, once the
+// checkAccountFilter refuses a listing that names, by an "eq" or "in"
+// condition on the account column (namedAccounts), an account other than the one its caller answers for, once the
 // read fence is armed. The armed fence reads the caller's account alone, so
 // without the refusal such a listing answers with nothing and does not say
 // why: a caller who is not a member of the named account is told so
@@ -711,32 +712,66 @@ func (s *resourceService) checkAccountFilter(ctx context.Context, filters []repo
 	if scope == nil || scope.AccountID == "" {
 		return nil
 	}
-	for _, f := range filters {
-		named := f.Value
-		if f.Field != "accountId" || f.Operator != "eq" || f.DocumentProperty || named == "" ||
-			named == scope.AccountID || named == InstanceAccountID {
+	for _, named := range namedAccounts(filters) {
+		if named == scope.AccountID || named == InstanceAccountID {
 			continue
 		}
-		identity := auth.AgentFromCtx(ctx)
-		if identity == nil {
-			return fmt.Errorf("%w: this connection answers for account %s, not %s",
-				entities.ErrAccountNotWorkedIn, scope.AccountID, named)
-		}
-		role := ""
-		if s.accountRepo != nil {
-			var err error
-			if role, err = s.accountRepo.FindMemberRole(ctx, named, identity.AgentID); err != nil {
-				return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, named, err)
-			}
-		}
-		if role == "" {
-			return fmt.Errorf("%w: you are not a member of account %s, so its records are not yours to read",
-				entities.ErrNotAccountMember, named)
-		}
-		return fmt.Errorf("%w: you are working in account %s, not %s; work in %s to read its records",
-			entities.ErrAccountNotWorkedIn, scope.AccountID, named, named)
+		return s.refuseNamedAccount(ctx, scope.AccountID, named)
 	}
 	return nil
+}
+
+// namedAccounts is every account id a listing's conditions name: an "eq" or
+// "in" condition on the account column, however the field is spelled — the
+// repository maps a field through utils.CamelToSnake, so accountId and
+// account_id are the same column. An "in" value is a comma-separated list,
+// and names each account in it. The repository applies no "in" operator and
+// drops such a condition, so without the refusal the caller would get her own
+// account's records under a filter that named another (finding wm-5ls9n3).
+func namedAccounts(filters []repositories.FilterCondition) []string {
+	var named []string
+	for _, f := range filters {
+		if f.DocumentProperty || utils.CamelToSnake(f.Field) != "account_id" {
+			continue
+		}
+		switch f.Operator {
+		case "eq":
+			if f.Value != "" {
+				named = append(named, f.Value)
+			}
+		case "in":
+			for _, v := range strings.Split(f.Value, ",") {
+				if v = strings.TrimSpace(v); v != "" {
+					named = append(named, v)
+				}
+			}
+		}
+	}
+	return named
+}
+
+// refuseNamedAccount is the refusal of a listing that names account named
+// while its caller answers for account working: the caller is not a member of
+// it, or is a member who works in another.
+func (s *resourceService) refuseNamedAccount(ctx context.Context, working, named string) error {
+	identity := auth.AgentFromCtx(ctx)
+	if identity == nil {
+		return fmt.Errorf("%w: this connection answers for account %s, not %s",
+			entities.ErrAccountNotWorkedIn, working, named)
+	}
+	role := ""
+	if s.accountRepo != nil {
+		var err error
+		if role, err = s.accountRepo.FindMemberRole(ctx, named, identity.AgentID); err != nil {
+			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, named, err)
+		}
+	}
+	if role == "" {
+		return fmt.Errorf("%w: you are not a member of account %s, so its records are not yours to read",
+			entities.ErrNotAccountMember, named)
+	}
+	return fmt.Errorf("%w: you are working in account %s, not %s; work in %s to read its records",
+		entities.ErrAccountNotWorkedIn, working, named, named)
 }
 
 // ListByIDs reads the named resources through the repository's
