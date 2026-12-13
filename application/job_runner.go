@@ -148,7 +148,7 @@ func processHolder(host string) string {
 // error and crashes the program instead (go.mod requires go 1.25).
 func randomHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b) //nolint:errcheck // crypto/rand.Read never returns an error since Go 1.24
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
