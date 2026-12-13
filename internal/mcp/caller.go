@@ -90,12 +90,26 @@ func requestCaller(next gomcp.MethodHandler) gomcp.MethodHandler {
 	}
 }
 
-// MsgNoAccountForConnection refuses a tool call on a connection that names no
-// account — the stdio server started with no --account on an instance that
+// MsgNoAccountForConnection refuses a tool call on a stdio connection that
+// names no account — the server started with no --account on an instance that
 // fences by account — rather than answering for every account it holds.
 const MsgNoAccountForConnection = "This connection names no account, so the twin cannot tell " +
 	"which account to answer for. Connect again naming one: start the server with " +
 	"--account <account id> (or MCP_ACCOUNT), or connect as a person signed in to an account."
+
+// MsgNoSignInForConnection refuses a tool call that arrived over HTTP with
+// nobody signed in, on an instance that fences by account. Over HTTP the
+// account is the signed-in person's, so the advice is to sign in, not the
+// stdio server's flags.
+const MsgNoSignInForConnection = "This connection carries no signed-in person, so the twin cannot " +
+	"tell which account to answer for. Sign in to your account, then connect again."
+
+// MsgChooseAccountForPerson refuses a tool call of a signed-in person who
+// belongs to one or more accounts and works in none of them, on an instance
+// that fences by account. She is already a member, so the advice is to choose
+// the account to work in.
+const MsgChooseAccountForPerson = "You are not working in any of your accounts, so the twin cannot " +
+	"tell which account to answer for. Choose the account to work in in the app, then connect again."
 
 // MsgNoAccountForPerson refuses a tool call of a signed-in person who belongs
 // to no account on an instance that fences by account.
@@ -137,15 +151,39 @@ func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 			if scope := application.ScopeFromContext(ctx); scope != nil && scope.AccountID != "" {
 				return next(ctx, method, req)
 			}
-			if auth.AgentFromCtx(ctx) != nil {
-				return refusal(MsgNoAccountForPerson), nil
+			if identity := auth.AgentFromCtx(ctx); identity != nil {
+				return refusal(noAccountForPerson(identity)), nil
 			}
 			if fence.Mode() == config.AccountModeSingle {
 				return next(ctx, method, req)
 			}
+			if overHTTP(req) {
+				return refusal(MsgNoSignInForConnection), nil
+			}
 			return refusal(MsgNoAccountForConnection), nil
 		}
 	}
+}
+
+// noAccountForPerson is the refusal of a signed-in person whose call resolves
+// no account: one who belongs to an account is told to choose one to work in,
+// and one who belongs to none to ask to be added. An empty account id (the dev
+// sign-in's, for a person in no account) is not an account.
+func noAccountForPerson(identity *auth.Identity) string {
+	for _, id := range identity.AccountIDs {
+		if id != "" {
+			return MsgChooseAccountForPerson
+		}
+	}
+	return MsgNoAccountForPerson
+}
+
+// overHTTP reports whether a call arrived on an HTTP request: HandlerForServer
+// marks every such request with callerHeader. Stdio and the in-app
+// assistant's in-memory sessions carry no header.
+func overHTTP(req gomcp.Request) bool {
+	extra := req.GetExtra()
+	return extra != nil && extra.Header != nil && extra.Header.Get(callerHeader) != ""
 }
 
 // refusal is a tool result the model reads as a refusal, the shape the

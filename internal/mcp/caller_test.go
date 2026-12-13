@@ -221,10 +221,26 @@ func guarded(t *testing.T, mode string, ctx context.Context) string {
 
 func guardedBy(t *testing.T, guard gomcp.Middleware, ctx context.Context) string {
 	t.Helper()
+	return guardedCall(t, guard, ctx, nil)
+}
+
+// guardedOverHTTP runs the guard over a tool call that arrived on an HTTP
+// request, as HandlerForServer marks one.
+func guardedOverHTTP(t *testing.T, mode string, ctx context.Context) string {
+	t.Helper()
+	header := http.Header{}
+	header.Set(callerHeader, "a-request-in-flight")
+	return guardedCall(t, AccountGuard(armed(mode)), ctx, &gomcp.RequestExtra{Header: header})
+}
+
+func guardedCall(t *testing.T, guard gomcp.Middleware, ctx context.Context, extra *gomcp.RequestExtra) string {
+	t.Helper()
 	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
 		return &gomcp.CallToolResult{}, nil
 	}
-	req := &gomcp.ServerRequest[*gomcp.CallToolParamsRaw]{Params: &gomcp.CallToolParamsRaw{Name: "resource_list"}}
+	req := &gomcp.ServerRequest[*gomcp.CallToolParamsRaw]{
+		Params: &gomcp.CallToolParamsRaw{Name: "resource_list"}, Extra: extra,
+	}
 	res, err := guard(next)(ctx, methodCallTool, req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -275,6 +291,49 @@ func TestAccountGuard(t *testing.T) {
 // MCP calls as the web app answers its reads (finding wm-dnui5h). The guard
 // reads Armed on every call, so the instance arming while it runs takes
 // effect without a restart.
+// personIn is a signed-in person who belongs to accounts and works in none.
+func personIn(agent string, accounts ...string) context.Context {
+	return auth.ContextWithAgent(context.Background(), &auth.Identity{AgentID: agent, AccountIDs: accounts})
+}
+
+// The refusal's advice fits the caller it refuses (finding wm-ou48df): a
+// connection over HTTP is told to sign in, not to restart a stdio server; a
+// person who belongs to accounts and works in none is told to choose one, not
+// to ask an owner to add her.
+func TestAccountGuard_TheAdviceFitsTheCaller(t *testing.T) {
+	shared := config.AccountModeShared
+	cases := []struct {
+		name, got, want string
+	}{
+		{"stdio, no account", guarded(t, shared, context.Background()), MsgNoAccountForConnection},
+		{"HTTP, nobody signed in", guardedOverHTTP(t, shared, context.Background()), MsgNoSignInForConnection},
+		{"HTTP, a person in no account", guardedOverHTTP(t, shared, person("dana", "")), MsgNoAccountForPerson},
+		{"HTTP, a person in two accounts working in neither",
+			guardedOverHTTP(t, shared, personIn("mara", "acct-mara", "acct-studio")), MsgChooseAccountForPerson},
+		{"in-app, a person in one account working in none",
+			guarded(t, shared, personIn("mara", "acct-mara")), MsgChooseAccountForPerson},
+		{"single, HTTP, a person in two accounts",
+			guardedOverHTTP(t, config.AccountModeSingle, personIn("mara", "acct-mara", "acct-studio")),
+			MsgChooseAccountForPerson},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s: refusal %q, want %q", c.name, c.got, c.want)
+		}
+	}
+	for name, msg := range map[string]string{
+		"MsgNoAccountForConnection": MsgNoAccountForConnection, "MsgNoSignInForConnection": MsgNoSignInForConnection,
+		"MsgNoAccountForPerson": MsgNoAccountForPerson, "MsgChooseAccountForPerson": MsgChooseAccountForPerson,
+	} {
+		if !strings.Contains(msg, "cannot tell which account") {
+			t.Errorf("%s does not say the account is what is missing", name)
+		}
+	}
+	if strings.Contains(MsgNoSignInForConnection, "--account") || strings.Contains(MsgChooseAccountForPerson, "owner") {
+		t.Error("a refusal gives the advice meant for another caller")
+	}
+}
+
 func TestAccountGuard_AnUnarmedInstanceRefusesNothing(t *testing.T) {
 	for _, mode := range []string{config.AccountModeShared, config.AccountModeSingle} {
 		f := &fence{mode: mode}
