@@ -330,7 +330,9 @@ func (s *lexicalSearch) dropSupersededFacts(
 		fmt.Fprintf(&b, " <%s>", id)
 	}
 	fmt.Fprintf(&b, " } ?f <%s> ?invalidated }", factInvalidatedAtIRI)
-	res, err := s.kg.Query(ctx, b.String())
+	// It names only facts the search already read and returns ?f, so it is
+	// not refused with free-form queries on a shared store.
+	res, err := s.kg.Query(withBuiltGraphQuery(ctx), b.String())
 	if err != nil {
 		return nil, fmt.Errorf("lexical search: supersession check: %w", err)
 	}

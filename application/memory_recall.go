@@ -114,7 +114,9 @@ func (r *memoryRecall) graphFacts(ctx context.Context, q RecallQuery, limit int)
 	if r.kg == nil || !r.kg.Active() {
 		return nil, nil
 	}
-	res, err := r.kg.Query(ctx, buildRecallSPARQL(q, limit))
+	// The recall shape returns ?fact in every row, which the row filter
+	// checks, so it is not refused with free-form queries on a shared store.
+	res, err := r.kg.Query(withBuiltGraphQuery(ctx), buildRecallSPARQL(q, limit))
 	if err != nil {
 		if errors.Is(err, ErrKGUnavailable) {
 			return nil, nil

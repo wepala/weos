@@ -625,6 +625,16 @@ func TestResolveAccountID_Branches(t *testing.T) {
 	if got, err := single.resolveAccountID(withAccount); err != nil || got != "" {
 		t.Errorf("single-tenant: got (%q,%v), want (\"\",nil)", got, err)
 	}
+	// Work named for an account (SystemForAccount with no actor — the stdio
+	// server started with --account, a job run for one account) reads that
+	// account's store, on the local transport too (story wm-lj4hjr.4).
+	named := SystemForAccount(base, "acct-named", "")
+	if got, err := perAccount.resolveAccountID(named); err != nil || got != "acct-named" {
+		t.Errorf("work named for an account: got (%q,%v), want (acct-named,nil)", got, err)
+	}
+	if got, err := perAccount.resolveAccountID(WithLocalTransport(named)); err != nil || got != "acct-named" {
+		t.Errorf("stdio session for an account: got (%q,%v), want (acct-named,nil)", got, err)
+	}
 }
 
 // --- Permission filter ---

@@ -41,6 +41,40 @@ var eventLogIndexes = []string{
 // EventLogRepository queries the pericarp events table read-only.
 type EventLogRepository struct {
 	db *gorm.DB
+	// resources is the account fence's reader (story wm-lj4hjr.4). Nil, or
+	// with the fence unarmed, the log reads as it did before the fence.
+	resources *ResourceRepository
+}
+
+// SetResourceRepository gives the event log the resource repository whose
+// account fence its reads apply (application wires it once at start). A
+// repository that is not this package's leaves the log unfenced, which
+// Fenced reports.
+func (r *EventLogRepository) SetResourceRepository(repo repositories.ResourceRepository) {
+	if rr, ok := repo.(*ResourceRepository); ok {
+		r.resources = rr
+	}
+}
+
+// Fenced reports whether the log holds a resource repository whose account
+// fence its reads apply. A log that is not fenced reads every account's
+// events even when the fence is armed; the application refuses to start in
+// ACCOUNT_MODE=shared in that state (finding wm-8p9qjt).
+func (r *EventLogRepository) Fenced() bool {
+	return r.resources != nil
+}
+
+// fence narrows q to the events of the caller's own account's records when
+// the account fence is armed (see ResourceRepository.accountRecordIDs).
+func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, error) {
+	if r.resources == nil {
+		return q, nil
+	}
+	sub, ok, err := r.resources.accountRecordIDs(ctx)
+	if err != nil || !ok {
+		return q, err
+	}
+	return q.Where("aggregate_id IN (?)", sub), nil
 }
 
 // EventLogRepositoryResult holds the repository for Fx injection.
@@ -77,7 +111,10 @@ func (r *EventLogRepository) Query(
 		return nil, fmt.Errorf("event log query limit must be positive, got %d", limit)
 	}
 
-	q := r.db.WithContext(ctx).Model(&infrastructure.GormEventModel{})
+	q, err := r.fence(ctx, r.db.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
+	if err != nil {
+		return nil, err
+	}
 	q = applyEventLogFilter(q, filter)
 	if filter.Cursor != "" {
 		cd, err := decodeCursor(filter.Cursor)
@@ -126,9 +163,11 @@ func (r *EventLogRepository) GetByID(
 	ctx context.Context, id string,
 ) (*repositories.EventLogEntry, error) {
 	var rows []infrastructure.GormEventModel
-	err := r.db.WithContext(ctx).
-		Model(&infrastructure.GormEventModel{}).
-		Where("id = ?", id).Limit(1).Find(&rows).Error
+	q, err := r.fence(ctx, r.db.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
+	if err != nil {
+		return nil, err
+	}
+	err = q.Where("id = ?", id).Limit(1).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("event lookup failed: %w", err)
 	}
@@ -148,9 +187,11 @@ func (r *EventLogRepository) Recent(
 		return nil, fmt.Errorf("recent events window must be positive, got %d", max)
 	}
 	var rows []infrastructure.GormEventModel
-	err := r.db.WithContext(ctx).
-		Model(&infrastructure.GormEventModel{}).
-		Order("created_at DESC, id DESC").Limit(max).Find(&rows).Error
+	q, err := r.fence(ctx, r.db.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
+	if err != nil {
+		return nil, err
+	}
+	err = q.Order("created_at DESC, id DESC").Limit(max).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("recent events query failed: %w", err)
 	}

@@ -435,8 +435,8 @@ func visibilityScopeFromContext(ctx context.Context) *repositories.VisibilitySco
 // "everything else", asks the repo for the readable subset of the gated
 // part, and returns the union with everything else preserved (ontology
 // IRIs, type/theme URNs, blank nodes, literals — none of which are gated
-// by ResourcePermission). System context (nil identity) returns the input
-// unchanged. The repo path is a single SQL round-trip regardless of input
+// by ResourcePermission). System context (no identity and no account named)
+// returns the input unchanged. The repo path is a single SQL round-trip regardless of input
 // size, so the KG filter doesn't need to batch.
 //
 // Known divergence from checkInstanceAccess: the account-admin/owner
@@ -452,10 +452,14 @@ func (s *resourceService) FilterAccessibleResourceIDs(
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	// The graph filter keeps the per-agent rule of the identity alone; its
-	// account fence is story wm-lj4hjr.4's (one graph store per account).
+	// The graph filter keeps the per-agent rule of the identity. Work named
+	// for an account with no actor (SystemForAccount) has no identity, so its
+	// scope is nil, but it still goes to the repository: armed, the fence
+	// reads the account off the context and keeps another account's records
+	// out (finding wm-x15ai8); unarmed, a nil scope reads every id, as it
+	// always did. Only the system — no identity, no account — skips the query.
 	scope := visibilityScopeFromContext(ctx)
-	if scope == nil {
+	if scope == nil && writeAccountFrom(ctx) == "" {
 		out := make([]string, len(ids))
 		copy(out, ids)
 		return out, nil
@@ -469,6 +473,22 @@ func (s *resourceService) FilterAccessibleResourceIDs(
 		return nil, err
 	}
 	return append(passthrough, allowed...), nil
+}
+
+// readFenceArmed reports whether reads are fenced by account. The graph
+// service asks it (readFenceArmedOf) to decide whether work named for an
+// account is guarded like a signed-in caller on a graph store every account
+// shares.
+func (s *resourceService) readFenceArmed() bool {
+	return s.fence.Armed()
+}
+
+// recordsHeldOnlyBy reports whether every record belongs to account or to the
+// instance, and no other account exists (AccountFence.recordsHeldOnlyBy). The graph service asks it
+// (recordsHeldOnlyByOf) before it runs a guarded caller's free-form query on a
+// graph store every account shares.
+func (s *resourceService) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {
+	return s.fence.recordsHeldOnlyBy(ctx, account)
 }
 
 // partitionGatedResourceURNs separates ids into (gated, passthrough) using

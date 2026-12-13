@@ -444,6 +444,45 @@ func wireLexicalReadFence(index repositories.LexicalIndex, fence *AccountFence) 
 	}
 }
 
+// wireEventLogFence gives the event log the resource repository whose account
+// fence its reads apply (story wm-lj4hjr.4, decision 3): armed, episodic
+// recall answers only the events of the caller's own account's records.
+// Unarmed — ACCOUNT_MODE=off included — the log reads as it always did.
+//
+// A log that cannot take the repository, or a repository it cannot read the
+// fence through (a decorator around core's), leaves recall reading every
+// account's events. Outside ACCOUNT_MODE=off that is logged at ERROR, and in
+// ACCOUNT_MODE=shared it is refused, so the start fails rather than recall
+// crossing accounts with no signal (finding wm-8p9qjt). Single keeps starting:
+// it holds one account, so there is no other account to cross into yet.
+func wireEventLogFence(
+	events repositories.EventLogRepository, repo repositories.ResourceRepository, fence *AccountFence,
+	logger entities.Logger,
+) error {
+	if e, ok := events.(interface {
+		SetResourceRepository(repositories.ResourceRepository)
+	}); ok {
+		e.SetResourceRepository(repo)
+	}
+	if f, ok := events.(interface{ Fenced() bool }); ok && f.Fenced() {
+		return nil
+	}
+	mode := fence.Mode()
+	if mode == config.AccountModeOff {
+		return nil
+	}
+	const msg = "account fence: the event log cannot apply the account fence, so episodic recall reads every account's events"
+	if logger != nil {
+		logger.Error(context.Background(), msg, "mode", mode,
+			"eventLog", fmt.Sprintf("%T", events), "resourceRepository", fmt.Sprintf("%T", repo))
+	}
+	if mode == config.AccountModeShared {
+		return fmt.Errorf("%s (eventLog %T, resourceRepository %T); ACCOUNT_MODE=shared refuses to start",
+			msg, events, repo)
+	}
+	return nil
+}
+
 // wireReadFence gives the resource repository the fence its reads apply. A
 // repository that cannot take one (a test double) is left unfenced.
 func wireReadFence(repo repositories.ResourceRepository, fence *AccountFence) {
@@ -580,6 +619,44 @@ func (f *AccountFence) SoleAccount(ctx context.Context) (string, int, error) {
 		return accounts[0], 1, nil
 	}
 	return "", len(accounts), nil
+}
+
+// otherAccountsProber is a fence reader that can say whether any record names
+// an account outside a given set, and whether any account outside it exists
+// (the gorm reader's HoldsRecordsOfOtherAccounts and HoldsOtherAccounts). It
+// is a separate interface so the exported AccountFenceReader keeps its method
+// set.
+type otherAccountsProber interface {
+	HoldsRecordsOfOtherAccounts(ctx context.Context, accounts []string) (bool, error)
+	HoldsOtherAccounts(ctx context.Context, accounts []string) (bool, error)
+}
+
+// recordsHeldOnlyBy reports whether every record the instance holds belongs to
+// account or to the instance itself, and no other account exists, so that one
+// graph store holds no fact of any other account. Both are asked: a record can
+// name an account that has no row (a pre-fence import), and an account can
+// have graph facts but no record, because ResourceRepository.Delete removes a
+// row at once and the graph's projection removes its facts later (Copilot
+// review 6319607464 on wepala/weos#598). It answers false, never a guess, when
+// account is empty or the reader cannot say.
+func (f *AccountFence) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {
+	if f == nil || account == "" {
+		return false, nil
+	}
+	p, ok := f.reader.(otherAccountsProber)
+	if !ok {
+		return false, nil
+	}
+	mine := []string{account, InstanceAccountID}
+	other, err := p.HoldsOtherAccounts(ctx, mine)
+	if err != nil || other {
+		return false, err
+	}
+	other, err = p.HoldsRecordsOfOtherAccounts(ctx, mine)
+	if err != nil {
+		return false, err
+	}
+	return !other, nil
 }
 
 // SessionAccount resolves, once, the account a session with no signed-in
