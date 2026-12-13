@@ -484,7 +484,7 @@ func (s *resourceService) readFenceArmed() bool {
 }
 
 // recordsHeldOnlyBy reports whether every record belongs to account or to the
-// instance (AccountFence.recordsHeldOnlyBy). The graph service asks it
+// instance, and no other account exists (AccountFence.recordsHeldOnlyBy). The graph service asks it
 // (recordsHeldOnlyByOf) before it runs a guarded caller's free-form query on a
 // graph store every account shares.
 func (s *resourceService) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {

@@ -403,14 +403,16 @@ func recordsHeldOnlyByOf(ctx context.Context, rsvc ResourceService, account stri
 // guardSharedStore refuses a guarded caller's free-form query when the fence
 // is armed, one graph store holds every account's facts, and some record
 // belongs to an account other than the caller's and the instance's (Copilot
-// review 6319277737 on wepala/weos#598). The row filter cannot make such a
-// query safe: a variable the query does not return can join the caller's own
-// resource to any account's facts, and the row then carries only IRIs the
-// caller may read.
+// review 6319277737 on wepala/weos#598), or some other account exists (Copilot
+// review 6319607464: an account's last record is deleted at once, its graph
+// facts later). The row filter cannot make such a query safe: a variable the
+// query does not return can join the caller's own resource to any account's
+// facts, and the row then carries only IRIs the caller may read.
 //
-// When every record is the caller's account's or the instance's, the store
-// holds no other account's facts and the query runs, guarded as before — the
-// common single-store instance is one person's own. A probe that fails, or a
+// When no other account exists and every record is the caller's account's or
+// the instance's, the store holds no other account's facts and the query
+// runs, guarded as before — the common single-store instance is one person's
+// own. A probe that fails, or a
 // fence that cannot say, refuses. Unarmed (ACCOUNT_MODE=off included), in
 // per-account store mode (the store is the fence), for the system, and for a
 // query the application built itself (withBuiltGraphQuery) nothing changes.

@@ -622,17 +622,23 @@ func (f *AccountFence) SoleAccount(ctx context.Context) (string, int, error) {
 }
 
 // otherAccountsProber is a fence reader that can say whether any record names
-// an account outside a given set (the gorm reader's
-// HoldsRecordsOfOtherAccounts). It is a separate interface so the exported
-// AccountFenceReader keeps its method set.
+// an account outside a given set, and whether any account outside it exists
+// (the gorm reader's HoldsRecordsOfOtherAccounts and HoldsOtherAccounts). It
+// is a separate interface so the exported AccountFenceReader keeps its method
+// set.
 type otherAccountsProber interface {
 	HoldsRecordsOfOtherAccounts(ctx context.Context, accounts []string) (bool, error)
+	HoldsOtherAccounts(ctx context.Context, accounts []string) (bool, error)
 }
 
 // recordsHeldOnlyBy reports whether every record the instance holds belongs to
-// account or to the instance itself, so that one graph store holds no fact of
-// any other account. It answers false, never a guess, when account is empty or
-// the reader cannot say.
+// account or to the instance itself, and no other account exists, so that one
+// graph store holds no fact of any other account. Both are asked: a record can
+// name an account that has no row (a pre-fence import), and an account can
+// have graph facts but no record, because ResourceRepository.Delete removes a
+// row at once and the graph's projection removes its facts later (Copilot
+// review 6319607464 on wepala/weos#598). It answers false, never a guess, when
+// account is empty or the reader cannot say.
 func (f *AccountFence) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {
 	if f == nil || account == "" {
 		return false, nil
@@ -641,7 +647,12 @@ func (f *AccountFence) recordsHeldOnlyBy(ctx context.Context, account string) (b
 	if !ok {
 		return false, nil
 	}
-	other, err := p.HoldsRecordsOfOtherAccounts(ctx, []string{account, InstanceAccountID})
+	mine := []string{account, InstanceAccountID}
+	other, err := p.HoldsOtherAccounts(ctx, mine)
+	if err != nil || other {
+		return false, err
+	}
+	other, err = p.HoldsRecordsOfOtherAccounts(ctx, mine)
 	if err != nil {
 		return false, err
 	}

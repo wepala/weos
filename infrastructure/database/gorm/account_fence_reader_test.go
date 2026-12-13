@@ -270,3 +270,71 @@ func TestAccountFenceReader_HoldsRecordsOfOtherAccounts(t *testing.T) {
 	create(models.Resource{ID: "urn:recipe:none"})
 	holds(true, "a live record with no account")
 }
+
+// Copilot review 6319607464 on wepala/weos#598: ResourceRepository.Delete
+// removes an account's last record at once, while the graph's projection
+// removes its facts later, so HoldsRecordsOfOtherAccounts stops seeing the
+// account while the graph may still hold its facts. HoldsOtherAccounts sees
+// it for as long as the account exists — a row in accounts, or a member — and
+// an account erasure drops the account's graph before it removes that row.
+func TestAccountFenceReader_HoldsOtherAccounts(t *testing.T) {
+	f := newPurgeFixture(t)
+	ctx := context.Background()
+	reader := ProvideAccountFenceReader(f.db).(*AccountFenceReader)
+	mine := []string{"acct-m", "instance"}
+	holds := func(want bool, why string) {
+		t.Helper()
+		got, err := reader.HoldsOtherAccounts(ctx, mine)
+		f.must(err)
+		if got != want {
+			t.Errorf("%s: HoldsOtherAccounts = %v, want %v", why, got, want)
+		}
+	}
+
+	holds(false, "an empty instance")
+	f.account("acct-m")
+	f.person("mara", "acct-m")
+	f.account("instance")
+	holds(false, "the caller's account with its member, and the instance's")
+
+	// One account on each side of the allowed ones, and one between them.
+	for _, other := range []string{"acct-a", "acct-n", "zz-acct"} {
+		f.account(other)
+		holds(true, "the account row of "+other)
+		f.must(f.db.Exec("DELETE FROM accounts WHERE id = ?", other).Error)
+		holds(false, "after "+other+"'s account row is removed")
+		f.must(f.db.Exec("INSERT INTO account_members (account_id, agent_id, role_id, created_at) VALUES (?, 'x', 'owner', ?)",
+			other, time.Now()).Error)
+		holds(true, "a member of "+other+", with no account row")
+		f.must(f.db.Exec("DELETE FROM account_members WHERE account_id = ?", other).Error)
+		holds(false, "after "+other+"'s member is removed")
+	}
+
+	// The gap of the review: the other account's last record is deleted the
+	// way ResourceRepository.Delete deletes it. The records say nothing; the
+	// account still exists.
+	f.account("acct-d")
+	f.person("dana", "acct-d")
+	f.recipe("urn:recipe:d1", "acct-d", "dana")
+	repo := &ResourceRepository{db: f.db, projMgr: f.pm, logger: &testLogger{}}
+	f.must(repo.Delete(ctx, "urn:recipe:d1"))
+	recordsHold, err := reader.HoldsRecordsOfOtherAccounts(ctx, mine)
+	f.must(err)
+	if recordsHold {
+		t.Fatal("a deleted record of acct-d is still seen; the test no longer shows the gap of the review")
+	}
+	holds(true, "acct-d after its last record is deleted")
+}
+
+// HoldsOtherAccounts answers for a store with neither the accounts nor the
+// members table: it holds no account, and the probe is not an error.
+func TestAccountFenceReader_HoldsOtherAccountsWithNoAccountTables(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), gormConfig())
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	got, err := ProvideAccountFenceReader(db).(*AccountFenceReader).HoldsOtherAccounts(context.Background(), []string{"acct-m"})
+	if err != nil || got {
+		t.Fatalf("with no account tables: got (%v, %v), want false and no error", got, err)
+	}
+}

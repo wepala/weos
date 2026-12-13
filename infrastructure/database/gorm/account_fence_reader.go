@@ -37,6 +37,10 @@ type AccountFenceReader struct {
 	// lists the accounts on every write that names none, and a table that
 	// exists does not go away, so the probe is made only until it succeeds.
 	membersTable atomic.Bool
+	// accountsTable is set once the accounts table has been seen, on the
+	// same terms: HoldsOtherAccounts is asked on every guarded free-form
+	// graph query.
+	accountsTable atomic.Bool
 }
 
 // ProvideAccountFenceReader returns the fence's reader over db.
@@ -255,11 +259,14 @@ func (r *AccountFenceReader) AccountTables(
 // service asks it to learn whether one graph store holds facts of an account
 // other than its caller's (Copilot review 6319277737 on wepala/weos#598).
 //
-// A deleted record of another account counts: its facts leave the graph only
-// when the graph's projection has applied the delete. A deleted record that
-// names no account does not: it predates the account fence, an adoption never
-// gives it an account, and counting it would refuse an instance's own owner
-// forever.
+// A soft-deleted record of another account counts: its facts leave the graph
+// only when the graph's projection has applied the delete. A deleted record
+// that names no account does not: it predates the account fence, an adoption
+// never gives it an account, and counting it would refuse an instance's own
+// owner forever. ResourceRepository.Delete removes a row outright, though, so
+// once an account's last record is deleted this probe no longer sees it while
+// the graph may still hold its facts; HoldsOtherAccounts is the probe that
+// covers that gap (Copilot review 6319607464 on wepala/weos#598).
 //
 // Each probe is a range on the indexed account column with LIMIT 1, so the
 // answer costs a few index seeks, not a scan: the ranges are the gaps between
@@ -293,4 +300,56 @@ func (r *AccountFenceReader) HoldsRecordsOfOtherAccounts(ctx context.Context, ac
 		lower = a
 	}
 	return probe("account_id > ?", lower)
+}
+
+// HoldsOtherAccounts reports whether an account outside accounts exists: a row
+// in the accounts table, or an account a member belongs to. The graph service
+// asks it beside HoldsRecordsOfOtherAccounts (Copilot review 6319607464 on
+// wepala/weos#598): ResourceRepository.Delete removes an account's last record
+// at once while the graph's projection removes its facts later, so the records
+// alone cannot say that one graph store holds no other account's facts. An
+// account's row outlives its graph facts — an account erasure drops the
+// account's graph before it removes the account row — so while another account
+// exists, the store may hold its facts.
+//
+// A table that does not exist holds no account. Each probe is a range on the
+// table's primary key with LIMIT 1, as in HoldsRecordsOfOtherAccounts.
+func (r *AccountFenceReader) HoldsOtherAccounts(ctx context.Context, accounts []string) (bool, error) {
+	allowed := make([]string, 0, len(accounts))
+	for _, a := range accounts {
+		if a != "" && !slices.Contains(allowed, a) {
+			allowed = append(allowed, a)
+		}
+	}
+	sort.Strings(allowed)
+	for _, t := range []struct {
+		table, column string
+		seen          *atomic.Bool
+	}{{"accounts", "id", &r.accountsTable}, {"account_members", "account_id", &r.membersTable}} {
+		if !t.seen.Load() {
+			if !r.db.Migrator().HasTable(t.table) {
+				continue
+			}
+			t.seen.Store(true)
+		}
+		probe := func(where string, args ...any) (bool, error) {
+			var ids []string
+			if err := r.db.WithContext(ctx).Table(t.table).Where(where, args...).
+				Limit(1).Pluck(t.column, &ids).Error; err != nil {
+				return false, fmt.Errorf("probe %s for other accounts: %w", t.table, err)
+			}
+			return len(ids) > 0, nil
+		}
+		lower := ""
+		for _, a := range allowed {
+			if hit, err := probe(t.column+" > ? AND "+t.column+" < ?", lower, a); err != nil || hit {
+				return hit, err
+			}
+			lower = a
+		}
+		if hit, err := probe(t.column+" > ?", lower); err != nil || hit {
+			return hit, err
+		}
+	}
+	return false, nil
 }

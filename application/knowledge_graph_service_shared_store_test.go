@@ -33,13 +33,27 @@ import (
 // guard would refuse every free-form query on an armed shared store.
 var _ otherAccountsProber = (*weosgorm.AccountFenceReader)(nil)
 
-// ownersReader is a fence reader that knows which accounts own records, and
-// answers HoldsRecordsOfOtherAccounts from them.
+// ownersReader is a fence reader that knows which accounts own records and
+// which accounts exist, and answers HoldsRecordsOfOtherAccounts and
+// HoldsOtherAccounts from them.
 type ownersReader struct {
 	fenceReader
-	owners []string
-	err    error
-	asked  [][]string
+	owners   []string
+	existing []string
+	err      error
+	asked    [][]string
+}
+
+func (r *ownersReader) HoldsOtherAccounts(_ context.Context, accounts []string) (bool, error) {
+	if r.err != nil {
+		return false, r.err
+	}
+	for _, a := range r.existing {
+		if !slices.Contains(accounts, a) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *ownersReader) HoldsRecordsOfOtherAccounts(_ context.Context, accounts []string) (bool, error) {
@@ -55,14 +69,26 @@ func (r *ownersReader) HoldsRecordsOfOtherAccounts(_ context.Context, accounts [
 	return false, nil
 }
 
-// twoAccounts owns records in acct-mara, acct-dana and the instance.
+// twoAccounts holds the accounts acct-mara and acct-dana, which own records
+// beside the instance's.
 func twoAccounts() *ownersReader {
-	return &ownersReader{owners: []string{"acct-mara", "acct-dana", InstanceAccountID}}
+	return &ownersReader{
+		owners:   []string{"acct-mara", "acct-dana", InstanceAccountID},
+		existing: []string{"acct-mara", "acct-dana"},
+	}
 }
 
-// oneAccount owns records in acct-mara and the instance alone.
+// oneAccount holds the one account acct-mara, which owns records beside the
+// instance's.
 func oneAccount() *ownersReader {
-	return &ownersReader{owners: []string{"acct-mara", InstanceAccountID}}
+	return &ownersReader{owners: []string{"acct-mara", InstanceAccountID}, existing: []string{"acct-mara"}}
+}
+
+// danaRecordsDeleted holds acct-mara and acct-dana, but every record of
+// acct-dana is gone: ResourceRepository.Delete removes a row at once, and the
+// graph's projection removes its facts later.
+func danaRecordsDeleted() *ownersReader {
+	return &ownersReader{owners: []string{"acct-mara", InstanceAccountID}, existing: []string{"acct-mara", "acct-dana"}}
 }
 
 // sharedStoreKG is a graph service whose resource service reads through a
@@ -141,6 +167,31 @@ func TestKGService_FreeFormQueryRefusedWhenTheStoreHoldsAnotherAccount(t *testin
 	}
 }
 
+// TestKGService_FreeFormQueryRefusedWhileAnotherAccountExists pins Copilot
+// review 6319607464 on wepala/weos#598. ResourceRepository.Delete removes the
+// last record of another account at once, while the graph's projection
+// removes its facts later; in that gap no record names the other account, but
+// the store still holds its facts. An account that exists counts as one the
+// store may hold facts of — an account erasure drops its graph before it
+// removes the account row — so the query is refused while it exists.
+func TestKGService_FreeFormQueryRefusedWhileAnotherAccountExists(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{config.AccountModeSingle, config.AccountModeShared} {
+		for name, ctx := range guardedCallers() {
+			store := crossAccountStore()
+			svc := sharedStoreKG(mode, true, danaRecordsDeleted(), repositories.NewSingleKnowledgeGraphStores(store))
+			res, err := svc.Query(ctx, crossAccountQuery)
+			if !errors.Is(err, ErrKGQueryNotPermitted) {
+				t.Errorf("%s, %s: Query = %+v, %v; want ErrKGQueryNotPermitted", mode, name, res.Bindings, err)
+				continue
+			}
+			if len(store.queries) != 0 {
+				t.Errorf("%s, %s: the query reached the store %d times, want none", mode, name, len(store.queries))
+			}
+		}
+	}
+}
+
 // TestKGService_FreeFormQueryRefusedForAMemberOfAnotherAccount pins that the
 // exception below is for the caller's own account: a member of a new account
 // on an instance whose records are all another account's is refused too.
@@ -160,9 +211,9 @@ func TestKGService_FreeFormQueryRefusedForAMemberOfAnotherAccount(t *testing.T) 
 }
 
 // TestKGService_FreeFormQueryKeptWhenTheStoreHoldsOnlyTheCallersAccount pins
-// the exception: when no record names an account other than the caller's and
-// the instance's, the one store holds only facts the caller's account may
-// hold, and its owner keeps free-form queries.
+// the exception: when no other account exists and no record names an account
+// other than the caller's and the instance's, the one store holds only facts
+// the caller's account may hold, and its owner keeps free-form queries.
 func TestKGService_FreeFormQueryKeptWhenTheStoreHoldsOnlyTheCallersAccount(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{config.AccountModeSingle, config.AccountModeShared} {
