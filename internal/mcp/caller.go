@@ -132,10 +132,10 @@ const MsgNoAccountForConnection = "This connection names no account, so the twin
 	"which account to answer for. Connect again naming one: start the server with " +
 	"--account <account id> (or MCP_ACCOUNT), or connect as a person signed in to an account."
 
-// MsgNoSignInForConnection refuses a tool call that arrived over HTTP with
-// nobody signed in, on an instance that fences by account. Over HTTP the
-// account is the signed-in person's, so the advice is to sign in, not the
-// stdio server's flags. Each call is bound to the request that carries it, so
+// MsgNoSignInForConnection refuses a tool call that arrived over HTTP, or in
+// the in-app assistant's session, with nobody signed in, on an instance that
+// fences by account. There the account is the signed-in person's, so the
+// advice is to sign in, not the stdio server's flags. Each call is bound to the request that carries it, so
 // the next call after signing in is answered; nothing has to reconnect.
 const MsgNoSignInForConnection = "This connection carries no signed-in person, so the twin cannot " +
 	"tell which account to answer for. Sign in to your account, then call again."
@@ -182,8 +182,17 @@ type AccountFenceState interface {
 // Armed, with single, a stdio caller with no identity is the stdio server on
 // an instance that holds no account yet — every account there is nobody's —
 // and it runs as before; a person who belongs to no account is refused, and
-// so is an HTTP call with nobody signed in. With shared, every caller that
+// so is any other caller with nobody signed in. With shared, every caller that
 // resolves no account is refused.
+//
+// Only the stdio server may run with no identity: its session is rooted in
+// application.WithLocalTransport, and it is a local process that already holds
+// the instance's database. An HTTP call and an in-app call (the assistant's
+// in-memory session, rooted in the chat request's context) with nobody signed
+// in are refused in either mode, told to sign in: passed, they would run as
+// the system and read every account the armed fence holds. A stdio session
+// with no account on a single-mode instance that holds two or more accounts
+// still passes; whether it should is follow-up wm-2pr5xq.
 func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 	return func(next gomcp.MethodHandler) gomcp.MethodHandler {
 		return func(ctx context.Context, method string, req gomcp.Request) (gomcp.Result, error) {
@@ -196,10 +205,12 @@ func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 			if identity := auth.AgentFromCtx(ctx); identity != nil {
 				return refusal(noAccountForPerson(identity)), nil
 			}
-			// Nobody signed in over HTTP is refused in either mode: the
-			// single-mode pass below is the stdio server's, and an HTTP call
-			// passed with no identity would run as the system.
-			if overHTTP(req) {
+			// Nobody signed in, on anything but the stdio server, is refused
+			// in either mode: the single-mode pass below is the stdio
+			// server's, and an HTTP or in-app call passed with no identity
+			// would run as the system. An HTTP call never carries the local
+			// marker, so it is refused here too.
+			if !application.IsLocalTransport(ctx) {
 				return refusal(MsgNoSignInForConnection), nil
 			}
 			if fence.Mode() == config.AccountModeSingle {
@@ -221,14 +232,6 @@ func noAccountForPerson(identity *auth.Identity) string {
 		}
 	}
 	return MsgNoAccountForPerson
-}
-
-// overHTTP reports whether a call arrived on an HTTP request: HandlerForServer
-// marks every such request with callerHeader. Stdio and the in-app
-// assistant's in-memory sessions carry no header.
-func overHTTP(req gomcp.Request) bool {
-	extra := req.GetExtra()
-	return extra != nil && extra.Header != nil && extra.Header.Get(callerHeader) != ""
 }
 
 // refusal is a tool result the model reads as a refusal, the shape the

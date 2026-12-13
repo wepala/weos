@@ -340,9 +340,18 @@ func person(agent, account string) context.Context {
 		&auth.Identity{AgentID: agent, AccountIDs: []string{account}, ActiveAccountID: account})
 }
 
+// stdioSession is the context the stdio server roots its session in: marked
+// as the local transport, with no identity and no account.
+func stdioSession() context.Context {
+	return application.WithLocalTransport(context.Background())
+}
+
 func TestAccountGuard(t *testing.T) {
-	stdio := context.Background()
-	stdioForAccount := application.SystemForAccount(context.Background(), "acct-mara", "")
+	stdio := stdioSession()
+	stdioForAccount := application.SystemForAccount(stdioSession(), "acct-mara", "")
+	// An in-app call (the assistant's in-memory session) with nobody signed
+	// in: no identity, no HTTP header, and not the local transport.
+	inAppNobody := context.Background()
 	cases := []struct {
 		name, mode string
 		ctx        context.Context
@@ -357,6 +366,14 @@ func TestAccountGuard(t *testing.T) {
 		{"single, a connection on an instance with no account yet", config.AccountModeSingle, stdio, ""},
 		{"single, a person in no account", config.AccountModeSingle, person("dana", ""), MsgNoAccountForPerson},
 		{"single, the sole account", config.AccountModeSingle, stdioForAccount, ""},
+		// The single-mode pass is the stdio server's alone. An in-app call
+		// with nobody signed in — reachable through SoftAuth with an unknown
+		// X-Dev-Agent — would otherwise run as the system and read every
+		// account the armed fence holds.
+		{"single, an in-app call with nobody signed in", config.AccountModeSingle, inAppNobody,
+			MsgNoSignInForConnection},
+		{"shared, an in-app call with nobody signed in", config.AccountModeShared, inAppNobody,
+			MsgNoSignInForConnection},
 	}
 	for _, c := range cases {
 		if got := guarded(t, c.mode, c.ctx); got != c.refusal {
@@ -388,7 +405,8 @@ func TestAccountGuard_TheAdviceFitsTheCaller(t *testing.T) {
 	cases := []struct {
 		name, got, want string
 	}{
-		{"stdio, no account", guarded(t, shared, context.Background()), MsgNoAccountForConnection},
+		{"stdio, no account", guarded(t, shared, stdioSession()), MsgNoAccountForConnection},
+		{"in-app, nobody signed in", guarded(t, shared, context.Background()), MsgNoSignInForConnection},
 		{"HTTP, nobody signed in", guardedOverHTTP(t, shared, context.Background()), MsgNoSignInForConnection},
 		{"HTTP, a person in no account", guardedOverHTTP(t, shared, person("dana", "")), MsgNoAccountForPerson},
 		{"HTTP, a person in two accounts working in neither",
@@ -447,6 +465,59 @@ func TestRefusals_GiveAdviceAPersonCanFollowToday(t *testing.T) {
 	if !strings.Contains(strings.ToLower(MsgChooseAccountForPerson), "sign in again") {
 		t.Errorf("the refusal of a member working in no account does not say to sign in again: %q",
 			MsgChooseAccountForPerson)
+	}
+}
+
+// The in-app assistant's session runs on the server HTTP callers use, over an
+// in-memory transport rooted in the chat request's context (NewAgentToolset).
+// Built that way with the guard armed in single mode, a turn with nobody
+// signed in is refused before the tool runs, a signed-in member is answered as
+// herself, and only a session rooted in the local transport — the stdio
+// server's — runs with no identity.
+func TestAccountGuard_AnInAppCallIsJudgedAsItsCaller(t *testing.T) {
+	server := whoamiServer()
+	server.AddReceivingMiddleware(AccountGuard(armed(config.AccountModeSingle)))
+	inMemory := func(ctx context.Context) *gomcp.ClientSession {
+		t.Helper()
+		ctx, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		clientTransport, serverTransport := gomcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			t.Fatalf("connect the server: %v", err)
+		}
+		session, err := gomcp.NewClient(&gomcp.Implementation{Name: "test", Version: "0"}, nil).
+			Connect(ctx, clientTransport, nil)
+		if err != nil {
+			t.Fatalf("connect the client: %v", err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		return session
+	}
+
+	if got, res := whoami(t, inMemory(context.Background())); !res.IsError ||
+		resultText(res) != MsgNoSignInForConnection {
+		t.Errorf("an in-app call with nobody signed in was answered as %+v, %q", got, resultText(res))
+	}
+	if got, res := whoami(t, inMemory(person("mara", "acct-mara"))); res.IsError ||
+		got != (whoamiOut{"mara", "acct-mara"}) {
+		t.Errorf("a signed-in member's in-app call: %+v, %q", got, resultText(res))
+	}
+	if got, res := whoami(t, inMemory(stdioSession())); res.IsError || got != (whoamiOut{}) {
+		t.Errorf("a stdio session with no account: %+v, %q", got, resultText(res))
+	}
+}
+
+// Armed, in single mode, the guard passes a stdio session that names no
+// account, whatever the number of accounts the instance holds. On an
+// instance with no account yet that is the stdio exception. On one that holds
+// two or more, the session's tools read with no account scope; whether that
+// call should be refused instead is not settled by the design record, and an
+// owner ruling forbids stopping an instance that holds several old accounts,
+// so it is follow-up wm-2pr5xq. This test pins today's answer so the change,
+// when it comes, is a decision and not an accident.
+func TestAccountGuard_AStdioSessionWithNoAccountIsPassedInSingleMode(t *testing.T) {
+	if got := guarded(t, config.AccountModeSingle, stdioSession()); got != "" {
+		t.Errorf("a stdio session with no account was refused in single mode: %q", got)
 	}
 }
 
