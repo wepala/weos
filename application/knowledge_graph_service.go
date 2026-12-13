@@ -278,6 +278,9 @@ func (s *knowledgeGraphService) Query(
 	if sparql == "" {
 		return repositories.KGQueryResult{}, fmt.Errorf("sparql query is required")
 	}
+	if err := s.guardSharedStore(ctx); err != nil {
+		return repositories.KGQueryResult{}, err
+	}
 	if err := s.guardScopedQuery(ctx, sparql); err != nil {
 		return repositories.KGQueryResult{}, err
 	}
@@ -355,6 +358,84 @@ func (s *knowledgeGraphService) guardedCaller(ctx context.Context) bool {
 		return false
 	}
 	return readFenceArmedOf(s.resource)
+}
+
+// kgSharedStoreRefusal is the reason a guarded caller's free-form query is
+// refused on a graph store that holds more than one account's facts, with
+// what the caller can do instead.
+const kgSharedStoreRefusal = "this instance keeps more than one account's facts in one graph " +
+	"store, so a free-form SPARQL query could read another account's facts through a " +
+	"variable it does not return. Use the structured knowledge-graph tools instead: " +
+	"kg_search_entities to find an entity by name, kg_expand_entity to read its facts, " +
+	"kg_find_path to connect two entities, and kg_describe_class to see what a class holds"
+
+// builtGraphQueryKey marks a query the application built itself, in a shape
+// whose every row carries the gated resource IRI the row filter checks
+// (memory recall's ?fact, the supersession check's ?f).
+type builtGraphQueryKey struct{}
+
+// withBuiltGraphQuery marks ctx for a query the application built itself, so
+// guardSharedStore leaves it to the row filter. The key is unexported: a
+// query that arrives from outside the package (kg_sparql_query) cannot carry
+// it.
+func withBuiltGraphQuery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, builtGraphQueryKey{}, true)
+}
+
+func builtGraphQuery(ctx context.Context) bool {
+	v, _ := ctx.Value(builtGraphQueryKey{}).(bool)
+	return v
+}
+
+// recordsHeldOnlyByOf asks rsvc whether every record belongs to account or to
+// the instance. Only the application's resource service can say; any other
+// ResourceService answers false, the answer that refuses.
+func recordsHeldOnlyByOf(ctx context.Context, rsvc ResourceService, account string) (bool, error) {
+	p, ok := rsvc.(interface {
+		recordsHeldOnlyBy(ctx context.Context, account string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return p.recordsHeldOnlyBy(ctx, account)
+}
+
+// guardSharedStore refuses a guarded caller's free-form query when the fence
+// is armed, one graph store holds every account's facts, and some record
+// belongs to an account other than the caller's and the instance's (Copilot
+// review 6319277737 on wepala/weos#598). The row filter cannot make such a
+// query safe: a variable the query does not return can join the caller's own
+// resource to any account's facts, and the row then carries only IRIs the
+// caller may read.
+//
+// When every record is the caller's account's or the instance's, the store
+// holds no other account's facts and the query runs, guarded as before — the
+// common single-store instance is one person's own. A probe that fails, or a
+// fence that cannot say, refuses. Unarmed (ACCOUNT_MODE=off included), in
+// per-account store mode (the store is the fence), for the system, and for a
+// query the application built itself (withBuiltGraphQuery) nothing changes.
+func (s *knowledgeGraphService) guardSharedStore(ctx context.Context) error {
+	if builtGraphQuery(ctx) || !s.guardedCaller(ctx) {
+		return nil
+	}
+	if s.stores == nil || s.stores.PerAccount() || !readFenceArmedOf(s.resource) {
+		return nil
+	}
+	account := ""
+	if scope := ScopeFromContext(ctx); scope != nil {
+		account = scope.AccountID
+	}
+	only, err := recordsHeldOnlyByOf(ctx, s.resource, account)
+	if err != nil {
+		// The detail may name the database; it stays in the log.
+		s.logger.Error(ctx, "kg query guard: could not read which accounts own records", "error", err)
+		return fmt.Errorf("%w: the knowledge graph could not tell whether it holds another "+
+			"account's facts; use the structured knowledge-graph tools, or try again", ErrKGQueryNotPermitted)
+	}
+	if !only {
+		return fmt.Errorf("%w: %s", ErrKGQueryNotPermitted, kgSharedStoreRefusal)
+	}
+	return nil
 }
 
 // guardScopedQuery rejects free-form SPARQL shapes that would leak forbidden

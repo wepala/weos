@@ -17,6 +17,7 @@ package gorm
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -246,4 +247,50 @@ func (r *AccountFenceReader) AccountTables(
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+// HoldsRecordsOfOtherAccounts reports whether any record names an account
+// outside accounts: an owned record of another account, live or deleted, or a
+// live record that names no account (whose account cannot be told). The graph
+// service asks it to learn whether one graph store holds facts of an account
+// other than its caller's (Copilot review 6319277737 on wepala/weos#598).
+//
+// A deleted record of another account counts: its facts leave the graph only
+// when the graph's projection has applied the delete. A deleted record that
+// names no account does not: it predates the account fence, an adoption never
+// gives it an account, and counting it would refuse an instance's own owner
+// forever.
+//
+// Each probe is a range on the indexed account column with LIMIT 1, so the
+// answer costs a few index seeks, not a scan: the ranges are the gaps between
+// the sorted accounts. A collation that orders two accounts differently from
+// Go's sort can only make a gap cover an allowed account, which answers true,
+// the safe direction.
+func (r *AccountFenceReader) HoldsRecordsOfOtherAccounts(ctx context.Context, accounts []string) (bool, error) {
+	probe := func(where string, args ...any) (bool, error) {
+		var ids []string
+		if err := r.db.WithContext(ctx).Model(&models.Resource{}).Where(where, args...).
+			Limit(1).Pluck("id", &ids).Error; err != nil {
+			return false, fmt.Errorf("probe for the records of other accounts: %w", err)
+		}
+		return len(ids) > 0, nil
+	}
+	if hit, err := probe(ownerlessResource); err != nil || hit {
+		return hit, err
+	}
+	allowed := make([]string, 0, len(accounts))
+	for _, a := range accounts {
+		if a != "" && !slices.Contains(allowed, a) {
+			allowed = append(allowed, a)
+		}
+	}
+	sort.Strings(allowed)
+	lower := ""
+	for _, a := range allowed {
+		if hit, err := probe("account_id > ? AND account_id < ?", lower, a); err != nil || hit {
+			return hit, err
+		}
+		lower = a
+	}
+	return probe("account_id > ?", lower)
 }

@@ -483,6 +483,14 @@ func (s *resourceService) readFenceArmed() bool {
 	return s.fence.Armed()
 }
 
+// recordsHeldOnlyBy reports whether every record belongs to account or to the
+// instance (AccountFence.recordsHeldOnlyBy). The graph service asks it
+// (recordsHeldOnlyByOf) before it runs a guarded caller's free-form query on a
+// graph store every account shares.
+func (s *resourceService) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {
+	return s.fence.recordsHeldOnlyBy(ctx, account)
+}
+
 // partitionGatedResourceURNs separates ids into (gated, passthrough) using
 // isGatedResourceURN. Gated ids are `urn:<typeSlug>:<ksuid>` resources AND
 // the `urn:person:*` / `urn:org:*` forms (they carry FOAF/vCard PII). Only

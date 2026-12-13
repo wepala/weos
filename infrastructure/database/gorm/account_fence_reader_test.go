@@ -223,3 +223,50 @@ func checkOwnerlessCountsTheAdoptedTables(t *testing.T, f *purgeFixture) {
 		t.Fatalf("the resources with no account listed = %+v, want urn:recipe:gap with its record's owner acct-harbor", found)
 	}
 }
+
+// Copilot review 6319277737 on wepala/weos#598: the graph service asks
+// whether any record names an account other than its caller's and the
+// instance's before it runs a free-form query on a graph store every account
+// shares. A deleted record of another account counts, since its facts leave
+// the graph only once the projection applies the delete; a live record with
+// no account counts, since its account cannot be told; a deleted record with
+// no account does not, since no adoption ever gives it one.
+func TestAccountFenceReader_HoldsRecordsOfOtherAccounts(t *testing.T) {
+	f := newPurgeFixture(t)
+	ctx := context.Background()
+	reader := ProvideAccountFenceReader(f.db).(*AccountFenceReader)
+	mine := []string{"acct-m", "instance"}
+	holds := func(want bool, why string) {
+		t.Helper()
+		got, err := reader.HoldsRecordsOfOtherAccounts(ctx, mine)
+		f.must(err)
+		if got != want {
+			t.Errorf("%s: HoldsRecordsOfOtherAccounts = %v, want %v", why, got, want)
+		}
+	}
+	now := time.Now()
+	gone := now
+	create := func(r models.Resource) {
+		t.Helper()
+		r.TypeSlug, r.Data, r.Status, r.CreatedAt = "recipe", "{}", "active", now
+		f.must(f.db.Create(&r).Error)
+	}
+
+	holds(false, "an empty instance")
+	create(models.Resource{ID: "urn:recipe:m1", AccountID: "acct-m"})
+	create(models.Resource{ID: "urn:recipe:i1", AccountID: "instance"})
+	create(models.Resource{ID: "urn:recipe:old", DeletedAt: &gone})
+	holds(false, "the caller's, the instance's and a deleted record with no account")
+
+	// One account on each side of the allowed ones, and one between them.
+	for _, other := range []string{"acct-a", "acct-n", "zz-acct"} {
+		id := "urn:recipe:" + other
+		create(models.Resource{ID: id, AccountID: other, DeletedAt: &gone})
+		holds(true, "a deleted record of "+other)
+		f.must(f.db.Delete(&models.Resource{}, "id = ?", id).Error)
+		holds(false, "after "+other+"'s record is purged")
+	}
+
+	create(models.Resource{ID: "urn:recipe:none"})
+	holds(true, "a live record with no account")
+}

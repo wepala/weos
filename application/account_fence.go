@@ -621,6 +621,33 @@ func (f *AccountFence) SoleAccount(ctx context.Context) (string, int, error) {
 	return "", len(accounts), nil
 }
 
+// otherAccountsProber is a fence reader that can say whether any record names
+// an account outside a given set (the gorm reader's
+// HoldsRecordsOfOtherAccounts). It is a separate interface so the exported
+// AccountFenceReader keeps its method set.
+type otherAccountsProber interface {
+	HoldsRecordsOfOtherAccounts(ctx context.Context, accounts []string) (bool, error)
+}
+
+// recordsHeldOnlyBy reports whether every record the instance holds belongs to
+// account or to the instance itself, so that one graph store holds no fact of
+// any other account. It answers false, never a guess, when account is empty or
+// the reader cannot say.
+func (f *AccountFence) recordsHeldOnlyBy(ctx context.Context, account string) (bool, error) {
+	if f == nil || account == "" {
+		return false, nil
+	}
+	p, ok := f.reader.(otherAccountsProber)
+	if !ok {
+		return false, nil
+	}
+	other, err := p.HoldsRecordsOfOtherAccounts(ctx, []string{account, InstanceAccountID})
+	if err != nil {
+		return false, err
+	}
+	return !other, nil
+}
+
 // SessionAccount resolves, once, the account a session with no signed-in
 // person writes for — the stdio server, a CLI command. named is the account
 // the operator gave; it must be one that has members, and ACCOUNT_MODE must

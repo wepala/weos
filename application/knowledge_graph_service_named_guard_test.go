@@ -24,14 +24,17 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 )
 
-// namedGuardKG is a graph service over ONE store holding every account's
-// triples, whose resource service reads through a fence that is armed when
-// armed is set. The resource repository answers only urn:task:mara-1 as
-// readable, as an armed fence does for work named for acct-mara.
+// namedGuardKG is a graph service over ONE store, whose resource service
+// reads through a fence that is armed when armed is set. The resource
+// repository answers only urn:task:mara-1 as readable, as an armed fence does
+// for work named for acct-mara. Every record is acct-mara's or the
+// instance's, so a free-form query reaches the guards below rather than the
+// refusal of a store holding another account
+// (knowledge_graph_service_shared_store_test.go).
 func namedGuardKG(
 	mode string, armed bool, stores repositories.KnowledgeGraphStores,
 ) KnowledgeGraphService {
-	fence := NewAccountFence(mode, nil, &errorLog{}, nil)
+	fence := NewAccountFence(mode, oneAccount(), &errorLog{}, nil)
 	fence.armed.Store(armed)
 	rsvc := &resourceService{
 		repo:   &accessibleIDsRepo{allowed: []string{"urn:task:mara-1"}},
@@ -41,9 +44,9 @@ func namedGuardKG(
 	return &knowledgeGraphService{stores: stores, resource: rsvc, logger: noopLogger{}}
 }
 
-// namedGuardStore answers every query with one literal-only row (another
-// account's email, with no IRI the filter could remove), one row naming the
-// account's own task, and true for an ASK.
+// namedGuardStore answers every query with one literal-only row (an email,
+// with no IRI the filter could remove), one row naming the account's own
+// task, and true for an ASK.
 func namedGuardStore() *queryRecordingStore {
 	yes := true
 	return &queryRecordingStore{active: true, response: repositories.KGQueryResult{
