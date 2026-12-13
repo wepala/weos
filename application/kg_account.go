@@ -43,3 +43,11 @@ func isLocalTransport(ctx context.Context) bool {
 	v, _ := ctx.Value(localTransportKey{}).(bool)
 	return v
 }
+
+// IsLocalTransport reports whether ctx was marked by WithLocalTransport: the
+// call came from the stdio MCP server, a local process trusted to run with no
+// identity. Neither an HTTP request nor the in-app assistant's in-memory
+// session carries the marker.
+func IsLocalTransport(ctx context.Context) bool {
+	return isLocalTransport(ctx)
+}

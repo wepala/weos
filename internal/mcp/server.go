@@ -336,6 +336,10 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		Logger:              slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		Gates:               gates,
 	})
+	// A tool call that resolves no account is refused before any tool runs,
+	// on an instance that fences by account (caller.go). Added after the
+	// configurers, so it runs before theirs.
+	server.AddReceivingMiddleware(AccountGuard(accountFence))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	apimw "github.com/wepala/weos/v3/api/middleware"
@@ -93,6 +94,48 @@ func respondNoAccount(c echo.Context) error {
 func respondNoActiveAccount(c echo.Context) error {
 	return respondErrorCode(c, http.StatusConflict,
 		"Choose or create an account to work in, then try again.", "account_required")
+}
+
+// isAccountFilterRefusal reports whether a listing was refused because its
+// filter names an account other than the one the caller works in
+// (entities.ErrNotAccountMember, entities.ErrAccountNotWorkedIn).
+func isAccountFilterRefusal(err error) bool {
+	return errors.Is(err, entities.ErrNotAccountMember) || errors.Is(err, entities.ErrAccountNotWorkedIn)
+}
+
+// accountFilterRefusalEnvelope is the error envelope of a listing refused
+// for the account it names, with that account and the account the caller
+// works in as fields a client can act on.
+type accountFilterRefusalEnvelope struct {
+	ErrorEnvelope
+	AccountID        string `json:"account_id,omitempty"`
+	WorkingAccountID string `json:"working_account_id,omitempty"`
+}
+
+// respondAccountFilterRefusal answers such a listing with a 403 whose code
+// says which: the caller is no member of the account it named, or works in
+// another. The sentence is the service's, which names both accounts; an
+// *entities.AccountFilterRefusal also puts them on the envelope as
+// account_id (the account named) and working_account_id.
+func respondAccountFilterRefusal(c echo.Context, err error) error {
+	code := "account_not_worked_in"
+	if errors.Is(err, entities.ErrNotAccountMember) {
+		code = "account_not_member"
+	}
+	body := accountFilterRefusalEnvelope{ErrorEnvelope: ErrorEnvelope{
+		Error: err.Error(), Code: code, Messages: entities.GetMessages(c.Request().Context()),
+	}}
+	var refusal *entities.AccountFilterRefusal
+	if errors.As(err, &refusal) {
+		body.AccountID, body.WorkingAccountID = refusal.Named, refusal.WorkingIn
+	}
+	return c.JSON(http.StatusForbidden, body)
+}
+
+// respondInternalError answers a failure whose detail is for the log, not
+// the caller, with the generic 500. The caller that returned it logged it.
+func respondInternalError(c echo.Context) error {
+	return respondError(c, http.StatusInternalServerError, "internal server error")
 }
 
 // respondForbidden is a shorthand for 403 Forbidden responses.

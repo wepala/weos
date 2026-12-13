@@ -12,6 +12,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/identity"
 	"github.com/wepala/weos/v3/pkg/jsonld"
+	"github.com/wepala/weos/v3/pkg/utils"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
@@ -672,6 +673,9 @@ func (s *resourceService) ListFlatWithFilters(
 	ctx context.Context, typeSlug string, filters []repositories.FilterCondition,
 	cursor string, limit int, sort repositories.SortOptions,
 ) (repositories.PaginatedResponse[map[string]any], error) {
+	if err := s.checkAccountFilter(ctx, filters); err != nil {
+		return repositories.PaginatedResponse[map[string]any]{}, err
+	}
 	scope := s.buildVisibilityScope(ctx)
 	return s.repo.FindAllByTypeFlatWithFilters(ctx, typeSlug, filters, cursor, limit, sort, scope)
 }
@@ -680,8 +684,108 @@ func (s *resourceService) ListWithFilters(
 	ctx context.Context, typeSlug string, filters []repositories.FilterCondition,
 	cursor string, limit int, sort repositories.SortOptions,
 ) (repositories.PaginatedResponse[*entities.Resource], error) {
+	if err := s.checkAccountFilter(ctx, filters); err != nil {
+		return repositories.PaginatedResponse[*entities.Resource]{}, err
+	}
 	scope := s.buildVisibilityScope(ctx)
 	return s.repo.FindAllByTypeWithFilters(ctx, typeSlug, filters, cursor, limit, sort, scope)
+}
+
+// checkAccountFilter refuses a listing that names, by an "eq" or "in"
+// condition on the account column (namedAccounts), an account other than the one its caller answers for, once the
+// read fence is armed. The armed fence reads the caller's account alone, so
+// without the refusal such a listing answers with nothing and does not say
+// why: a caller who is not a member of the named account is told so
+// (entities.ErrNotAccountMember), and a member who works in another account
+// is told that (entities.ErrAccountNotWorkedIn). The system — a caller that
+// names no account — and a condition naming the instance's own account pass.
+//
+// Unarmed — ACCOUNT_MODE=off, or an instance whose old history is not adopted
+// yet — nothing is refused: the repository then reads by the per-member rule,
+// which has no account predicate, and answers a named account with the
+// caller's own records in it, as it always did. Armed is read per listing.
+func (s *resourceService) checkAccountFilter(ctx context.Context, filters []repositories.FilterCondition) error {
+	if !s.fence.Armed() {
+		return nil
+	}
+	scope := ScopeFromContext(ctx)
+	if scope == nil || scope.AccountID == "" {
+		return nil
+	}
+	for _, named := range namedAccounts(filters) {
+		if named == scope.AccountID || named == InstanceAccountID {
+			continue
+		}
+		return s.refuseNamedAccount(ctx, scope.AccountID, named)
+	}
+	return nil
+}
+
+// namedAccounts is every account id a listing's conditions name: an "eq" or
+// "in" condition on the account column, however the field is spelled — the
+// repository maps a field through utils.CamelToSnake, so accountId and
+// account_id are the same column. An "in" value is a comma-separated list,
+// and names each account in it. The repository applies no "in" operator and
+// drops such a condition, so without the refusal the caller would get her own
+// account's records under a filter that named another (finding wm-5ls9n3).
+func namedAccounts(filters []repositories.FilterCondition) []string {
+	var named []string
+	for _, f := range filters {
+		if f.DocumentProperty || utils.CamelToSnake(f.Field) != "account_id" {
+			continue
+		}
+		switch f.Operator {
+		case "eq":
+			if f.Value != "" {
+				named = append(named, f.Value)
+			}
+		case "in":
+			for _, v := range strings.Split(f.Value, ",") {
+				if v = strings.TrimSpace(v); v != "" {
+					named = append(named, v)
+				}
+			}
+		}
+	}
+	return named
+}
+
+// refuseNamedAccount is the refusal of a listing that names account named
+// while its caller answers for account working: the caller is not a member of
+// it, or is a member who works in another. It is an
+// *entities.AccountFilterRefusal, which carries both accounts. A membership
+// that cannot be read is logged, and the caller gets
+// entities.ErrAccountFilterUnchecked, which names neither the agent nor the
+// driver's error.
+func (s *resourceService) refuseNamedAccount(ctx context.Context, working, named string) error {
+	refusal := &entities.AccountFilterRefusal{Kind: entities.ErrAccountNotWorkedIn, Named: named, WorkingIn: working}
+	identity := auth.AgentFromCtx(ctx)
+	if identity == nil {
+		refusal.Reason = fmt.Sprintf("this connection answers for account %s, not %s", working, named)
+		return refusal
+	}
+	role := ""
+	if s.accountRepo != nil {
+		var err error
+		if role, err = s.accountRepo.FindMemberRole(ctx, named, identity.AgentID); err != nil {
+			if s.logger != nil {
+				s.logger.Error(ctx, "a listing names an account whose membership could not be read",
+					"agentID", identity.AgentID, "account", named, "error", err)
+			}
+			return entities.ErrAccountFilterUnchecked
+		}
+	}
+	if role == "" {
+		refusal.Kind = entities.ErrNotAccountMember
+		refusal.Reason = fmt.Sprintf("you are not a member of account %s, so its records are not yours to read", named)
+		return refusal
+	}
+	// No signed-in route changes the account a person works in (bead
+	// wm-5dkrq3), so the refusal does not tell her to work in the named one;
+	// it says what she can do (finding wm-qhlyz3).
+	refusal.Reason = fmt.Sprintf("you are working in account %s, not %s; a listing reads only the account "+
+		"you are working in, so leave the account out to read %s's records", working, named, working)
+	return refusal
 }
 
 // ListByIDs reads the named resources through the repository's
