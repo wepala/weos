@@ -139,11 +139,27 @@ func TestHandlerForServer_EachCallIsAnsweredAsTheRequestThatCarriedIt(t *testing
 	if got, _ := whoami(t, session); got != (whoamiOut{"mara", "acct-dana"}) {
 		t.Errorf("after the switch the call was answered as %+v", got)
 	}
-	// A request carrying the session id with nobody signed in is not
-	// answered as the person who opened the session.
+	// A request carrying the session id with nobody signed in is answered
+	// neither as the person who opened the session nor as nobody: it is
+	// refused, naming signing in again (finding wm-hjw8yn).
 	who.set("", "")
-	if got, _ := whoami(t, session); got != (whoamiOut{}) {
-		t.Errorf("a call with nobody signed in was answered as %+v", got)
+	if got, res := whoami(t, session); !res.IsError || resultText(res) != msgSignInAgain {
+		t.Errorf("a call with nobody signed in on a signed-in session was answered as %+v, %q",
+			got, resultText(res))
+	}
+}
+
+// The refusal is for a session a person opened. Reachable wherever /api/mcp
+// runs SoftAuth — dev, and a password-only instance (serve's sessionStack is
+// OAuth or a trusted issuer) — where a request without X-Dev-Agent is
+// anonymous. A session opened with nobody signed in is answered as nobody, as
+// before: no identity is lost there.
+func TestHandlerForServer_ASessionOpenedByNobodyIsAnsweredAsNobody(t *testing.T) {
+	srv := httptest.NewServer(signIn(HandlerForServer(whoamiServer(), nil)))
+	t.Cleanup(srv.Close)
+	session := connect(t, srv.URL, &asWho{})
+	if got, res := whoami(t, session); res.IsError || got != (whoamiOut{}) {
+		t.Errorf("an anonymous session's call: %+v, %q", got, resultText(res))
 	}
 }
 

@@ -54,6 +54,13 @@ var requestCallers sync.Map
 const msgCallEnded = "The request that carried this call ended before the call ran, " +
 	"so the twin cannot tell who is asking. Call again."
 
+// msgSignInAgain refuses a tool call that arrived with nobody signed in on a
+// session a signed-in person opened. Answering it as nobody would run it with
+// no account — as the system, with ACCOUNT_MODE=off — and answering it as the
+// opener would let any request that holds the session id act as her.
+const msgSignInAgain = "This call carries no signed-in person, but its session was opened by one, " +
+	"so the twin will not answer it as nobody. Sign in again, then connect again."
+
 // withRequestCaller records the identity on r for the duration of next.
 func withRequestCaller(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +74,8 @@ func withRequestCaller(next http.Handler) http.Handler {
 
 // requestCaller runs a call that arrived over HTTP as the identity of the
 // request that carried it. A call with no HTTP request behind it — stdio, the
-// in-app assistant's in-memory session — is left as it is.
+// in-app assistant's in-memory session — is left as it is. A tool call with
+// nobody signed in on a session a person opened is refused (msgSignInAgain).
 func requestCaller(next gomcp.MethodHandler) gomcp.MethodHandler {
 	return func(ctx context.Context, method string, req gomcp.Request) (gomcp.Result, error) {
 		extra := req.GetExtra()
@@ -86,6 +94,15 @@ func requestCaller(next gomcp.MethodHandler) gomcp.MethodHandler {
 			return next(ctx, method, req)
 		}
 		identity, _ := caller.(*auth.Identity)
+		// ctx is the session's, so it holds the identity of whoever opened
+		// it. A request with nobody signed in on a person's session is
+		// reachable wherever /api/mcp runs SoftAuth — dev, and a
+		// password-only instance — where a request without X-Dev-Agent is
+		// anonymous; under OAuth or a trusted issuer every request is signed
+		// in or refused before it gets here.
+		if identity == nil && method == methodCallTool && auth.AgentFromCtx(ctx) != nil {
+			return refusal(msgSignInAgain), nil
+		}
 		return next(auth.ContextWithAgent(ctx, identity), method, req)
 	}
 }
