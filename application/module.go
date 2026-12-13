@@ -190,6 +190,7 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// The read half of the fence: the repository fences every scoped read
 		// by account once the fence is armed.
 		fx.Invoke(wireReadFence),
+		fx.Invoke(wireEventLogFence),
 		fx.Provide(ProvideResourceService),
 		fx.Provide(ProvideResourcePermissionService),
 		fx.Provide(ProvideKnowledgeGraphService),

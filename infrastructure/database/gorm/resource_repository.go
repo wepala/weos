@@ -242,6 +242,30 @@ func memberRuleApplies(fenced *repositories.VisibilityScope) bool {
 	return !fenced.AccountWide && !fenced.IsAdmin && fenced.AgentID != ""
 }
 
+// accountRecordIDs is the subquery of the ids of the records the caller on
+// ctx reads in her own account: the account fence without the instance's own
+// records, with the per-member rule of each record's type. It is what an
+// event-log read is fenced by (story wm-lj4hjr.4, decision 3): an event is the
+// caller's when its aggregate's record is in her account, so adopted history
+// counts and no payload is parsed. ok is false when the read is not fenced —
+// the fence is unarmed, or the caller is the system — and the event log then
+// reads as it always did. An agent acting in no account is refused.
+func (r *ResourceRepository) accountRecordIDs(ctx context.Context) (sub *gorm.DB, ok bool, err error) {
+	if !r.fenceArmed() {
+		return nil, false, nil
+	}
+	scope := r.readFence.ScopeFromContext(ctx)
+	if scope == nil {
+		return nil, false, nil
+	}
+	if err := noActiveAccount(scope); err != nil {
+		return nil, false, err
+	}
+	q := r.db.WithContext(ctx).Table("resources").Select("id")
+	q = r.scopeRead(ctx, q, scope, "", "")
+	return q.Where("account_id = ?", scope.AccountID), true, nil
+}
+
 // recordAgrees leaves out of a fenced read of the projection table table a
 // row whose nonempty account disagrees with its canonical record's (Copilot
 // review 6317066829). The fence reads the row's account, and a joined listing
@@ -1045,6 +1069,17 @@ func (r *ResourceRepository) FindAccessibleIDs(
 ) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	if fenced := r.fencedScope(ctx, scope); scope != nil && fenced != nil {
+		// Armed (story wm-lj4hjr.4): the graph filter reads inside the same
+		// account fence as every other read, with the per-member rule of each
+		// record's own type, so working memory and graph answers agree.
+		var rows []string
+		q := r.scopeRead(ctx, r.db.WithContext(ctx).Table("resources").Where("id IN ?", ids), scope, "", "")
+		if err := q.Pluck("id", &rows).Error; err != nil {
+			return nil, fmt.Errorf("filter accessible ids: %w", err)
+		}
+		return rows, nil
 	}
 	if scope == nil || scope.IsAdmin {
 		out := make([]string, len(ids))

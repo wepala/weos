@@ -444,6 +444,18 @@ func wireLexicalReadFence(index repositories.LexicalIndex, fence *AccountFence) 
 	}
 }
 
+// wireEventLogFence gives the event log the resource repository whose account
+// fence its reads apply (story wm-lj4hjr.4, decision 3): armed, episodic
+// recall answers only the events of the caller's own account's records.
+// Unarmed — ACCOUNT_MODE=off included — the log reads as it always did.
+func wireEventLogFence(events repositories.EventLogRepository, repo repositories.ResourceRepository) {
+	if e, ok := events.(interface {
+		SetResourceRepository(repositories.ResourceRepository)
+	}); ok {
+		e.SetResourceRepository(repo)
+	}
+}
+
 // wireReadFence gives the resource repository the fence its reads apply. A
 // repository that cannot take one (a test double) is left unfenced.
 func wireReadFence(repo repositories.ResourceRepository, fence *AccountFence) {
