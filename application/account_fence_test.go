@@ -406,3 +406,60 @@ func TestProvideAccountFence_RefusesAnAccountModeNobodyDefined(t *testing.T) {
 		t.Fatalf("the application started with ACCOUNT_MODE=shraed: err = %v", err)
 	}
 }
+
+// kvLog keeps each Info line with its fields.
+type kvLog struct {
+	levels
+	infos []map[string]any
+}
+
+func (l *kvLog) Info(_ context.Context, msg string, kv ...any) {
+	line := map[string]any{"msg": msg}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if k, ok := kv[i].(string); ok {
+			line[k] = kv[i+1]
+		}
+	}
+	l.infos = append(l.infos, line)
+}
+
+// Finding wm-d52vj7: ACCOUNT_VISIBILITY decides whether the members of one
+// account read each other's records, and its default (member) is the
+// narrower one. The start says which visibility is in effect, and whether it
+// was set or defaulted, whenever the mode is not off; off logs nothing.
+func TestProvideAccountFence_LogsTheReadVisibilityInEffect(t *testing.T) {
+	cases := []struct {
+		name, mode, set, want, source string
+	}{
+		{"defaulted", config.AccountModeShared, "", config.AccountVisibilityMember, "default"},
+		{"set", config.AccountModeSingle, config.AccountVisibilityAccount, config.AccountVisibilityAccount, "ACCOUNT_VISIBILITY"},
+		{"off", config.AccountModeOff, "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &kvLog{}
+			if _, err := ProvideAccountFence(AccountFenceParams{
+				Config: config.Config{AccountMode: tc.mode, AccountVisibility: tc.set},
+				Reader: &fenceReader{accounts: []string{"acct-a"}},
+				Logger: log,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var found map[string]any
+			for _, line := range log.infos {
+				if _, ok := line["accountVisibility"]; ok {
+					found = line
+				}
+			}
+			if tc.mode == config.AccountModeOff {
+				if found != nil {
+					t.Fatalf("off logged a read visibility: %v", found)
+				}
+				return
+			}
+			if found == nil || found["accountVisibility"] != tc.want || found["source"] != tc.source || found["mode"] != tc.mode {
+				t.Fatalf("the start logged %v, want accountVisibility=%s source=%s mode=%s", found, tc.want, tc.source, tc.mode)
+			}
+		})
+	}
+}

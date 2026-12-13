@@ -312,6 +312,18 @@ func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {
 	}
 	fence.SetReadVisibility(p.Config.EffectiveAccountVisibility(), declared)
 	fence.instanceAdmin = strings.TrimSpace(p.Config.InstanceAdminAccountID)
+	if fence.mode != config.AccountModeOff {
+		// Who inside one account reads whose records, once the fence arms.
+		// The default (member) is the narrower reading, so the start says
+		// which is in effect and whether it was chosen (finding wm-d52vj7).
+		source := "ACCOUNT_VISIBILITY"
+		if p.Config.AccountVisibility == "" {
+			source = "default"
+		}
+		p.Logger.Info(context.Background(), "account fence: read visibility inside an account",
+			"mode", fence.mode, "accountVisibility", fence.visibility, "source", source,
+			"typesWithOwnVisibility", len(declared))
+	}
 	if p.Lifecycle != nil && fence.mode != config.AccountModeOff && p.Reader != nil {
 		p.Lifecycle.Append(fx.Hook{OnStart: func(ctx context.Context) error {
 			left, err := fence.Refresh(ctx)
