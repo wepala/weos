@@ -82,9 +82,10 @@ type LeaseClaim struct {
 // JobLeaseRepository keeps the job lease table. Every method is safe to call
 // from several processes on one database: a claim is one conditional write.
 type JobLeaseRepository interface {
-	// Claim takes the lease when nobody holds it, its holder let it lapse, or
-	// its holder is the claimant, and no run finished inside the claim's
-	// window. It reports whether the claim was taken.
+	// Claim takes the lease when nobody holds it or its holder let it lapse,
+	// and no run succeeded inside the claim's window. It is not re-entrant:
+	// a holder that claims a lease it still holds is refused. It reports
+	// whether the claim was taken.
 	Claim(ctx context.Context, claim LeaseClaim) (bool, error)
 	// Renew extends a lease the holder still holds. It reports false when the
 	// holder no longer holds it.

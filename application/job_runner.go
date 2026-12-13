@@ -39,8 +39,9 @@ import (
 //
 //   - ForEachAccount lists the accounts that have members and runs the work
 //     once for each, under SystemForAccount, each under its own (job, account)
-//     lease. One account's failure is recorded on its lease, logged, and does
-//     not stop the next account's run.
+//     lease. One account's failure is recorded on its lease (a failure to
+//     claim the lease, only in JobRun.Failed), logged, and does not stop the
+//     next account's run.
 //   - Acquire takes one (job, key) lease for work that is not per account — a
 //     bank pull, keyed by its connection — waiting its turn while another
 //     process holds it.
@@ -63,6 +64,15 @@ var ErrLeaseLost = repositories.ErrLeaseLost
 // job renews it every third of the TTL.
 const DefaultJobLeaseTTL = 2 * time.Minute
 
+// minRenewInterval floors the renewal interval, so a TTL too small to divide
+// by three (JobOptions.TTL is not checked) cannot stop the ticker.
+const minRenewInterval = time.Millisecond
+
+// leaseFinishTimeout bounds the write that records a run's outcome, so a
+// database that stops answering cannot hang a run, or shutdown, behind it. A
+// variable so a test can shorten it.
+var leaseFinishTimeout = 30 * time.Second
+
 // JobOptions shape one run of a job.
 type JobOptions struct {
 	// Since, when set, skips an account (or key) whose run already succeeded
@@ -81,7 +91,9 @@ type JobRun struct {
 	Job string
 	// Ran lists the accounts whose work ran here and succeeded.
 	Ran []string
-	// Failed maps the accounts whose work ran here and failed to the error.
+	// Failed maps an account to its error: its work ran here and failed, or
+	// its lease could not be claimed for a reason other than a busy database
+	// (a claim error is only in the log and here, not on the lease).
 	Failed map[string]error
 	// Skipped lists the accounts whose lease another process held, or whose
 	// work of this window was already done.
@@ -145,6 +157,11 @@ func ProvideJobRunner(cfg config.Config, leases repositories.JobLeaseRepository,
 	ttl := cfg.JobLeaseTTL
 	if ttl <= 0 {
 		ttl = DefaultJobLeaseTTL
+	}
+	if cfg.JobLeaseTTLIgnored != "" && logger != nil {
+		logger.Warn(context.Background(), "JOB_LEASE_TTL ignored: it is not a Go duration of at least "+
+			config.MinJobLeaseTTL.String()+"; the default lease TTL is used",
+			"value", cfg.JobLeaseTTLIgnored, "default", DefaultJobLeaseTTL.String())
 	}
 	return NewJobRunner(leases, accounts, logger, processHolder(host), instance, ttl)
 }
@@ -413,7 +430,10 @@ func (r *JobRunner) claim(ctx context.Context, job, key, account string, opts Jo
 		once.Do(func() {
 			close(stop)
 			<-done
-			if ferr := r.leases.Finish(context.WithoutCancel(ctx), job, key, r.holder, runErr); ferr != nil && r.logger != nil {
+			fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), leaseFinishTimeout)
+			ferr := r.leases.Finish(fctx, job, key, r.holder, runErr)
+			fcancel()
+			if ferr != nil && r.logger != nil {
 				r.logger.Warn(ctx, "job lease: the run's outcome could not be recorded", "job", job, "key", key, "error", ferr)
 			}
 			cancel(context.Canceled)
@@ -428,7 +448,8 @@ func (r *JobRunner) claim(ctx context.Context, job, key, account string, opts Jo
 // it — it cancels the work with ErrLeaseLost and stops.
 func (r *JobRunner) renewUntilStopped(ctx context.Context, job, key string, ttl time.Duration,
 	stop <-chan struct{}, cancel context.CancelCauseFunc) {
-	t := time.NewTicker(ttl / 3)
+	every := max(ttl/3, minRenewInterval)
+	t := time.NewTicker(every)
 	defer t.Stop()
 	heldUntil := time.Now().Add(ttl)
 	for {
@@ -436,7 +457,11 @@ func (r *JobRunner) renewUntilStopped(ctx context.Context, job, key string, ttl 
 		case <-stop:
 			return
 		case <-t.C:
-			held, rerr := r.leases.Renew(context.WithoutCancel(ctx), job, key, r.holder, ttl)
+			// A renewal gets one interval: one that has not landed by the next
+			// tick has failed, and a hung database cannot stall the loop.
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), every)
+			held, rerr := r.leases.Renew(rctx, job, key, r.holder, ttl)
+			rcancel()
 			switch {
 			case rerr == nil && held:
 				heldUntil = time.Now().Add(ttl)

@@ -21,11 +21,13 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 )
 
 // memLeases is the job lease table in memory, with the rules of the SQL one:
@@ -184,10 +186,6 @@ func TestForEachAccount_TwoProcessesOfOneWindowRunEachAccountOnce(t *testing.T) 
 	reader := &fenceReader{accounts: []string{"acct-a", "acct-b"}}
 	p1 := NewJobRunner(leases, reader, &errorLog{}, "p1", "host:8080", time.Minute)
 	p2 := NewJobRunner(leases, reader, &errorLog{}, "p2", "host:8081", time.Minute)
-	window := JobOptions{Since: p1.BootedAt()}
-	if p2.BootedAt().Before(window.Since) {
-		window.Since = p2.BootedAt()
-	}
 	var mu sync.Mutex
 	count := map[string]int{}
 	work := func(_ context.Context, account string) error {
@@ -478,5 +476,84 @@ func TestWithLease_ARenewedLeaseIsNotCanceled(t *testing.T) {
 	})
 	if !ran || err != nil {
 		t.Fatalf("WithLease = (%v, %v), want a renewed lease to run to the end", ran, err)
+	}
+}
+
+// warnLog records warnings.
+type warnLog struct {
+	errorLog
+	warns []string
+}
+
+func (l *warnLog) Warn(_ context.Context, msg string, kv ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	line := msg
+	for i := 0; i+1 < len(kv); i += 2 {
+		line += " " + kv[i].(string) + "=" + toString(kv[i+1])
+	}
+	l.warns = append(l.warns, line)
+}
+
+// Finding wm-o5we1u: a JOB_LEASE_TTL that did not take is named in a warning.
+func TestProvideJobRunner_WarnsWhenJobLeaseTTLIsIgnored(t *testing.T) {
+	log := &warnLog{}
+	cfg := config.Default()
+	cfg.JobLeaseTTLIgnored = "soon"
+	r := ProvideJobRunner(cfg, newMemLeases(), &fenceReader{}, log)
+	if r.ttl != DefaultJobLeaseTTL {
+		t.Fatalf("ttl = %v, want the default", r.ttl)
+	}
+	if len(log.warns) != 1 || !strings.Contains(log.warns[0], "JOB_LEASE_TTL") || !strings.Contains(log.warns[0], "soon") {
+		t.Fatalf("warnings = %q, want one naming JOB_LEASE_TTL and its value", log.warns)
+	}
+}
+
+// Finding wm-o5we1u: a lease TTL too small to divide into renewals does not
+// crash the process.
+func TestWithLease_ATinyTTLDoesNotPanic(t *testing.T) {
+	p := NewJobRunner(newMemLeases(), &fenceReader{}, &errorLog{}, "p1", "host:8080", 2*time.Nanosecond)
+	ran, err := p.WithLease(context.Background(), "notices", "acct-a", "acct-a", JobOptions{TTL: 2}, func(context.Context) error {
+		time.Sleep(20 * time.Millisecond)
+		return nil
+	})
+	if !ran || err != nil {
+		t.Fatalf("WithLease = (%v, %v)", ran, err)
+	}
+}
+
+// hungLeases never answers a renewal or a finish until the call's context
+// ends.
+type hungLeases struct{ *memLeases }
+
+func (h *hungLeases) Renew(ctx context.Context, _, _, _ string, _ time.Duration) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func (h *hungLeases) Finish(ctx context.Context, _, _, _ string, _ error) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Finding wm-o5we1u: a renewal and a finish that hang are bounded, so a
+// stalled database does not hang the run or shutdown.
+func TestWithLease_AHungDatabaseDoesNotHangTheRun(t *testing.T) {
+	old := leaseFinishTimeout
+	leaseFinishTimeout = 50 * time.Millisecond
+	defer func() { leaseFinishTimeout = old }()
+	p := NewJobRunner(&hungLeases{newMemLeases()}, &fenceReader{}, &errorLog{}, "p1", "host:8080", 60*time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = p.WithLease(context.Background(), "notices", "acct-a", "acct-a", JobOptions{}, func(ctx context.Context) error {
+			<-ctx.Done()
+			return context.Cause(ctx)
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a hung renewal or finish hung the run")
 	}
 }

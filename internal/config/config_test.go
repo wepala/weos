@@ -636,7 +636,14 @@ func TestLoadFromEnv_JobLeaseSettings(t *testing.T) {
 	t.Setenv("JOB_LEASE_TTL", "soon")
 	c = Default()
 	c.LoadFromEnvironment()
-	if c.JobLeaseTTL != 0 {
-		t.Fatalf("ttl %v from an unreadable JOB_LEASE_TTL; want 0", c.JobLeaseTTL)
+	if c.JobLeaseTTL != 0 || c.JobLeaseTTLIgnored != "soon" {
+		t.Fatalf("ttl %v, ignored %q from an unreadable JOB_LEASE_TTL; want 0, recorded", c.JobLeaseTTL, c.JobLeaseTTLIgnored)
+	}
+	// A TTL under the floor cannot be split into renewals; it is ignored too.
+	t.Setenv("JOB_LEASE_TTL", "2ns")
+	c = Default()
+	c.LoadFromEnvironment()
+	if c.JobLeaseTTL != 0 || c.JobLeaseTTLIgnored != "2ns" {
+		t.Fatalf("ttl %v, ignored %q from JOB_LEASE_TTL=2ns; want 0, recorded", c.JobLeaseTTL, c.JobLeaseTTLIgnored)
 	}
 }
