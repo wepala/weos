@@ -58,9 +58,10 @@ const DefaultJobLeaseTTL = 2 * time.Minute
 
 // JobOptions shape one run of a job.
 type JobOptions struct {
-	// Since, when set, skips an account (or key) whose run already finished
+	// Since, when set, skips an account (or key) whose run already succeeded
 	// at or after it: the work of this window was done, by this process or
-	// another. A boot pass passes the process's start (BootedAt), so two
+	// another. A run of the window that failed does not count: the next
+	// process of the window runs it again. A boot pass passes the process's start (BootedAt), so two
 	// processes that start together run it once; a ticker passes the start
 	// of its tick.
 	Since time.Time

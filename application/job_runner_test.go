@@ -26,7 +26,7 @@ import (
 )
 
 // memLeases is the job lease table in memory, with the rules of the SQL one:
-// a claim is taken when the row is not held (or lapsed) and no run finished
+// a claim is taken when the row is not held (or lapsed) and no run succeeded
 // inside the window.
 type memLeases struct {
 	mu   sync.Mutex
@@ -45,7 +45,7 @@ func (m *memLeases) Claim(_ context.Context, c repositories.LeaseClaim) (bool, e
 		if row.Outcome == repositories.LeaseRunning && row.ExpiresAt.After(now) {
 			return false, nil
 		}
-		if !c.NotFinishedSince.IsZero() && row.FinishedAt != nil && !row.FinishedAt.Before(c.NotFinishedSince) {
+		if !c.NotFinishedSince.IsZero() && row.Outcome == repositories.LeaseSucceeded && row.FinishedAt != nil && !row.FinishedAt.Before(c.NotFinishedSince) {
 			return false, nil
 		}
 	} else {
@@ -264,4 +264,34 @@ func TestReclaim_FreesWhatADeadProcessOfThisInstanceLeftRunning(t *testing.T) {
 		t.Fatalf("the restarted process still waits on its predecessor's lease: %v", err)
 	}
 	release(nil)
+}
+
+// Finding wm-ga3zlz: a run that failed inside the window is not the window's
+// run — the next process of the same window runs it again.
+func TestForEachAccount_AFailedRunOfTheWindowIsRunAgainByTheNextProcess(t *testing.T) {
+	leases := newMemLeases()
+	reader := &fenceReader{accounts: []string{"acct-a"}}
+	window := JobOptions{Since: time.Now()}
+	p1 := NewJobRunner(leases, reader, &errorLog{}, "p1", "host:8080", time.Minute)
+	if _, err := p1.ForEachAccount(context.Background(), "category-backfill", window, func(context.Context, string) error {
+		return errors.New("the database went away")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p2 := NewJobRunner(leases, reader, &errorLog{}, "p2", "host:8081", time.Minute)
+	run, err := p2.ForEachAccount(context.Background(), "category-backfill", window, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Ran) != 1 {
+		t.Fatalf("run = %+v, want the failed account run again in the same window", run)
+	}
+	run, err = NewJobRunner(leases, reader, &errorLog{}, "p3", "host:8082", time.Minute).
+		ForEachAccount(context.Background(), "category-backfill", window, func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Skipped) != 1 {
+		t.Fatalf("run = %+v, want the account skipped once a run of the window succeeded", run)
+	}
 }

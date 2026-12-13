@@ -173,6 +173,32 @@ func checkLeaseRules(t *testing.T, db *gorm.DB) {
 		}
 	})
 
+	t.Run("a run that failed inside the window does not count as the window's run", func(t *testing.T) {
+		c := claimOf("p7", "host:8080")
+		c.Key = "acct-f"
+		c.NotFinishedSince = clock.at
+		if !claimed(t, repo, c) {
+			t.Fatal("first claim of the window refused")
+		}
+		clock.at = clock.at.Add(time.Second)
+		if err := repo.Finish(ctx, c.Job, c.Key, "p7", errors.New("the bank refused")); err != nil {
+			t.Fatal(err)
+		}
+		retry := c
+		retry.Holder = "p8"
+		if !claimed(t, repo, retry) {
+			t.Fatal("a failed run of the window kept every other process from retrying it until the next window")
+		}
+		if err := repo.Finish(ctx, c.Job, c.Key, "p8", nil); err != nil {
+			t.Fatal(err)
+		}
+		third := c
+		third.Holder = "p9"
+		if claimed(t, repo, third) {
+			t.Fatal("the window's work ran again after a run of it succeeded")
+		}
+	})
+
 	t.Run("a restarted process of the same instance takes back its predecessor's lease", func(t *testing.T) {
 		c := repositories.LeaseClaim{Job: "bank-pull", Key: "conn-1", Account: "acct-a", Holder: "dead", Instance: "host:8080", TTL: time.Hour}
 		if !claimed(t, repo, c) {

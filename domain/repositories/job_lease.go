@@ -70,7 +70,9 @@ type LeaseClaim struct {
 	// TTL is how long the claim holds without a renewal.
 	TTL time.Duration
 	// NotFinishedSince, when set, refuses the claim if a run of the same
-	// (job, key) finished at or after it: the work of that window is done.
+	// (job, key) SUCCEEDED at or after it: the work of that window is done. A
+	// run that failed or was interrupted does not count, so the next claim of
+	// the window runs the work again.
 	NotFinishedSince time.Time
 }
 

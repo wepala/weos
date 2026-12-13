@@ -49,8 +49,11 @@ func millis(t time.Time) int64 {
 
 // claimSQL takes the lease when the row is new, or when the row is not held —
 // its last holder finished, was interrupted, or let the lease lapse — and no
-// run finished inside the claim's window. Parameters: the new row's values,
-// then now (for the lapse) and the window start twice (0 means no window).
+// run SUCCEEDED inside the claim's window: a run that failed or was
+// interrupted is not the window's run, so the next claim of the window runs it
+// again. Parameters: the new row's values, then now (for the lapse), the
+// window start, the succeeded outcome and the window start again (0 means no
+// window).
 //
 // Every parameter outside VALUES is CAST to BIGINT. PostgreSQL types an
 // untyped parameter from its context, and in "? = 0" that context is the
@@ -68,7 +71,7 @@ ON CONFLICT (job, lease_key) DO UPDATE SET
 	claimed_at = excluded.claimed_at,
 	expires_at = excluded.expires_at
 WHERE (job_leases.outcome <> ? OR job_leases.expires_at < CAST(? AS BIGINT))
-	AND (CAST(? AS BIGINT) = 0 OR job_leases.finished_at < CAST(? AS BIGINT))`
+	AND (CAST(? AS BIGINT) = 0 OR job_leases.outcome <> ? OR job_leases.finished_at < CAST(? AS BIGINT))`
 
 func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClaim) (bool, error) {
 	if c.Job == "" || c.Key == "" || c.Holder == "" {
@@ -82,7 +85,7 @@ func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClai
 	res := r.db.WithContext(ctx).Exec(claimSQL,
 		c.Job, c.Key, c.Account, c.Holder, c.Instance, repositories.LeaseRunning,
 		now.UnixMilli(), now.Add(c.TTL).UnixMilli(),
-		repositories.LeaseRunning, now.UnixMilli(), since, since)
+		repositories.LeaseRunning, now.UnixMilli(), since, repositories.LeaseSucceeded, since)
 	if res.Error != nil {
 		return false, fmt.Errorf("claim the lease on %s/%s: %w", c.Job, c.Key, res.Error)
 	}
