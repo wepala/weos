@@ -156,6 +156,16 @@ type Config struct {
 	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
 	AccountVisibility string
 
+	// JobInstanceID (WEOS_INSTANCE_ID) names this instance to the background
+	// job leases (application.JobRunner): a process that starts again takes
+	// back the leases its own instance left running. Empty means the host name
+	// and the HTTP port.
+	JobInstanceID string
+
+	// JobLeaseTTL (JOB_LEASE_TTL, a Go duration) is how long a background job
+	// lease holds without renewal. Zero means application.DefaultJobLeaseTTL.
+	JobLeaseTTL time.Duration
+
 	// Server holds configuration for the HTTP server.
 	Server ServerConfig
 
@@ -1073,6 +1083,14 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
 		c.AccountVisibility = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEOS_INSTANCE_ID")); v != "" {
+		c.JobInstanceID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JOB_LEASE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.JobLeaseTTL = d
+		}
 	}
 
 	if v := os.Getenv("OXIGRAPH_URL"); v != "" {

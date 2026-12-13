@@ -735,3 +735,27 @@ func TestAccountPurger_DeletesByIDTheResourcesTheAccountsEventsName(t *testing.T
 		}
 	}
 }
+
+// A purged account's job leases go with it (story wm-lj4hjr.5): a lease row
+// names the account the background work ran for, and a lease left behind would
+// keep a recreated account's first pass from running. Another account's lease
+// stays.
+func TestAccountPurger_JobLeasesGoWithTheAccount(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.must(f.db.AutoMigrate(&models.JobLease{}))
+	f.account("acct-harbor")
+	f.person("ops", "acct-harbor")
+	f.must(f.db.Create(&models.JobLease{Job: "category-backfill", LeaseKey: "acct-harbor", AccountID: "acct-harbor", Outcome: "succeeded"}).Error)
+	f.must(f.db.Create(&models.JobLease{Job: "category-backfill", LeaseKey: "acct-other", AccountID: "acct-other", Outcome: "succeeded"}).Error)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(context.Background(), "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if f.count("job_leases", "account_id = 'acct-harbor'") != 0 {
+		t.Error("job_leases still holds the purged account's lease")
+	}
+	if f.count("job_leases", "account_id = 'acct-other'") != 1 {
+		t.Error("another account's lease was deleted with the account")
+	}
+}

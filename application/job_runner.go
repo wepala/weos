@@ -116,12 +116,12 @@ func NewJobRunner(leases repositories.JobLeaseRepository, accounts repositories.
 func ProvideJobRunner(cfg config.Config, leases repositories.JobLeaseRepository,
 	accounts repositories.AccountFenceReader, logger entities.Logger) *JobRunner {
 	host, _ := os.Hostname()
-	instance := os.Getenv("WEOS_INSTANCE_ID")
+	instance := cfg.JobInstanceID
 	if instance == "" {
 		instance = host + ":" + strconv.Itoa(cfg.Server.Port)
 	}
-	ttl, err := time.ParseDuration(os.Getenv("JOB_LEASE_TTL"))
-	if err != nil || ttl <= 0 {
+	ttl := cfg.JobLeaseTTL
+	if ttl <= 0 {
 		ttl = DefaultJobLeaseTTL
 	}
 	return NewJobRunner(leases, accounts, logger, processHolder(host), instance, ttl)
