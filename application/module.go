@@ -187,6 +187,10 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// none, and whether the instance's history is fully owned.
 		fx.Provide(gorm.ProvideAccountFenceReader),
 		fx.Provide(ProvideAccountFence),
+		// Background work once per account across processes: the job lease
+		// table and the runner over it (ForEachAccount, Acquire).
+		fx.Provide(gorm.ProvideJobLeaseRepository),
+		fx.Provide(ProvideJobRunner),
 		// The read half of the fence: the repository fences every scoped read
 		// by account once the fence is armed.
 		fx.Invoke(wireReadFence),

@@ -1,0 +1,267 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package application
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wepala/weos/v3/domain/repositories"
+)
+
+// memLeases is the job lease table in memory, with the rules of the SQL one:
+// a claim is taken when the row is not held (or lapsed) and no run finished
+// inside the window.
+type memLeases struct {
+	mu   sync.Mutex
+	rows map[string]*repositories.JobLease
+}
+
+func newMemLeases() *memLeases { return &memLeases{rows: map[string]*repositories.JobLease{}} }
+
+func (m *memLeases) Claim(_ context.Context, c repositories.LeaseClaim) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	k := c.Job + "/" + c.Key
+	row := m.rows[k]
+	if row != nil {
+		if row.Outcome == repositories.LeaseRunning && row.ExpiresAt.After(now) {
+			return false, nil
+		}
+		if !c.NotFinishedSince.IsZero() && row.FinishedAt != nil && !row.FinishedAt.Before(c.NotFinishedSince) {
+			return false, nil
+		}
+	} else {
+		row = &repositories.JobLease{Job: c.Job, Key: c.Key}
+		m.rows[k] = row
+	}
+	row.Account, row.Holder, row.Instance = c.Account, c.Holder, c.Instance
+	row.Outcome, row.Error, row.ClaimedAt, row.ExpiresAt = repositories.LeaseRunning, "", now, now.Add(c.TTL)
+	return true, nil
+}
+
+func (m *memLeases) Renew(_ context.Context, job, key, holder string, ttl time.Duration) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row := m.rows[job+"/"+key]
+	if row == nil || row.Holder != holder || row.Outcome != repositories.LeaseRunning {
+		return false, nil
+	}
+	row.ExpiresAt = time.Now().Add(ttl)
+	return true, nil
+}
+
+func (m *memLeases) Finish(_ context.Context, job, key, holder string, runErr error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row := m.rows[job+"/"+key]
+	if row == nil || row.Holder != holder || row.Outcome != repositories.LeaseRunning {
+		return repositories.ErrLeaseLost
+	}
+	now := time.Now()
+	row.Outcome, row.Error = repositories.LeaseSucceeded, ""
+	if runErr != nil {
+		row.Outcome, row.Error = repositories.LeaseFailed, runErr.Error()
+	}
+	row.FinishedAt, row.ExpiresAt = &now, now
+	row.Runs++
+	return nil
+}
+
+func (m *memLeases) ReclaimInstance(_ context.Context, instance, holder string) ([]repositories.JobLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []repositories.JobLease
+	for _, row := range m.rows {
+		if row.Instance == instance && row.Holder != holder && row.Outcome == repositories.LeaseRunning {
+			row.Outcome = repositories.LeaseInterrupted
+			out = append(out, *row)
+		}
+	}
+	return out, nil
+}
+
+func (m *memLeases) List(_ context.Context, job string) ([]repositories.JobLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []repositories.JobLease
+	for _, row := range m.rows {
+		if job == "" || row.Job == job {
+			out = append(out, *row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Job+out[i].Key < out[j].Job+out[j].Key })
+	return out, nil
+}
+
+func (m *memLeases) runs(job, key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if row := m.rows[job+"/"+key]; row != nil {
+		return row.Runs
+	}
+	return 0
+}
+
+func TestForEachAccount_RunsEachAccountAsItsOwnAccountAndGoesOnPastAFailure(t *testing.T) {
+	leases := newMemLeases()
+	runner := NewJobRunner(leases, &fenceReader{accounts: []string{"acct-a", "acct-b", "acct-c"}}, &errorLog{}, "p1", "host:8080", time.Minute)
+	var seen []string
+	run, err := runner.ForEachAccount(context.Background(), "notices", JobOptions{}, func(ctx context.Context, account string) error {
+		scope := ScopeFromContext(ctx)
+		if scope == nil || scope.AccountID != account || !scope.AccountWide {
+			t.Errorf("account %s ran with scope %+v, want that account, account-wide", account, scope)
+		}
+		seen = append(seen, account)
+		switch account {
+		case "acct-a":
+			return errors.New("the bank refused")
+		case "acct-b":
+			panic("a bad row")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 3 {
+		t.Fatalf("ran for %v, want every account despite the failures", seen)
+	}
+	if len(run.Ran) != 1 || run.Ran[0] != "acct-c" || len(run.Failed) != 2 {
+		t.Fatalf("run = %+v, want acct-c ran, acct-a and acct-b failed", run)
+	}
+	rows, _ := leases.List(context.Background(), "notices")
+	for _, row := range rows {
+		want := repositories.LeaseFailed
+		if row.Key == "acct-c" {
+			want = repositories.LeaseSucceeded
+		}
+		if row.Outcome != want || row.Runs != 1 {
+			t.Errorf("lease %s = %s, %d runs; want %s, 1 run", row.Key, row.Outcome, row.Runs, want)
+		}
+	}
+}
+
+// QA5: two processes that start together run a boot pass once per account.
+func TestForEachAccount_TwoProcessesOfOneWindowRunEachAccountOnce(t *testing.T) {
+	leases := newMemLeases()
+	reader := &fenceReader{accounts: []string{"acct-a", "acct-b"}}
+	p1 := NewJobRunner(leases, reader, &errorLog{}, "p1", "host:8080", time.Minute)
+	p2 := NewJobRunner(leases, reader, &errorLog{}, "p2", "host:8081", time.Minute)
+	window := JobOptions{Since: p1.BootedAt()}
+	if p2.BootedAt().Before(window.Since) {
+		window.Since = p2.BootedAt()
+	}
+	var mu sync.Mutex
+	count := map[string]int{}
+	work := func(_ context.Context, account string) error {
+		mu.Lock()
+		count[account]++
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	}
+	var wg sync.WaitGroup
+	for _, p := range []*JobRunner{p1, p2} {
+		wg.Add(1)
+		go func(p *JobRunner) {
+			defer wg.Done()
+			if _, err := p.ForEachAccount(context.Background(), "category-backfill", JobOptions{Since: p.BootedAt()}, work); err != nil {
+				t.Error(err)
+			}
+		}(p)
+	}
+	wg.Wait()
+	for _, a := range reader.accounts {
+		if count[a] != 1 || leases.runs("category-backfill", a) != 1 {
+			t.Errorf("account %s ran %d times (%d recorded), want once", a, count[a], leases.runs("category-backfill", a))
+		}
+	}
+	// A process that starts later is a new window, and runs again.
+	p3 := NewJobRunner(leases, reader, &errorLog{}, "p3", "host:8080", time.Minute)
+	if _, err := p3.ForEachAccount(context.Background(), "category-backfill", JobOptions{Since: p3.BootedAt()}, work); err != nil {
+		t.Fatal(err)
+	}
+	if count["acct-a"] != 2 {
+		t.Errorf("a later start ran account a %d times in total, want 2", count["acct-a"])
+	}
+}
+
+func TestAcquire_WaitsForTheHolderThenTakesTheLease(t *testing.T) {
+	leases := newMemLeases()
+	p1 := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "p1", "host:8080", time.Minute)
+	p2 := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "p2", "host:8081", time.Minute)
+	release1, err := p1.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		release2, err := p2.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+		if err == nil {
+			release2(nil)
+		}
+		got <- err
+	}()
+	select {
+	case <-got:
+		t.Fatal("the second process took a lease the first still held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	release1(nil)
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second process never took the lease once it was free")
+	}
+	if n := leases.runs("bank-pull", "conn-1"); n != 2 {
+		t.Fatalf("runs = %d, want 2", n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	release, _ := p1.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0)
+	if _, err := p2.Acquire(ctx, "bank-pull", "conn-1", "acct-a", 0); err == nil {
+		t.Fatal("a wait that ran out still took the lease")
+	}
+	release(nil)
+}
+
+func TestReclaim_FreesWhatADeadProcessOfThisInstanceLeftRunning(t *testing.T) {
+	leases := newMemLeases()
+	dead := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "dead", "host:8080", time.Hour)
+	if _, err := dead.Acquire(context.Background(), "bank-pull", "conn-1", "acct-a", 0); err != nil {
+		t.Fatal(err)
+	}
+	reborn := NewJobRunner(leases, &fenceReader{}, &errorLog{}, "reborn", "host:8080", time.Hour)
+	got, err := reborn.Reclaim(context.Background())
+	if err != nil || len(got) != 1 || got[0].Key != "conn-1" {
+		t.Fatalf("reclaim = (%+v, %v), want conn-1", got, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, err := reborn.Acquire(ctx, "bank-pull", "conn-1", "acct-a", 0)
+	if err != nil {
+		t.Fatalf("the restarted process still waits on its predecessor's lease: %v", err)
+	}
+	release(nil)
+}

@@ -1,0 +1,184 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package gorm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/infrastructure/models"
+
+	"gorm.io/gorm"
+)
+
+// JobLeaseRepository implements repositories.JobLeaseRepository over the
+// job_leases table. A claim is one INSERT … ON CONFLICT DO UPDATE … WHERE,
+// which SQLite and PostgreSQL both run as one atomic write, so two processes
+// on one database never both take the same (job, key).
+type JobLeaseRepository struct {
+	db  *gorm.DB
+	now func() time.Time
+}
+
+// ProvideJobLeaseRepository returns the job lease table over db.
+func ProvideJobLeaseRepository(db *gorm.DB) repositories.JobLeaseRepository {
+	return &JobLeaseRepository{db: db, now: time.Now}
+}
+
+func millis(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}
+
+// claimSQL takes the lease when the row is new, or when the row is not held —
+// its last holder finished, was interrupted, or let the lease lapse — and no
+// run finished inside the claim's window. Parameters: the new row's values,
+// then now (for the lapse) and the window start twice (0 means no window).
+const claimSQL = `INSERT INTO job_leases
+	(job, lease_key, account_id, holder, instance, outcome, error, claimed_at, expires_at, finished_at, runs)
+VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 0, 0)
+ON CONFLICT (job, lease_key) DO UPDATE SET
+	account_id = excluded.account_id,
+	holder = excluded.holder,
+	instance = excluded.instance,
+	outcome = excluded.outcome,
+	error = '',
+	claimed_at = excluded.claimed_at,
+	expires_at = excluded.expires_at
+WHERE (job_leases.outcome <> ? OR job_leases.expires_at < ?)
+	AND (? = 0 OR job_leases.finished_at < ?)`
+
+func (r *JobLeaseRepository) Claim(ctx context.Context, c repositories.LeaseClaim) (bool, error) {
+	if c.Job == "" || c.Key == "" || c.Holder == "" {
+		return false, errors.New("a lease claim needs a job, a key and a holder")
+	}
+	if c.TTL <= 0 {
+		return false, errors.New("a lease claim needs a positive TTL")
+	}
+	now := r.now()
+	since := millis(c.NotFinishedSince)
+	res := r.db.WithContext(ctx).Exec(claimSQL,
+		c.Job, c.Key, c.Account, c.Holder, c.Instance, repositories.LeaseRunning,
+		now.UnixMilli(), now.Add(c.TTL).UnixMilli(),
+		repositories.LeaseRunning, now.UnixMilli(), since, since)
+	if res.Error != nil {
+		return false, fmt.Errorf("claim the lease on %s/%s: %w", c.Job, c.Key, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (r *JobLeaseRepository) Renew(ctx context.Context, job, key, holder string, ttl time.Duration) (bool, error) {
+	res := r.db.WithContext(ctx).Model(&models.JobLease{}).
+		Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", job, key, holder, repositories.LeaseRunning).
+		Update("expires_at", r.now().Add(ttl).UnixMilli())
+	if res.Error != nil {
+		return false, fmt.Errorf("renew the lease on %s/%s: %w", job, key, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (r *JobLeaseRepository) Finish(ctx context.Context, job, key, holder string, runErr error) error {
+	outcome, text := repositories.LeaseSucceeded, ""
+	if runErr != nil {
+		outcome, text = repositories.LeaseFailed, runErr.Error()
+	}
+	now := r.now().UnixMilli()
+	res := r.db.WithContext(ctx).Model(&models.JobLease{}).
+		Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", job, key, holder, repositories.LeaseRunning).
+		Updates(map[string]any{
+			"outcome":     outcome,
+			"error":       text,
+			"finished_at": now,
+			"expires_at":  now,
+			"runs":        gorm.Expr("runs + 1"),
+		})
+	if res.Error != nil {
+		return fmt.Errorf("record the run of %s/%s: %w", job, key, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("record the run of %s/%s: %w", job, key, repositories.ErrLeaseLost)
+	}
+	return nil
+}
+
+func (r *JobLeaseRepository) ReclaimInstance(ctx context.Context, instance, holder string) ([]repositories.JobLease, error) {
+	if instance == "" {
+		return nil, nil
+	}
+	var rows []models.JobLease
+	err := r.db.WithContext(ctx).
+		Where("instance = ? AND holder <> ? AND outcome = ?", instance, holder, repositories.LeaseRunning).
+		Order("job, lease_key").Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list the leases instance %s left running: %w", instance, err)
+	}
+	now := r.now().UnixMilli()
+	var out []repositories.JobLease
+	for _, row := range rows {
+		res := r.db.WithContext(ctx).Model(&models.JobLease{}).
+			Where("job = ? AND lease_key = ? AND holder = ? AND outcome = ?", row.Job, row.LeaseKey, row.Holder, repositories.LeaseRunning).
+			Updates(map[string]any{"outcome": repositories.LeaseInterrupted, "expires_at": now})
+		if res.Error != nil {
+			return out, fmt.Errorf("take back the lease on %s/%s: %w", row.Job, row.LeaseKey, res.Error)
+		}
+		if res.RowsAffected == 0 {
+			continue // finished or taken over meanwhile
+		}
+		row.Outcome, row.ExpiresAt = repositories.LeaseInterrupted, now
+		out = append(out, toJobLease(row))
+	}
+	return out, nil
+}
+
+func (r *JobLeaseRepository) List(ctx context.Context, job string) ([]repositories.JobLease, error) {
+	q := r.db.WithContext(ctx).Order("job, lease_key")
+	if job != "" {
+		q = q.Where("job = ?", job)
+	}
+	var rows []models.JobLease
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("list the job leases: %w", err)
+	}
+	out := make([]repositories.JobLease, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toJobLease(row))
+	}
+	return out, nil
+}
+
+func fromMillis(ms int64) time.Time {
+	if ms == 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
+func toJobLease(row models.JobLease) repositories.JobLease {
+	l := repositories.JobLease{
+		Job: row.Job, Key: row.LeaseKey, Account: row.AccountID, Holder: row.Holder, Instance: row.Instance,
+		Outcome: row.Outcome, Error: row.Error, ClaimedAt: fromMillis(row.ClaimedAt), ExpiresAt: fromMillis(row.ExpiresAt),
+		Runs: row.Runs,
+	}
+	if row.FinishedAt != 0 {
+		t := fromMillis(row.FinishedAt)
+		l.FinishedAt = &t
+	}
+	return l
+}
