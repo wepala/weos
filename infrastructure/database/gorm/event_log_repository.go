@@ -48,11 +48,20 @@ type EventLogRepository struct {
 
 // SetResourceRepository gives the event log the resource repository whose
 // account fence its reads apply (application wires it once at start). A
-// repository that is not this package's leaves the log unfenced.
+// repository that is not this package's leaves the log unfenced, which
+// Fenced reports.
 func (r *EventLogRepository) SetResourceRepository(repo repositories.ResourceRepository) {
 	if rr, ok := repo.(*ResourceRepository); ok {
 		r.resources = rr
 	}
+}
+
+// Fenced reports whether the log holds a resource repository whose account
+// fence its reads apply. A log that is not fenced reads every account's
+// events even when the fence is armed; the application refuses to start in
+// ACCOUNT_MODE=shared in that state (finding wm-8p9qjt).
+func (r *EventLogRepository) Fenced() bool {
+	return r.resources != nil
 }
 
 // fence narrows q to the events of the caller's own account's records when

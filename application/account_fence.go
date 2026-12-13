@@ -448,12 +448,39 @@ func wireLexicalReadFence(index repositories.LexicalIndex, fence *AccountFence) 
 // fence its reads apply (story wm-lj4hjr.4, decision 3): armed, episodic
 // recall answers only the events of the caller's own account's records.
 // Unarmed — ACCOUNT_MODE=off included — the log reads as it always did.
-func wireEventLogFence(events repositories.EventLogRepository, repo repositories.ResourceRepository) {
+//
+// A log that cannot take the repository, or a repository it cannot read the
+// fence through (a decorator around core's), leaves recall reading every
+// account's events. Outside ACCOUNT_MODE=off that is logged at ERROR, and in
+// ACCOUNT_MODE=shared it is refused, so the start fails rather than recall
+// crossing accounts with no signal (finding wm-8p9qjt). Single keeps starting:
+// it holds one account, so there is no other account to cross into yet.
+func wireEventLogFence(
+	events repositories.EventLogRepository, repo repositories.ResourceRepository, fence *AccountFence,
+	logger entities.Logger,
+) error {
 	if e, ok := events.(interface {
 		SetResourceRepository(repositories.ResourceRepository)
 	}); ok {
 		e.SetResourceRepository(repo)
 	}
+	if f, ok := events.(interface{ Fenced() bool }); ok && f.Fenced() {
+		return nil
+	}
+	mode := fence.Mode()
+	if mode == config.AccountModeOff {
+		return nil
+	}
+	const msg = "account fence: the event log cannot apply the account fence, so episodic recall reads every account's events"
+	if logger != nil {
+		logger.Error(context.Background(), msg, "mode", mode,
+			"eventLog", fmt.Sprintf("%T", events), "resourceRepository", fmt.Sprintf("%T", repo))
+	}
+	if mode == config.AccountModeShared {
+		return fmt.Errorf("%s (eventLog %T, resourceRepository %T); ACCOUNT_MODE=shared refuses to start",
+			msg, events, repo)
+	}
+	return nil
 }
 
 // wireReadFence gives the resource repository the fence its reads apply. A

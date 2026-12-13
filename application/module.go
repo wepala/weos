@@ -190,7 +190,6 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// The read half of the fence: the repository fences every scoped read
 		// by account once the fence is armed.
 		fx.Invoke(wireReadFence),
-		fx.Invoke(wireEventLogFence),
 		fx.Provide(ProvideResourceService),
 		fx.Provide(ProvideResourcePermissionService),
 		fx.Provide(ProvideKnowledgeGraphService),
@@ -257,7 +256,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// event store — time-windowed, filterable, paginated. Read-side only.
 		// The event-reference projection ("event-references" subscriber)
 		// records which resources each event touches; recall joins it in.
-		fx.Provide(gorm.ProvideEventLogRepository),
+		// The log is fenced as it is built (provideFencedEventLog), so a
+		// command that never recalls an episode never builds it.
+		fx.Provide(provideFencedEventLog),
 		fx.Provide(gorm.ProvideEventReferenceRepository),
 		fx.Provide(AsSubscriberGroups(ProvideEventReferenceGroup)),
 		fx.Provide(NewEpisodicRecall),
