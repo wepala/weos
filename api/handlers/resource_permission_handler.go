@@ -64,6 +64,12 @@ func (h *ResourcePermissionHandler) Grant(c echo.Context) error {
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
 		}
+		if errors.Is(err, entities.ErrGranteeOutsideAccount) {
+			// The caller's to fix, so not a 500 (wm-mki1xt).
+			return respondErrorCode(c, http.StatusUnprocessableEntity,
+				"This person is not a member of the record's account, so a grant would give them nothing. "+
+					"Add them to the account first.", "grantee_not_in_account")
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 

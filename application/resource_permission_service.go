@@ -34,7 +34,9 @@ type resourcePermissionService struct {
 	permRepo     repositories.ResourcePermissionRepository
 	resourceRepo repositories.ResourceRepository
 	accountRepo  authrepos.AccountRepository
-	logger       entities.Logger
+	// fence is nil in a test that builds the service by hand, and reads as off.
+	fence  *AccountFence
+	logger entities.Logger
 }
 
 func ProvideResourcePermissionService(params struct {
@@ -42,14 +44,47 @@ func ProvideResourcePermissionService(params struct {
 	PermRepo     repositories.ResourcePermissionRepository
 	ResourceRepo repositories.ResourceRepository
 	AccountRepo  authrepos.AccountRepository
+	Fence        *AccountFence `optional:"true"`
 	Logger       entities.Logger
 }) ResourcePermissionService {
 	return &resourcePermissionService{
 		permRepo:     params.PermRepo,
 		resourceRepo: params.ResourceRepo,
 		accountRepo:  params.AccountRepo,
+		fence:        params.Fence,
 		logger:       params.Logger,
 	}
+}
+
+// granteeInAccount refuses a grant that the armed account fence would make
+// worthless (wm-mki1xt): a read never crosses the fence, so a grant to a
+// person who is not a member of the record's account gives them nothing. A
+// record of the instance's own account has no members, and its records are
+// not reached through grants once the fence is on, so a grant on one is
+// refused too.
+//
+// Off mode, and a fence not yet armed, keep the behavior from before: reads
+// there still follow the rules that consult grants across accounts. It also
+// keeps adopt-account working, which grants its agent read on a record still
+// in the member-less source account just before it moves the record.
+func (s *resourcePermissionService) granteeInAccount(
+	ctx context.Context, resource *entities.Resource, grantee string,
+) error {
+	if !s.fence.Armed() {
+		return nil
+	}
+	account := resource.AccountID()
+	if account != "" && account != InstanceAccountID {
+		role, err := s.accountRepo.FindMemberRole(ctx, account, grantee)
+		if err != nil {
+			return fmt.Errorf("read the membership of %s in account %s: %w", grantee, account, err)
+		}
+		if role != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s is not a member of account %s, which holds resource %s",
+		entities.ErrGranteeOutsideAccount, grantee, account, resource.GetID())
 }
 
 func (s *resourcePermissionService) canManagePermissions(
@@ -79,6 +114,9 @@ func (s *resourcePermissionService) Grant(
 		return fmt.Errorf("resource not found: %w", err)
 	}
 	if err := s.canManagePermissions(ctx, resource); err != nil {
+		return err
+	}
+	if err := s.granteeInAccount(ctx, resource, cmd.AgentID); err != nil {
 		return err
 	}
 
