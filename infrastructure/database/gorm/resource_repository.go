@@ -187,9 +187,14 @@ func (r *ResourceRepository) scopeRead(
 
 // memberRuleApplies reports whether a fenced scope reads inside its account
 // by the per-member rule (creator, or a read grant) for a type not shared in
-// it. Work done for the whole account and an admin read every row of it.
+// it. Work done for the whole account and an admin read every row of it, and
+// so does a scope that names no agent: the owner scope of a record written
+// with no creator (the stdio server, a consolidation pass), under which its
+// references' display labels resolve. The per-member rule would read it as
+// an empty created_by and resolve only targets with no creator (finding
+// wm-g4d5qn); unarmed, such a scope never had the per-member rule either.
 func memberRuleApplies(fenced *repositories.VisibilityScope) bool {
-	return !fenced.AccountWide && !fenced.IsAdmin
+	return !fenced.AccountWide && !fenced.IsAdmin && fenced.AgentID != ""
 }
 
 // personInFence reports whether a row that names no account is a person who

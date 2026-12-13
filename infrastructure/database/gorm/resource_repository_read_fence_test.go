@@ -264,3 +264,40 @@ func TestReadFence_ArmedReadsThePeopleWhoShareTheAccount(t *testing.T) {
 		t.Errorf("armed listing = %s, want her own, the instance's and her partner's person row", got)
 	}
 }
+
+// Finding wm-g4d5qn: a record written with no creator (the stdio server, a
+// consolidation pass) resolves its references' display labels under the
+// scope of its owner, {AccountID: X} with no agent. Armed, that scope went
+// through the per-member rule as an empty created_by, so only targets with no
+// creator resolved and every other label was stored blank. A fenced scope
+// with no agent reads every row of its account, as the unarmed lookup did —
+// and still nothing of another account.
+func TestReadFence_ADisplayLookupWithNoAgentReadsItsWholeAccount(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	if err := db.Exec("CREATE TABLE account_members (account_id TEXT, agent_id TEXT, role_id TEXT)").Error; err != nil {
+		t.Fatal(err)
+	}
+	repo := newDocumentFilterRepo(t, db, "task", `{"type":"object","properties":{"name":{"type":"string"}}}`, nil)
+	for _, r := range [][4]string{
+		{"urn:task:mara-1", "mara", "acct-mara", "Harbor ledger"},
+		{"urn:task:dana-1", "dana", "acct-dana", "Quay escrow"},
+	} {
+		if err := repo.Save(t.Context(), makeTestResourceForAgent(t, r[0], "task",
+			`{"name":"`+r[3]+`"}`, r[1], r[2])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo.SetReadFence(stubReadFence{armed: true, shared: map[string]bool{}})
+	ref := repositories.ForwardReference{TargetTypeSlug: "task", DisplayProperty: "name"}
+	writer := &repositories.VisibilityScope{AccountID: "acct-mara"}
+
+	val, found, err := repo.lookupDisplayFromProjection(t.Context(), ref, "urn:task:mara-1", writer)
+	if err != nil || !found || val != "Harbor ledger" {
+		t.Errorf("a creatorless writer's label for mara's task = (%q, %v, %v), want Harbor ledger", val, found, err)
+	}
+	val, found, err = repo.lookupDisplayFromProjection(t.Context(), ref, "urn:task:dana-1", writer)
+	if err != nil || found || val != "" {
+		t.Errorf("a creatorless writer's label for another account's task = (%q, %v, %v), want none", val, found, err)
+	}
+}
