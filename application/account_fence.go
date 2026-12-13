@@ -388,6 +388,15 @@ func (f *AccountFence) InstanceAdminAccount() string {
 
 var _ repositories.ReadFence = (*AccountFence)(nil)
 
+// wireLexicalReadFence gives the lexical index the fence its searches apply,
+// so a keyword search reads only what a listing would (finding wm-pdhhrf). An
+// index that cannot take one (the inactive fallback) is left unfenced.
+func wireLexicalReadFence(index repositories.LexicalIndex, fence *AccountFence) {
+	if i, ok := index.(interface{ SetReadFence(repositories.ReadFence) }); ok {
+		i.SetReadFence(fence)
+	}
+}
+
 // wireReadFence gives the resource repository the fence its reads apply. A
 // repository that cannot take one (a test double) is left unfenced.
 func wireReadFence(repo repositories.ResourceRepository, fence *AccountFence) {

@@ -247,6 +247,9 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// by a checkpointed subscriber; search degrades to graph label search
 		// where the index is inactive.
 		fx.Provide(gorm.ProvideLexicalIndex),
+		// The read half of the fence on search: once armed, a keyword search
+		// reads only what a listing of the same caller reads.
+		fx.Invoke(wireLexicalReadFence),
 		fx.Provide(AsSubscriberGroups(ProvideLexicalGroup)),
 		fx.Provide(NewLexicalSearch),
 		// Episodic recall (epic #409): scoped, deterministic queries over the

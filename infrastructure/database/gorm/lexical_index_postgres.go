@@ -89,6 +89,7 @@ const pgHeadlineOptions = `StartSel="", StopSel="", MaxWords=12, MinWords=5, Fra
 
 type postgresLexicalIndex struct {
 	db *gorm.DB
+	lexicalReadFence
 }
 
 // newPostgresLexicalIndex creates the index schema, first replacing a table of
@@ -137,7 +138,7 @@ func newPostgresLexicalIndex(ctx context.Context, db *gorm.DB) (*postgresLexical
 	if err != nil {
 		return nil, false, err
 	}
-	return &postgresLexicalIndex{db: db}, recreated, nil
+	return &postgresLexicalIndex{db: db, lexicalReadFence: lexicalReadFence{db: db}}, recreated, nil
 }
 
 // pgLexicalTableState reports whether the search path resolves to a
@@ -218,7 +219,10 @@ func (p *postgresLexicalIndex) Search(
 	}
 	// ts_headline re-parses the whole content, so it runs in the outer query
 	// over the limited page only, never over every matching row.
-	filter, filterArgs := lexicalFilters(q.TypeSlugs, scope)
+	filter, filterArgs, err := p.filters(ctx, q.TypeSlugs, scope)
+	if err != nil {
+		return nil, err
+	}
 	inner := "SELECT id, type_slug, content, q, ts_rank(tsv, q) AS rank " +
 		"FROM resource_search, plainto_tsquery('simple'::regconfig, ?) AS q " +
 		"WHERE tsv @@ q" + filter + " ORDER BY rank DESC, id LIMIT ?"
@@ -258,7 +262,10 @@ func (p *postgresLexicalIndex) searchAny(
 		wordArgs = append(wordArgs, w)
 	}
 	wordsArray := "ARRAY[" + strings.TrimSuffix(strings.Repeat("?, ", len(words)), ", ") + "]::text[]"
-	filter, filterArgs := lexicalFilters(q.TypeSlugs, scope)
+	filter, filterArgs, err := p.filters(ctx, q.TypeSlugs, scope)
+	if err != nil {
+		return nil, err
+	}
 	matched := "SELECT id, type_slug, content, q, ts_rank(tsv, q) AS rank, " +
 		"(SELECT count(*) FROM unnest(w.words) AS u(word) " +
 		"WHERE tsv @@ to_tsquery('simple'::regconfig, quote_literal(u.word))) AS coverage " +

@@ -546,3 +546,98 @@ func TestLexicalIndex_Owner_Postgres(t *testing.T) {
 	db, cfg := postgresScopeDB(t)
 	runOwnerCases(t, ProvideLexicalIndex(db, cfg, &testLogger{}), db)
 }
+
+// --- The account read fence (finding wm-pdhhrf) ---
+
+// fencedScopeDB adds the resource types the fenced search reads to db.
+func fencedScopeDB(t *testing.T, db *gormlib.DB) {
+	t.Helper()
+	if err := db.AutoMigrate(&models.ResourceType{}); err != nil {
+		t.Fatalf("migrate resource types: %v", err)
+	}
+	for _, slug := range []string{"task", "consent"} {
+		if err := db.Create(&models.ResourceType{ID: "urn:type:" + slug, Name: slug, Slug: slug, Status: "active"}).Error; err != nil {
+			t.Fatalf("create type %s: %v", slug, err)
+		}
+	}
+}
+
+// accountWideFence is stubReadFence, armed, whose system caller names an
+// account: work SystemForAccount named one for, with no actor.
+type accountWideFence struct {
+	stubReadFence
+	account string
+}
+
+func (f accountWideFence) ScopeFromContext(ctx context.Context) *repositories.VisibilityScope {
+	if s := f.stubReadFence.ScopeFromContext(ctx); s != nil {
+		return s
+	}
+	if f.account == "" {
+		return nil
+	}
+	return &repositories.VisibilityScope{AccountID: f.account, AccountWide: true}
+}
+
+// runFencedScopeCases: once the fence is armed, a search reads the caller's
+// account and the instance, and inside the account the per-member rule of a
+// type not shared in it. A creatorless record of another account — what the
+// stdio server and the consolidation pass write — is neither a hit nor a
+// snippet. Unarmed, the search reads as it did before the fence.
+func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormlib.DB) {
+	t.Helper()
+	fencedScopeDB(t, db)
+	mate := repositories.LexicalOwner{CreatedBy: "agent-mate", AccountID: "harbor"}
+	mustIndex(t, idx, "urn:task:harbor", "task", "Dunmore settlement balance", harbor)
+	mustIndex(t, idx, "urn:task:mate", "task", "Dunmore mooring rota", mate)
+	mustIndex(t, idx, "urn:consent:mate", "consent", "Dunmore consent of the mate", mate)
+	mustIndex(t, idx, "urn:task:cedar-system", "task", "Dunmore cedar escrow figures",
+		repositories.LexicalOwner{AccountID: "cedar"})
+	mustIndex(t, idx, "urn:task:instance", "task", "Dunmore checklist from a preset",
+		repositories.LexicalOwner{AccountID: "instance"})
+
+	fenced, ok := idx.(interface{ SetReadFence(repositories.ReadFence) })
+	if !ok {
+		t.Fatal("the lexical index takes no read fence, so an armed instance's search reads every account")
+	}
+	fence := accountWideFence{stubReadFence: stubReadFence{armed: true, shared: map[string]bool{"task": true}}}
+	fenced.SetReadFence(fence)
+
+	assertHits(t, idx, "armed, harbor", "dunmore", 10, scopeOf(harbor),
+		"urn:task:harbor", "urn:task:mate", "urn:task:instance")
+	hits, err := idx.Search(context.Background(), repositories.LexicalQuery{Text: "escrow", Limit: 10}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor searching a creatorless word of cedar's: hits = %+v, err = %v; want no hit and no snippet", hits, err)
+	}
+	hits, err = idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "escrow", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor's any-word search for cedar's word: hits = %+v, err = %v; want none", hits, err)
+	}
+	assertHits(t, idx, "armed, the mate reads her own consent", "consent", 10,
+		scopeOf(mate), "urn:consent:mate")
+	assertHits(t, idx, "armed, harbor does not read the mate's consent", "consent", 10, scopeOf(harbor))
+	// A system caller that names no account is the system's, unfenced.
+	assertHits(t, idx, "armed, the system", "escrow", 10, nil, "urn:task:cedar-system")
+	// Work done for one account with no actor reads every row of it.
+	fence.account = "harbor"
+	fenced.SetReadFence(fence)
+	assertHits(t, idx, "armed, work for harbor", "dunmore", 10, nil,
+		"urn:task:harbor", "urn:task:mate", "urn:consent:mate", "urn:task:instance")
+
+	fenced.SetReadFence(stubReadFence{armed: false})
+	assertHits(t, idx, "unarmed, harbor", "dunmore", 10, scopeOf(harbor),
+		"urn:task:harbor", "urn:task:cedar-system", "urn:task:instance")
+}
+
+func TestLexicalIndex_ReadFence_SQLite(t *testing.T) {
+	t.Parallel()
+	db := sqliteScopeDB(t)
+	runFencedScopeCases(t, ProvideLexicalIndex(db, config.Default(), &testLogger{}), db)
+}
+
+func TestLexicalIndex_ReadFence_Postgres(t *testing.T) {
+	t.Parallel()
+	db, cfg := postgresScopeDB(t)
+	runFencedScopeCases(t, ProvideLexicalIndex(db, cfg, &testLogger{}), db)
+}

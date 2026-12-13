@@ -230,3 +230,22 @@ func TestCreate_TheFenceRefusesBeforeAnyBehaviorRuns(t *testing.T) {
 		t.Fatalf("a behavior ran on a write the fence refused: %v", calls)
 	}
 }
+
+// fencedLexicalIndex records the read fence it is given.
+type fencedLexicalIndex struct {
+	repositories.LexicalIndex
+	fence repositories.ReadFence
+}
+
+func (i *fencedLexicalIndex) SetReadFence(f repositories.ReadFence) { i.fence = f }
+
+// Finding wm-pdhhrf: the application gives the lexical index the same fence
+// the repository reads, so search is fenced once the fence is armed.
+func TestWireLexicalReadFence_GivesTheIndexTheFence(t *testing.T) {
+	fence := NewAccountFence(config.AccountModeShared, nil, noopLogger{}, nil)
+	index := &fencedLexicalIndex{}
+	wireLexicalReadFence(index, fence)
+	if index.fence != fence {
+		t.Fatalf("the lexical index was given %v, want the account fence", index.fence)
+	}
+}

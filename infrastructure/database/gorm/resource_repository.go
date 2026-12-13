@@ -175,7 +175,7 @@ func (r *ResourceRepository) scopeRead(
 		"("+accountCol+" IN ? OR ("+noAccount+" AND "+idCol+" IN (SELECT agent_id FROM account_members WHERE account_id = ?)))",
 		fenceAccounts(fenced), fenced.AccountID,
 	)
-	if fenced.AccountWide || fenced.IsAdmin || r.readFence.SharedInAccount(typeSlug) {
+	if !memberRuleApplies(fenced) || r.readFence.SharedInAccount(typeSlug) {
 		return query
 	}
 	return query.Where(
@@ -183,6 +183,13 @@ func (r *ResourceRepository) scopeRead(
 			" IN (SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?))",
 		entities.InstanceAccountID, fenced.AgentID, fenced.AgentID, `%"read"%`,
 	)
+}
+
+// memberRuleApplies reports whether a fenced scope reads inside its account
+// by the per-member rule (creator, or a read grant) for a type not shared in
+// it. Work done for the whole account and an admin read every row of it.
+func memberRuleApplies(fenced *repositories.VisibilityScope) bool {
+	return !fenced.AccountWide && !fenced.IsAdmin
 }
 
 // personInFence reports whether a row that names no account is a person who
