@@ -277,13 +277,17 @@ func (s *sqliteLexicalIndex) searchAny(
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	snippets, err := s.anySnippets(ctx, q.Text, match, candidates)
+	snippets, err := s.anySnippets(ctx, q.Text, match, filter, filterArgs, candidates)
 	if err != nil {
 		return nil, err
 	}
 	hits := make([]repositories.LexicalHit, 0, len(candidates))
 	for _, c := range candidates {
-		hits = append(hits, repositories.LexicalHit{ID: c.id, TypeSlug: c.typeSlug, Snippet: snippets[c.id]})
+		snippet, ok := snippets[c.id]
+		if !ok {
+			continue // no longer passes the filters (Copilot review 6318969683)
+		}
+		hits = append(hits, repositories.LexicalHit{ID: c.id, TypeSlug: c.typeSlug, Snippet: snippet})
 	}
 	return hits, nil
 }
@@ -324,9 +328,13 @@ func (s *sqliteLexicalIndex) anyCandidates(
 	return out, nil
 }
 
-// anySnippets builds the snippet of each returned hit, by id.
+// anySnippets builds the snippet of each returned hit, by id. It is a second
+// read of the index, so it applies the same filters as the candidate query
+// (the type filter, the caller's scope and, armed, the account fence): a row
+// moved to another account and re-indexed between the two reads gets no
+// snippet, and the caller drops a hit with none (Copilot review 6318969683).
 func (s *sqliteLexicalIndex) anySnippets(
-	ctx context.Context, query, match string, page []sqliteAnyCandidate,
+	ctx context.Context, query, match, filter string, filterArgs []any, page []sqliteAnyCandidate,
 ) (map[string]string, error) {
 	ids := make([]string, 0, len(page))
 	for _, c := range page {
@@ -335,7 +343,8 @@ func (s *sqliteLexicalIndex) anySnippets(
 	var rows []lexicalRow
 	if err := s.db.WithContext(ctx).Raw(
 		"SELECT id, snippet(resource_search, 0, '', '', '…', 12) AS snippet "+
-			"FROM resource_search WHERE resource_search MATCH ? AND id IN ?", match, ids,
+			"FROM resource_search WHERE resource_search MATCH ? AND id IN ?"+filter,
+		append([]any{match, ids}, filterArgs...)...,
 	).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("lexical index: search %q: snippets: %w", query, err)
 	}

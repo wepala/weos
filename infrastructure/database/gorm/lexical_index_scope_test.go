@@ -684,3 +684,54 @@ func TestLexicalIndex_ReadFence_Postgres(t *testing.T) {
 	db, cfg := postgresScopeDB(t)
 	runFencedScopeCases(t, ProvideLexicalIndex(db, cfg, &testLogger{}), db)
 }
+
+// Copilot review 6318969683: the SQLite any-word search picks its page under
+// the read fence, then reads each hit's snippet in a second query. A record
+// that moves to another account and is re-indexed between the two must not
+// hand the first caller a snippet of its new account's text: the snippet
+// query applies the same fence, and a hit that no longer passes it is
+// dropped.
+func TestLexicalIndex_AnyWordSnippetsKeepTheFence_SQLite(t *testing.T) {
+	t.Parallel()
+	db := sqliteScopeDB(t)
+	idx := ProvideLexicalIndex(db, config.Default(), &testLogger{})
+	fencedScopeDB(t, db)
+	mustIndexRecord(t, idx, db, "urn:task:wexford", "task", "Wexford tide ledger", harbor)
+	idx.(interface{ SetReadFence(repositories.ReadFence) }).SetReadFence(
+		stubReadFence{armed: true, shared: map[string]bool{"task": true}})
+
+	moved := false
+	if err := db.Callback().Row().Before("gorm:row").Register("test:move_between_phases", func(tx *gormlib.DB) {
+		if moved || !strings.Contains(tx.Statement.SQL.String(), "snippet(") {
+			return
+		}
+		moved = true
+		ctx := context.Background()
+		if err := db.Session(&gormlib.Session{NewDB: true}).Model(&models.Resource{}).
+			Where("id = ?", "urn:task:wexford").Update("account_id", "cedar").Error; err != nil {
+			t.Errorf("move the record: %v", err)
+		}
+		if err := idx.Index(ctx, "urn:task:wexford", "task", "Wexford cedar private terms", cedar); err != nil {
+			t.Errorf("re-index the record: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "wexford", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !moved {
+		t.Fatal("the record was not moved between the two phases: the test would prove nothing")
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Snippet, "cedar") {
+			t.Errorf("harbor's any-word search read a snippet of cedar's text: %+v", h)
+		}
+	}
+	if len(hits) != 0 {
+		t.Errorf("a hit that no longer passes the fence was kept: %+v", hits)
+	}
+}

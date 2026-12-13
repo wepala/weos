@@ -48,6 +48,10 @@ var genericSortableColumns = map[string]bool{
 type cursorData struct {
 	Value string `json:"v"`
 	ID    string `json:"id"`
+	// Seek says the cursor carries no sort value because the reader may not
+	// see it (a reference label hideUnreadableLabels cleared): the next page
+	// reads the sort value of row ID from the table, server-side.
+	Seek bool `json:"s,omitempty"`
 }
 
 func encodeCursor(sortValue, id string) string {
@@ -2004,6 +2008,12 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 
 	if cursor != "" {
 		cd, err := decodeCursor(cursor)
+		if err == nil && cd.Seek {
+			cd.Value, err = r.seekSortValue(ctx, tableName, colName, typeSlug, cd.ID, scope)
+			if err != nil {
+				return repositories.PaginatedResponse[map[string]any]{}, err
+			}
+		}
 		if err == nil {
 			query = applyCursorCondition(query, colName, sortOrder, cd)
 		}
@@ -2023,6 +2033,15 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 	hasMore := len(rows) > limit
 	if hasMore {
 		rows = rows[:limit]
+	}
+	// The page's last row sorts by the value the table holds. When the label
+	// check below clears it, the cursor cannot carry it (the reader may not
+	// see it) and must not carry the id in its place (the next page would
+	// skip every row that sorts after it): it asks the next page to read the
+	// row's sort value server-side (Copilot review 6318969683).
+	var lastSortVal any
+	if len(rows) > 0 {
+		lastSortVal = rows[len(rows)-1][colName]
 	}
 	if err := r.hideUnreadableLabels(ctx, typeSlug, rows, scope); err != nil {
 		return repositories.PaginatedResponse[map[string]any]{}, err
@@ -2044,6 +2063,9 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 		}
 		nextCursor = encodeCursor(fmt.Sprint(sortVal), fmt.Sprint(row["id"]))
 	}
+	if len(rows) > 0 && lastSortVal != nil && rows[len(rows)-1][colName] == nil {
+		nextCursor = encodeSeekCursor(fmt.Sprint(rows[len(rows)-1]["id"]))
+	}
 	if !hasMore {
 		nextCursor = ""
 	}
@@ -2051,6 +2073,38 @@ func (r *ResourceRepository) findAllFlatFromProjection(
 	return repositories.PaginatedResponse[map[string]any]{
 		Data: result, Cursor: nextCursor, Limit: limit, HasMore: hasMore,
 	}, nil
+}
+
+// encodeSeekCursor is the cursor of a page whose last row's sort value the
+// reader may not see: it names the row, and the next page reads the value.
+func encodeSeekCursor(id string) string {
+	data, err := json.Marshal(cursorData{ID: id, Seek: true})
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+// seekSortValue reads, for a seek cursor, the sort value the table holds for
+// row id. The row is read under the listing's own scope, so a cursor can seek
+// only from a row the reader lists: a forged one naming a row she cannot list
+// (another account's) finds nothing, and the page seeks from the empty value,
+// as it does when the row was deleted between pages. The value is used in the
+// next page's WHERE clause and never returned.
+func (r *ResourceRepository) seekSortValue(
+	ctx context.Context, tableName, colName, typeSlug, id string, scope *repositories.VisibilityScope,
+) (string, error) {
+	query := r.db.WithContext(ctx).Table(tableName)
+	query = r.scopeRead(ctx, query, scope, typeSlug, "")
+	query = r.recordAgrees(ctx, query, scope, tableName, false)
+	var values []any
+	if err := query.Where("id = ?", id).Limit(1).Pluck(colName, &values).Error; err != nil {
+		return "", fmt.Errorf("read the sort position of %s in %s: %w", id, tableName, err)
+	}
+	if len(values) == 0 || values[0] == nil {
+		return "", nil
+	}
+	return fmt.Sprint(values[0]), nil
 }
 
 // genericFilterColumns are the canonical resources table's columns a

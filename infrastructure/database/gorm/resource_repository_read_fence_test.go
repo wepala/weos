@@ -17,6 +17,7 @@ package gorm
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"sort"
 	"strings"
@@ -649,5 +650,42 @@ func TestReadFence_UnarmedAFlatRowKeepsItsCachedLabel(t *testing.T) {
 	}
 	if got := row["courseIdDisplay"]; got != "Leave the firm by June" {
 		t.Errorf("unarmed read by id labels the course %v, want the cached name", got)
+	}
+}
+
+// Copilot review 6318969683: a flat listing sorted by a reference's cached
+// label built its cursor from the row after the label was cleared, so the
+// cursor carried the row's id in place of its sort value and the next page
+// skipped rows that sort after it, though has_more was true. Every row is
+// listed across the pages, and no cursor carries the hidden label.
+func TestReadFence_PagingByAHiddenLabelListsEveryRow(t *testing.T) {
+	t.Parallel()
+	repo := newLabelFenceRepo(t)
+	mara := asAgent(t.Context(), "mara", "acct-mara")
+	maraScope := &repositories.VisibilityScope{AgentID: "mara", AccountID: "acct-mara"}
+	for _, order := range []string{"asc", "desc"} {
+		opts := repositories.SortOptions{SortBy: "courseIdDisplay", SortOrder: order}
+		var listed []string
+		cursor := ""
+		for range 4 {
+			page, err := repo.FindAllByTypeFlat(mara, "course-instance", cursor, 1, opts, maraScope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range page.Data {
+				listed = append(listed, row["id"].(string))
+			}
+			if raw, err := base64.RawURLEncoding.DecodeString(page.Cursor); err != nil ||
+				strings.Contains(string(raw), "Leave the firm") {
+				t.Errorf("%s: a cursor carries the hidden label or does not decode: %q (%v)", order, raw, err)
+			}
+			if !page.HasMore {
+				break
+			}
+			cursor = page.Cursor
+		}
+		if len(listed) != 2 {
+			t.Errorf("%s: paging by the label listed %v, want both course instances", order, listed)
+		}
 	}
 }

@@ -24,6 +24,8 @@ import (
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/auth"
 )
 
 // Copilot review 6318165484: a record a person creates of an instance-scoped
@@ -165,5 +167,91 @@ func TestNotify_ARetryInAnotherOfTheRecipientsAccountsIsStillDeduplicated(t *tes
 		if who != "" {
 			t.Fatalf("the dedupe lookup ran as %q, want the system", who)
 		}
+	}
+}
+
+// accountSeenBehavior records the account the identity on each hook's context
+// acts in.
+type accountSeenBehavior struct {
+	entities.DefaultBehavior
+	seen map[string]string
+}
+
+func (b *accountSeenBehavior) record(ctx context.Context, hook string) {
+	if ident := auth.AgentFromCtx(ctx); ident != nil {
+		b.seen[hook] = ident.AgentID + "@" + ident.ActiveAccountID
+		return
+	}
+	b.seen[hook] = "system"
+}
+
+func (b *accountSeenBehavior) BeforeCreate(
+	ctx context.Context, data json.RawMessage, _ *entities.ResourceType,
+) (json.RawMessage, error) {
+	b.record(ctx, "BeforeCreate")
+	return data, nil
+}
+
+func (b *accountSeenBehavior) BeforeCreateCommit(ctx context.Context, _ *entities.Resource) error {
+	b.record(ctx, "BeforeCreateCommit")
+	return nil
+}
+
+func (b *accountSeenBehavior) AfterCreate(ctx context.Context, _ *entities.Resource) error {
+	b.record(ctx, "AfterCreate")
+	return nil
+}
+
+// Copilot review 6318969683: ACCOUNT_MODE=single stores a signed-in create
+// that names no account under the instance's one account. Once the fence is
+// armed, the type's behaviors must act in that account too: under the
+// caller's accountless identity every read a hook makes is refused with
+// ErrNoActiveAccount (the pantry's single-default hook then leaves two
+// defaults). Unarmed, and with ACCOUNT_MODE=off, the hooks see the caller's
+// identity as it is, and the caller's own context is never changed.
+func TestCreate_ArmedSingleModeAccountlessCreateRunsItsBehaviorsInTheStampedAccount(t *testing.T) {
+	cases := []struct {
+		name  string
+		mode  string
+		armed bool
+		want  string
+	}{
+		{"single armed", config.AccountModeSingle, true, "agent-jo@acct-harbor"},
+		{"single unarmed", config.AccountModeSingle, false, "agent-jo@"},
+		{"off", config.AccountModeOff, false, "agent-jo@"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := fixtureService(tc.mode)
+			reader := &fenceReader{accounts: []string{"acct-harbor"}}
+			if !tc.armed {
+				reader.ownerless = 1
+			}
+			svc.fence = NewAccountFence(tc.mode, reader, noopLogger{}, nil)
+			if _, err := svc.fence.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if svc.fence.Armed() != tc.armed {
+				t.Fatalf("fence armed = %v, want %v", svc.fence.Armed(), tc.armed)
+			}
+			b := &accountSeenBehavior{seen: map[string]string{}}
+			svc.behaviors = ResourceBehaviorRegistry{"category": b}
+
+			ident := &auth.Identity{AgentID: "agent-jo"}
+			ctx := auth.ContextWithAgent(context.Background(), ident)
+			if _, err := svc.Create(ctx, CreateResourceCommand{
+				TypeSlug: "category", Data: json.RawMessage(`{"name":"Groceries"}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, hook := range []string{"BeforeCreate", "BeforeCreateCommit", "AfterCreate"} {
+				if b.seen[hook] != tc.want {
+					t.Errorf("%s ran as %q, want %q", hook, b.seen[hook], tc.want)
+				}
+			}
+			if ident.ActiveAccountID != "" || auth.AgentFromCtx(ctx).ActiveAccountID != "" {
+				t.Errorf("the caller's identity was changed: it acts in %q", ident.ActiveAccountID)
+			}
+		})
 	}
 }

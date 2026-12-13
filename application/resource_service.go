@@ -306,9 +306,12 @@ func (s *resourceService) Create(
 		}
 	}
 
-	behavior := s.behaviorFor(ctx, rt)
+	// The type's behaviors act in the account the record is stored under.
+	// The caller's own context is left as it is.
+	hookCtx := s.behaviorContext(ctx, accountID)
+	behavior := s.behaviorFor(hookCtx, rt)
 
-	data, err := behavior.BeforeCreate(ctx, cmd.Data, rt)
+	data, err := behavior.BeforeCreate(hookCtx, cmd.Data, rt)
 	if err != nil {
 		return nil, fmt.Errorf("behavior BeforeCreate rejected: %w", err)
 	}
@@ -361,7 +364,7 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("failed to record resource published event: %w", err)
 	}
 
-	if err := behavior.BeforeCreateCommit(ctx, entity); err != nil {
+	if err := behavior.BeforeCreateCommit(hookCtx, entity); err != nil {
 		return nil, fmt.Errorf("behavior BeforeCreateCommit rejected: %w", err)
 	}
 
@@ -374,13 +377,34 @@ func (s *resourceService) Create(
 	}
 
 	// Inside a WriteBatch chunk this runs once the chunk has committed.
-	s.afterCommit(ctx, func(ctx context.Context) {
+	s.afterCommit(hookCtx, func(ctx context.Context) {
 		if err := behavior.AfterCreate(ctx, entity); err != nil {
 			s.logger.Error(ctx, "behavior AfterCreate failed", "id", entity.GetID(), "error", err)
 		}
 		s.logger.Info(ctx, "resource created", "id", entity.GetID(), "type", cmd.TypeSlug)
 	})
 	return entity, nil
+}
+
+// behaviorContext is ctx for the behaviors of a create stored under
+// accountID. It differs from ctx in one case only: the fence is armed and
+// ACCOUNT_MODE=single stored the create of a signed-in caller who acts in no
+// account under the instance's one account. The hooks then act as that caller
+// in that account, on a copy of the identity: under the accountless identity
+// every read a hook makes is refused with ErrNoActiveAccount, so a hook that
+// keeps an invariant (one default pantry) silently fails to (Copilot review
+// 6318969683). Unarmed, and with ACCOUNT_MODE=off, nothing changes; a record
+// of the instance's own is not an account a person acts in.
+func (s *resourceService) behaviorContext(ctx context.Context, accountID string) context.Context {
+	ident := auth.AgentFromCtx(ctx)
+	if ident == nil || ident.ActiveAccountID != "" || accountID == "" ||
+		accountID == InstanceAccountID || !s.fence.Armed() {
+		return ctx
+	}
+	clone := *ident
+	clone.AccountIDs = append(append([]string(nil), ident.AccountIDs...), accountID)
+	clone.ActiveAccountID = accountID
+	return auth.ContextWithAgent(ctx, &clone)
 }
 
 // buildVisibilityScope is the read scope of a listing: ScopeFromContext, which
