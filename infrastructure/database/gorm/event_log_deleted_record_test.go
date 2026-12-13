@@ -67,6 +67,14 @@ import (
 //     by dana in acct-dana and deleted there.
 //   - mara-afterlife: mara's in acct-mara, deleted; an event stamped
 //     acct-dana follows the deletion.
+//   - mara-txdelete: deleted as the resource service deletes (finding
+//     wm-uwretl): Resource.Deleted, Triple.Deleted and Resource.Published in
+//     one transaction.
+//   - mara-txupdated, mara-txlater, mara-txstamp, mara-txnone: a deletion
+//     followed by an event that is not the deletion's own — a Resource.Updated
+//     in its transaction, a Resource.Published in a later one, a
+//     Triple.Deleted stamped by another account, and events with no
+//     transaction to tie them to the deletion.
 func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *EventLogRepository {
 	t.Helper()
 	resources := newFenceRepoOn(t, db, fence)
@@ -129,7 +137,9 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 		t.Fatal(err)
 	}
 
-	hand := func(aggregate string, payloads ...[2]any) {
+	// handTx stores events of aggregate written by hand: each is its type,
+	// its payload, and the transaction it was committed in ("" for none).
+	handTx := func(aggregate string, payloads ...[3]any) {
 		t.Helper()
 		base := time.Now()
 		events := make([]pericarpdomain.EventEnvelope[any], 0, len(payloads))
@@ -137,10 +147,18 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 			events = append(events, pericarpdomain.EventEnvelope[any]{
 				ID:          fmt.Sprintf("%s#%d", aggregate, i+1),
 				AggregateID: aggregate, EventType: p[0].(string), Payload: p[1], SequenceNo: i + 1,
-				Created: base.Add(time.Duration(i) * time.Millisecond),
+				TransactionID: p[2].(string), Created: base.Add(time.Duration(i) * time.Millisecond),
 			})
 		}
 		appendAll(aggregate, events)
+	}
+	hand := func(aggregate string, payloads ...[2]any) {
+		t.Helper()
+		withTx := make([][3]any, 0, len(payloads))
+		for _, p := range payloads {
+			withTx = append(withTx, [3]any{p[0], p[1], ""})
+		}
+		handTx(aggregate, withTx...)
 	}
 	hand("urn:task:mara-legacy",
 		[2]any{"Resource.Created", map[string]any{"TypeSlug": "task", "CreatedBy": "mara", "AccountID": "acct-mara"}},
@@ -171,6 +189,29 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 		[2]any{"Resource.Created", created("mara", "acct-mara")},
 		[2]any{"Resource.Deleted", stamped("acct-mara")},
 		[2]any{"Resource.Updated", stamped("acct-dana")})
+	// The resource service's delete (stageDelete) commits Resource.Deleted, a
+	// Triple.Deleted per triple and Resource.Published in one transaction.
+	handTx("urn:task:mara-txdelete",
+		[3]any{"Resource.Created", created("mara", "acct-mara"), "tx-c"},
+		[3]any{"Resource.Deleted", stamped("acct-mara"), "tx-d"},
+		[3]any{"Triple.Deleted", stamped("acct-mara"), "tx-d"},
+		[3]any{"Resource.Published", stamped("acct-mara"), "tx-d"})
+	handTx("urn:task:mara-txupdated",
+		[3]any{"Resource.Created", created("mara", "acct-mara"), "tx-c"},
+		[3]any{"Resource.Deleted", stamped("acct-mara"), "tx-d"},
+		[3]any{"Resource.Updated", stamped("acct-mara"), "tx-d"})
+	handTx("urn:task:mara-txlater",
+		[3]any{"Resource.Created", created("mara", "acct-mara"), "tx-c"},
+		[3]any{"Resource.Deleted", stamped("acct-mara"), "tx-d"},
+		[3]any{"Resource.Published", stamped("acct-mara"), "tx-later"})
+	handTx("urn:task:mara-txstamp",
+		[3]any{"Resource.Created", created("mara", "acct-mara"), "tx-c"},
+		[3]any{"Resource.Deleted", stamped("acct-mara"), "tx-d"},
+		[3]any{"Triple.Deleted", stamped("acct-dana"), "tx-d"})
+	handTx("urn:task:mara-txnone",
+		[3]any{"Resource.Created", created("mara", "acct-mara"), ""},
+		[3]any{"Resource.Deleted", stamped("acct-mara"), ""},
+		[3]any{"Resource.Published", stamped("acct-mara"), ""})
 
 	log := &EventLogRepository{db: db}
 	log.SetResourceRepository(resources)
@@ -178,7 +219,7 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 }
 
 // deletedRecordEvents is every event deletedRecordLog stores.
-const deletedRecordEvents = 32
+const deletedRecordEvents = 48
 
 // recalledEvents names each recalled event aggregate:type, with the URN's
 // "urn:task:" and the type's "Resource." trimmed, sorted.
@@ -227,7 +268,8 @@ func deletedEventID(t *testing.T, db *gorm.DB, aggregate string) string {
 const maraRecallsInHerAccount = "mara-1:Created," +
 	"mara-adopted:AccountAdopted,mara-adopted:Created,mara-adopted:Deleted," +
 	"mara-gone:Created,mara-gone:Deleted,mara-gone:Updated," +
-	"mara-legacy:Created,mara-legacy:Deleted,mara-legacy:Updated"
+	"mara-legacy:Created,mara-legacy:Deleted,mara-legacy:Updated," +
+	"mara-txdelete:Created,mara-txdelete:Deleted,mara-txdelete:Published,mara-txdelete:Triple.Deleted"
 
 // checkCreatorRecallsTheDeletedRecord is the owner's case, the other
 // member's, and the cross-account case on db, an empty database of either
@@ -374,7 +416,8 @@ func TestEventLog_ArmedADeletedRecordFailsClosed(t *testing.T) {
 	t.Parallel()
 	log := deletedRecordLog(t, newTestDB(t), stubReadFence{armed: true, shared: map[string]bool{}})
 	got := recallAll(t, log, asAgent(t.Context(), "mara", "acct-mara"))
-	for _, hidden := range []string{"mara-orphan:", "nobody-gone:", "mara-movedout:", "mara-recreated:", "mara-afterlife:"} {
+	for _, hidden := range []string{"mara-orphan:", "nobody-gone:", "mara-movedout:", "mara-recreated:", "mara-afterlife:",
+		"mara-txupdated:", "mara-txlater:", "mara-txstamp:", "mara-txnone:"} {
 		if strings.Contains(got, hidden) {
 			t.Errorf("mara in acct-mara = %s, want no %s", got, hidden)
 		}

@@ -110,21 +110,33 @@ func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, e
 
 // The stored names of the resource events the deleted-record rule reads.
 var (
-	resourceCreatedEventType = entities.ResourceCreated{}.EventType()
-	resourceDeletedEventType = entities.ResourceDeleted{}.EventType()
+	resourceCreatedEventType   = entities.ResourceCreated{}.EventType()
+	resourceDeletedEventType   = entities.ResourceDeleted{}.EventType()
+	resourcePublishedEventType = entities.ResourcePublished{}.EventType()
+	tripleDeletedEventType     = entities.TripleDeleted{}.EventType()
 )
 
 // deletedRecordsCreatedBy is the subquery of the deleted records whose
 // creator is the person scope names. An aggregate is one when all of these
 // hold:
 //
-//   - its last event is a Resource.Deleted stamped with the scope's account:
-//     the record was in her account when it was deleted, which is where its
-//     live row showed her its whole history;
+//   - it has a Resource.Deleted stamped with the scope's account, and every
+//     event after it is that deletion's own: the record was in her account
+//     when it was deleted, which is where its live row showed her its whole
+//     history;
 //   - it has no row in resources (a live row is the account rule's to judge);
 //   - its event 1 is a Resource.Created naming that person as the creator,
 //     and it has no other Resource.Created: an id created a second time could
 //     carry another person's history under her creation, so it stays hidden.
+//
+// A deletion's own events are the ones the resource service's delete
+// (stageDelete, the one writer of Resource.Deleted) commits with it: a
+// Triple.Deleted per triple the record held, then Resource.Published. They
+// are tied to it exactly — the same non-empty transaction id, one of those
+// two types, and the same account stamp (finding wm-uwretl). Any other event
+// after the deletion — a Resource.Created or Resource.Updated, an event of a
+// later transaction, an event stamped by another account, or an event with
+// no transaction to tie it — hides the record whole.
 //
 // It is nil when the scope names no person, or is work done for the whole
 // account: the rule is the creator's alone. A record whose first event is
@@ -150,7 +162,10 @@ func (r *EventLogRepository) deletedRecordsCreatedBy(
 			resourceDeletedEventType, scope.AccountID).
 		Where("NOT EXISTS (SELECT 1 FROM resources WHERE resources.id = d.aggregate_id)").
 		Where("NOT EXISTS (SELECT 1 FROM events AS l WHERE l.aggregate_id = d.aggregate_id"+
-			" AND l.sequence_no > d.sequence_no)").
+			" AND l.sequence_no > d.sequence_no AND NOT (COALESCE(d.transaction_id, '') <> ''"+
+			" AND COALESCE(l.transaction_id, '') = d.transaction_id AND l.event_type IN (?, ?)"+
+			" AND COALESCE("+payloadFieldOf(r.db, "l", "AccountID")+", '') = ?))",
+			tripleDeletedEventType, resourcePublishedEventType, scope.AccountID).
 		Where("EXISTS (SELECT 1 FROM events AS c WHERE c.aggregate_id = d.aggregate_id AND c.sequence_no = 1"+
 			" AND c.event_type = ? AND "+payloadFieldOf(r.db, "c", "CreatedBy")+" = ?)",
 			resourceCreatedEventType, scope.AgentID).
