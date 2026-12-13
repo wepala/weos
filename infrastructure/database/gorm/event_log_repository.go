@@ -84,12 +84,12 @@ func (r *EventLogRepository) Fenced() bool {
 // An event is recalled when its aggregate's record is in the caller's own
 // account (ResourceRepository.accountRecordIDs). A deleted record has no row
 // there, so its history would leave its owner's recall with it. Finding
-// wm-u3jhal ruled that it stays for the person who created it: an event of a
-// deleted record (deletedRecordsCreatedBy) is recalled when the account
-// stamped on the event is the caller's account. Everyone else — another
-// member, an admin, a read grant, work done for the whole account, another
-// account — still gets nothing about it. An event with no stamp, or of a
-// record whose creator cannot be read, stays hidden.
+// wm-u3jhal ruled that it stays for the person who created it: the whole
+// history of a record she created and that was deleted in her account
+// (deletedRecordsCreatedBy) is recalled, as the live record's whole history
+// was, adopted and pre-stamp events included (finding wm-qqpww7). Everyone
+// else — another member, an admin, a read grant, work done for the whole
+// account, another account — still gets nothing about it.
 func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, error) {
 	if r.resources == nil {
 		return q, nil
@@ -104,11 +104,8 @@ func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, e
 	}
 	// One IN over both sets, at the top level, so PostgreSQL semi-joins it
 	// and reads events through the aggregate_id index; an IN inside an OR it
-	// can only test row by row, over the whole log (finding wm-6caw6j). The
-	// stamp is then a filter on the rows that index already found.
-	return q.Where("aggregate_id IN (? UNION ALL ?)", sub, created).
-		Where("(aggregate_id IN (?) OR "+payloadFieldOf(r.db, "events", "AccountID")+" = ?)",
-			sub, scope.AccountID), nil
+	// can only test row by row, over the whole log (finding wm-6caw6j).
+	return q.Where("aggregate_id IN (? UNION ALL ?)", sub, created), nil
 }
 
 // The stored names of the resource events the deleted-record rule reads.
@@ -118,12 +115,21 @@ var (
 )
 
 // deletedRecordsCreatedBy is the subquery of the deleted records whose
-// creator is the person scope names: every aggregate with a Resource.Deleted
-// stamped with the scope's account, that has no row in resources, and whose
-// first event is a Resource.Created naming that person as its creator. It is
-// nil when the scope names no person, or is work done for the whole account:
-// the rule is the creator's alone. A record whose first event is gone or is
-// not its Resource.Created has no creator it can read, and stays hidden.
+// creator is the person scope names. An aggregate is one when all of these
+// hold:
+//
+//   - its last event is a Resource.Deleted stamped with the scope's account:
+//     the record was in her account when it was deleted, which is where its
+//     live row showed her its whole history;
+//   - it has no row in resources (a live row is the account rule's to judge);
+//   - its event 1 is a Resource.Created naming that person as the creator,
+//     and it has no other Resource.Created: an id created a second time could
+//     carry another person's history under her creation, so it stays hidden.
+//
+// It is nil when the scope names no person, or is work done for the whole
+// account: the rule is the creator's alone. A record whose first event is
+// gone or is not its Resource.Created has no creator it can read, and stays
+// hidden.
 //
 // Its cost is bounded by the caller's own account's deletions, not by the
 // log or the instance (finding wm-6caw6j). The deletions are found through
@@ -143,9 +149,13 @@ func (r *EventLogRepository) deletedRecordsCreatedBy(
 		Where("d.event_type = ? AND "+payloadFieldOf(r.db, "d", "AccountID")+" = ?",
 			resourceDeletedEventType, scope.AccountID).
 		Where("NOT EXISTS (SELECT 1 FROM resources WHERE resources.id = d.aggregate_id)").
+		Where("NOT EXISTS (SELECT 1 FROM events AS l WHERE l.aggregate_id = d.aggregate_id"+
+			" AND l.sequence_no > d.sequence_no)").
 		Where("EXISTS (SELECT 1 FROM events AS c WHERE c.aggregate_id = d.aggregate_id AND c.sequence_no = 1"+
 			" AND c.event_type = ? AND "+payloadFieldOf(r.db, "c", "CreatedBy")+" = ?)",
-			resourceCreatedEventType, scope.AgentID)
+			resourceCreatedEventType, scope.AgentID).
+		Where("NOT EXISTS (SELECT 1 FROM events AS again WHERE again.aggregate_id = d.aggregate_id"+
+			" AND again.sequence_no > 1 AND again.event_type = ?)", resourceCreatedEventType)
 }
 
 // EventLogRepositoryResult holds the repository for Fx injection.

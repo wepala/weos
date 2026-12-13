@@ -18,6 +18,7 @@ package gorm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"sort"
@@ -59,6 +60,13 @@ import (
 //     events carried their account, so it has no stamp.
 //   - mara-orphan: an update and a deletion stamped acct-mara with no
 //     Resource.Created, so no creator can be read.
+//   - mara-adopted: mara's in acct-old, adopted into acct-mara, deleted there.
+//   - mara-movedout: mara's in acct-mara, adopted into acct-dana, deleted
+//     there.
+//   - mara-recreated: mara's in acct-mara, deleted; its id then created again
+//     by dana in acct-dana and deleted there.
+//   - mara-afterlife: mara's in acct-mara, deleted; an event stamped
+//     acct-dana follows the deletion.
 func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *EventLogRepository {
 	t.Helper()
 	resources := newFenceRepoOn(t, db, fence)
@@ -127,7 +135,7 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 		events := make([]pericarpdomain.EventEnvelope[any], 0, len(payloads))
 		for i, p := range payloads {
 			events = append(events, pericarpdomain.EventEnvelope[any]{
-				ID:          aggregate + "#" + p[0].(string),
+				ID:          fmt.Sprintf("%s#%d", aggregate, i+1),
 				AggregateID: aggregate, EventType: p[0].(string), Payload: p[1], SequenceNo: i + 1,
 				Created: base.Add(time.Duration(i) * time.Millisecond),
 			})
@@ -141,6 +149,28 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 	hand("urn:task:mara-orphan",
 		[2]any{"Resource.Updated", map[string]any{"Data": map[string]any{"name": "y"}, "AccountID": "acct-mara"}},
 		[2]any{"Resource.Deleted", map[string]any{"AccountID": "acct-mara"}})
+	created := func(by, account string) map[string]any {
+		return map[string]any{"TypeSlug": "task", "CreatedBy": by, "AccountID": account}
+	}
+	stamped := func(account string) map[string]any { return map[string]any{"AccountID": account} }
+	adopted := func(from, to string) map[string]any { return map[string]any{"FromAccountID": from, "AccountID": to} }
+	hand("urn:task:mara-adopted",
+		[2]any{"Resource.Created", created("mara", "acct-old")},
+		[2]any{"Resource.AccountAdopted", adopted("acct-old", "acct-mara")},
+		[2]any{"Resource.Deleted", stamped("acct-mara")})
+	hand("urn:task:mara-movedout",
+		[2]any{"Resource.Created", created("mara", "acct-mara")},
+		[2]any{"Resource.AccountAdopted", adopted("acct-mara", "acct-dana")},
+		[2]any{"Resource.Deleted", stamped("acct-dana")})
+	hand("urn:task:mara-recreated",
+		[2]any{"Resource.Created", created("mara", "acct-mara")},
+		[2]any{"Resource.Deleted", stamped("acct-mara")},
+		[2]any{"Resource.Created", created("dana", "acct-dana")},
+		[2]any{"Resource.Deleted", stamped("acct-dana")})
+	hand("urn:task:mara-afterlife",
+		[2]any{"Resource.Created", created("mara", "acct-mara")},
+		[2]any{"Resource.Deleted", stamped("acct-mara")},
+		[2]any{"Resource.Updated", stamped("acct-dana")})
 
 	log := &EventLogRepository{db: db}
 	log.SetResourceRepository(resources)
@@ -148,7 +178,7 @@ func deletedRecordLog(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *
 }
 
 // deletedRecordEvents is every event deletedRecordLog stores.
-const deletedRecordEvents = 19
+const deletedRecordEvents = 32
 
 // recalledEvents names each recalled event aggregate:type, with the URN's
 // "urn:task:" and the type's "Resource." trimmed, sorted.
@@ -184,17 +214,20 @@ func deletedEventID(t *testing.T, db *gorm.DB, aggregate string) string {
 	t.Helper()
 	var id string
 	if err := db.Table("events").Select("id").
-		Where("aggregate_id = ? AND event_type = ?", aggregate, "Resource.Deleted").Scan(&id).Error; err != nil || id == "" {
+		Where("aggregate_id = ? AND event_type = ?", aggregate, "Resource.Deleted").Limit(1).Scan(&id).Error; err != nil || id == "" {
 		t.Fatalf("the deletion of %s = %q, %v", aggregate, id, err)
 	}
 	return id
 }
 
 // Mara's recall in acct-mara under a member-private fence: her live record,
-// and every stamped event of the records she created there and deleted.
+// and the whole history of each record she created that was deleted in
+// acct-mara (finding wm-qqpww7) — its creation before an adoption, and an
+// event stored before events carried their account, included.
 const maraRecallsInHerAccount = "mara-1:Created," +
+	"mara-adopted:AccountAdopted,mara-adopted:Created,mara-adopted:Deleted," +
 	"mara-gone:Created,mara-gone:Deleted,mara-gone:Updated," +
-	"mara-legacy:Created,mara-legacy:Deleted"
+	"mara-legacy:Created,mara-legacy:Deleted,mara-legacy:Updated"
 
 // checkCreatorRecallsTheDeletedRecord is the owner's case, the other
 // member's, and the cross-account case on db, an empty database of either
@@ -331,20 +364,26 @@ func TestEventLog_ArmedADeletedRecordStaysHiddenFromEveryoneButItsCreator(t *tes
 }
 
 // TestEventLog_ArmedADeletedRecordFailsClosed pins that the creator's recall
-// of a deleted record fails closed: an event with no stamped account
-// (mara-legacy's update) and a history whose creator cannot be read
-// (mara-orphan) stay hidden, as does a record written with no creator.
+// of a deleted record fails closed (finding wm-qqpww7): a history whose
+// creator cannot be read (mara-orphan), a record written with no creator, a
+// record deleted in another account (mara-movedout), an id created a second
+// time (mara-recreated) and a deletion that is not the record's last event
+// (mara-afterlife) stay hidden whole, so nothing another account stamped is
+// recalled through the creator's rule.
 func TestEventLog_ArmedADeletedRecordFailsClosed(t *testing.T) {
 	t.Parallel()
 	log := deletedRecordLog(t, newTestDB(t), stubReadFence{armed: true, shared: map[string]bool{}})
 	got := recallAll(t, log, asAgent(t.Context(), "mara", "acct-mara"))
-	for _, hidden := range []string{"mara-legacy:Updated", "mara-orphan:", "nobody-gone:"} {
+	for _, hidden := range []string{"mara-orphan:", "nobody-gone:", "mara-movedout:", "mara-recreated:", "mara-afterlife:"} {
 		if strings.Contains(got, hidden) {
 			t.Errorf("mara in acct-mara = %s, want no %s", got, hidden)
 		}
 	}
-	if !strings.Contains(got, "mara-legacy:Deleted") {
-		t.Errorf("mara in acct-mara = %s, want the stamped events of mara-legacy", got)
+	dana := recallAll(t, log, asAgent(t.Context(), "dana", "acct-dana"))
+	for _, hidden := range []string{"mara-movedout:", "mara-recreated:", "mara-afterlife:"} {
+		if strings.Contains(dana, hidden) {
+			t.Errorf("dana in acct-dana = %s, want no %s: she did not create it", dana, hidden)
+		}
 	}
 }
 
@@ -416,7 +455,7 @@ func TestEventLog_DeletedRecordRecallSearchesByIndex(t *testing.T) {
 			t.Errorf("fenced recall plan = %s\nwant %q", joined, want)
 		}
 	}
-	for _, scan := range []string{"SCAN events", "SCAN d", "SCAN c"} {
+	for _, scan := range []string{"SCAN events", "SCAN d", "SCAN c", "SCAN l", "SCAN again"} {
 		if strings.Contains(joined, scan) {
 			t.Errorf("fenced recall plan = %s\nwant no %q", joined, scan)
 		}
