@@ -87,3 +87,33 @@ func TestSoftAuth_ActsInTheAccountTheRequestNames(t *testing.T) {
 		}
 	}
 }
+
+// warnLog keeps each Warn message.
+type warnLog struct {
+	nopLogger
+	warns []string
+}
+
+func (l *warnLog) Warn(_ context.Context, msg string, _ ...any) { l.warns = append(l.warns, msg) }
+
+// Finding wm-ezv5ob: an X-Dev-Account naming an account the dev user is not a
+// member of was ignored silently, so a test or a developer acting "in" it read
+// her own account's records and could not tell. The request still acts in her
+// own account, and the ignored header is logged once per person and account,
+// not once per request.
+func TestSoftAuth_LogsAnAccountHeaderItIgnores(t *testing.T) {
+	log := &warnLog{}
+	mw := SoftAuth(softCreds{}, softAgents{}, softAccounts{}, log)
+	for i := 0; i < 3; i++ {
+		e := echo.New()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("X-Dev-Account", "acct-someone-else")
+		c := e.NewContext(req, httptest.NewRecorder())
+		if err := mw(func(echo.Context) error { return nil })(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(log.warns) != 1 {
+		t.Fatalf("three requests naming an account she is not in logged %d warning(s) %q, want one", len(log.warns), log.warns)
+	}
+}
