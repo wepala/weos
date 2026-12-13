@@ -24,11 +24,16 @@ type AccountFenceReader interface {
 	// one member, in id order. An account with no member cannot be signed in
 	// to, so it does not count as an account the instance holds.
 	AccountsWithMembers(ctx context.Context) ([]string, error)
-	// CountOwnerless returns how many live resources name no account.
+	// CountOwnerless returns how many live resources name no account: the
+	// canonical records that name none, and the owned records with a row in
+	// a resource type's projection table that names none — the set a
+	// sole-account adoption gives an account or fills. It is the length of
+	// FindOwnerless with no bound.
 	CountOwnerless(ctx context.Context) (int, error)
-	// FindOwnerless returns the live resources that name no account, whoever
-	// created them, in type and then id order. limit bounds the result; zero
-	// or less means no bound.
+	// FindOwnerless returns the resources CountOwnerless counts, whoever
+	// created them, in type and then id order; an owned record whose
+	// projection row names no account carries its record's owner in
+	// RecordAccountID. limit bounds the result; zero or less means no bound.
 	FindOwnerless(ctx context.Context, limit int) ([]OwnerlessResource, error)
 	// AccountTables returns every table of the store, in name order, with
 	// whether it has an account column, how many of its rows name no

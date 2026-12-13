@@ -37,6 +37,13 @@ func newPurgeFixture(t *testing.T) *purgeFixture {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	return newPurgeFixtureOn(t, db)
+}
+
+// newPurgeFixtureOn lays the fixture's store out on db, an empty database of
+// either dialect.
+func newPurgeFixtureOn(t *testing.T, db *gorm.DB) *purgeFixture {
+	t.Helper()
 	if err := db.AutoMigrate(
 		&esinfra.GormEventModel{}, &subscriptions.GormParkedEventModel{},
 		&authmodels.AgentModel{}, &authmodels.CredentialModel{}, &authmodels.PasswordCredentialModel{},
@@ -50,7 +57,11 @@ func newPurgeFixture(t *testing.T) *purgeFixture {
 		t.Fatalf("migrate: %v", err)
 	}
 	// The casbin gorm adapter's table, by name: the purge reads it by name too.
-	if err := db.Exec("CREATE TABLE casbin_rule (id INTEGER PRIMARY KEY, ptype TEXT, v0 TEXT, v1 TEXT, v2 TEXT, v3 TEXT, v4 TEXT, v5 TEXT)").Error; err != nil {
+	idCol := "id INTEGER PRIMARY KEY"
+	if db.Name() == "postgres" {
+		idCol = "id SERIAL PRIMARY KEY"
+	}
+	if err := db.Exec("CREATE TABLE casbin_rule (" + idCol + ", ptype TEXT, v0 TEXT, v1 TEXT, v2 TEXT, v3 TEXT, v4 TEXT, v5 TEXT)").Error; err != nil {
 		t.Fatalf("create casbin_rule: %v", err)
 	}
 	pm := &projectionManager{db: db, logger: &testLogger{}}

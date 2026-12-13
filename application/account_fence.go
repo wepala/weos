@@ -412,11 +412,28 @@ func (f *AccountFence) Armed() bool {
 	return f != nil && f.mode != config.AccountModeOff && f.armed.Load()
 }
 
+// ownerlessProber is a fence reader that can say whether any record has no
+// account without counting them: one existence probe per table.
+type ownerlessProber interface {
+	HasOwnerless(ctx context.Context) (bool, error)
+}
+
 // Refresh counts the records with no account and arms the fence when there
-// are none. It returns the count.
+// are none. It returns the count. A reader that can probe is asked first, so
+// a clean instance — every boot of one — is armed without a count.
 func (f *AccountFence) Refresh(ctx context.Context) (int, error) {
 	if f == nil || f.reader == nil {
 		return 0, nil
+	}
+	if p, ok := f.reader.(ownerlessProber); ok {
+		holds, err := p.HasOwnerless(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("account fence: probe for the records with no account: %w", err)
+		}
+		if !holds {
+			f.armed.Store(f.mode != config.AccountModeOff)
+			return 0, nil
+		}
 	}
 	n, err := f.reader.CountOwnerless(ctx)
 	if err != nil {

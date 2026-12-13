@@ -209,6 +209,39 @@ func TestAccountFence_ArmsOnlyWhenNoRecordIsWithoutAnAccount(t *testing.T) {
 	}
 }
 
+// probingReader answers the existence probe, and counts the calls to the
+// count it stands in for.
+type probingReader struct {
+	fenceReader
+	holds  bool
+	counts int
+}
+
+func (r *probingReader) HasOwnerless(context.Context) (bool, error) { return r.holds, nil }
+func (r *probingReader) CountOwnerless(ctx context.Context) (int, error) {
+	r.counts++
+	return r.fenceReader.CountOwnerless(ctx)
+}
+
+// Finding wm-zmp5op: the start arms the fence on every boot, and needs only
+// whether anything is ownerless. With a reader that can probe, a clean
+// instance is armed without a count; one that holds ownerless records is
+// still counted, so the start's log can say how many.
+func TestAccountFence_RefreshProbesBeforeItCounts(t *testing.T) {
+	reader := &probingReader{fenceReader: fenceReader{accounts: []string{"acct-a"}}}
+	fence := NewAccountFence(config.AccountModeSingle, reader, &errorLog{}, nil)
+	if n, err := fence.Refresh(context.Background()); err != nil || n != 0 || !fence.Armed() {
+		t.Fatalf("a clean instance: n=%d err=%v armed=%v, want armed with none", n, err, fence.Armed())
+	}
+	if reader.counts != 0 {
+		t.Fatalf("a clean instance was counted %d time(s); the probe alone answers it", reader.counts)
+	}
+	reader.holds, reader.ownerless = true, 4
+	if n, err := fence.Refresh(context.Background()); err != nil || n != 4 || fence.Armed() {
+		t.Fatalf("an instance with 4 ownerless: n=%d err=%v armed=%v, want 4 and unarmed", n, err, fence.Armed())
+	}
+}
+
 func TestAccountFence_SessionAccount(t *testing.T) {
 	single, _ := newFence(config.AccountModeSingle, "acct-a")
 	if got, err := single.SessionAccount(context.Background(), ""); err != nil || got != "acct-a" {
