@@ -27,6 +27,7 @@ import (
 	"github.com/wepala/weos/v3/domain/repositories"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
+	"gorm.io/gorm"
 )
 
 // stubReadFence is the account fence as the repository reads it: armed or
@@ -57,7 +58,12 @@ func asAgent(ctx context.Context, agent, account string) context.Context {
 // owns.
 func newFenceRepo(t *testing.T, fence repositories.ReadFence) *ResourceRepository {
 	t.Helper()
-	db := newTestDB(t)
+	return newFenceRepoOn(t, newTestDB(t), fence)
+}
+
+// newFenceRepoOn is newFenceRepo on db, an empty database of either dialect.
+func newFenceRepoOn(t *testing.T, db *gorm.DB, fence repositories.ReadFence) *ResourceRepository {
+	t.Helper()
 	// The people of each account (pericarp's table): jo is Mara's partner.
 	for _, stmt := range []string{
 		"CREATE TABLE account_members (account_id TEXT, agent_id TEXT, role_id TEXT)",

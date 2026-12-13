@@ -247,23 +247,27 @@ func memberRuleApplies(fenced *repositories.VisibilityScope) bool {
 // records, with the per-member rule of each record's type. It is what an
 // event-log read is fenced by (story wm-lj4hjr.4, decision 3): an event is the
 // caller's when its aggregate's record is in her account, so adopted history
-// counts and no payload is parsed. ok is false when the read is not fenced —
-// the fence is unarmed, or the caller is the system — and the event log then
-// reads as it always did. An agent acting in no account is refused.
-func (r *ResourceRepository) accountRecordIDs(ctx context.Context) (sub *gorm.DB, ok bool, err error) {
+// counts. A record that no longer has a row (it was deleted) is the event
+// log's own rule (EventLogRepository.fence, finding wm-u3jhal). scope is the
+// caller's fenced scope. ok is false when the read is not fenced — the fence
+// is unarmed, or the caller is the system — and the event log then reads as
+// it always did. An agent acting in no account is refused.
+func (r *ResourceRepository) accountRecordIDs(
+	ctx context.Context,
+) (sub *gorm.DB, scope *repositories.VisibilityScope, ok bool, err error) {
 	if !r.fenceArmed() {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
-	scope := r.readFence.ScopeFromContext(ctx)
+	scope = r.readFence.ScopeFromContext(ctx)
 	if scope == nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	if err := noActiveAccount(scope); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	q := r.db.WithContext(ctx).Table("resources").Select("id")
 	q = r.scopeRead(ctx, q, scope, "", "")
-	return q.Where("account_id = ?", scope.AccountID), true, nil
+	return q.Where("account_id = ?", scope.AccountID), scope, true, nil
 }
 
 // recordAgrees leaves out of a fenced read of the projection table table a
