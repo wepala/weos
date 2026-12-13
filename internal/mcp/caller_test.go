@@ -196,15 +196,36 @@ func TestRequestCaller_ACallWhoseRequestHasEndedIsRefused(t *testing.T) {
 	}
 }
 
-// guarded runs AccountGuard(mode) over a tool call on ctx and reports the
-// refusal's text, or "" when the tool ran.
+// fence is the account fence the guard reads: a mode, and whether the
+// instance's history is fully owned. armed can change between calls.
+type fence struct {
+	mode  string
+	armed atomic.Bool
+}
+
+func (f *fence) Mode() string { return f.mode }
+func (f *fence) Armed() bool  { return f.mode != config.AccountModeOff && f.armed.Load() }
+
+func armed(mode string) *fence {
+	f := &fence{mode: mode}
+	f.armed.Store(true)
+	return f
+}
+
+// guarded runs AccountGuard over a tool call on ctx, on an armed instance in
+// mode, and reports the refusal's text, or "" when the tool ran.
 func guarded(t *testing.T, mode string, ctx context.Context) string {
+	t.Helper()
+	return guardedBy(t, AccountGuard(armed(mode)), ctx)
+}
+
+func guardedBy(t *testing.T, guard gomcp.Middleware, ctx context.Context) string {
 	t.Helper()
 	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
 		return &gomcp.CallToolResult{}, nil
 	}
 	req := &gomcp.ServerRequest[*gomcp.CallToolParamsRaw]{Params: &gomcp.CallToolParamsRaw{Name: "resource_list"}}
-	res, err := AccountGuard(mode)(next)(ctx, methodCallTool, req)
+	res, err := guard(next)(ctx, methodCallTool, req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -249,12 +270,39 @@ func TestAccountGuard(t *testing.T) {
 	}
 }
 
+// Until the fence is armed the read fence does not apply, so the guard does
+// not either: ACCOUNT_MODE=shared before the old history is adopted answers
+// MCP calls as the web app answers its reads (finding wm-dnui5h). The guard
+// reads Armed on every call, so the instance arming while it runs takes
+// effect without a restart.
+func TestAccountGuard_AnUnarmedInstanceRefusesNothing(t *testing.T) {
+	for _, mode := range []string{config.AccountModeShared, config.AccountModeSingle} {
+		f := &fence{mode: mode}
+		guard := AccountGuard(f)
+		for name, ctx := range map[string]context.Context{
+			"a connection naming no account": context.Background(),
+			"a person in no account":         person("dana", ""),
+		} {
+			if got := guardedBy(t, guard, ctx); got != "" {
+				t.Errorf("%s, unarmed, %s: refused with %q", mode, name, got)
+			}
+		}
+		f.armed.Store(true)
+		if got := guardedBy(t, guard, person("dana", "")); got == "" {
+			t.Errorf("%s: the guard built before the instance armed still lets a person in no account through", mode)
+		}
+	}
+	if got := guardedBy(t, AccountGuard(nil), context.Background()); got != "" {
+		t.Errorf("a guard with no fence refused with %q", got)
+	}
+}
+
 func TestAccountGuard_TheCatalogIsNeverRefused(t *testing.T) {
 	next := func(context.Context, string, gomcp.Request) (gomcp.Result, error) {
 		return &gomcp.ListToolsResult{}, nil
 	}
 	req := &gomcp.ServerRequest[*gomcp.ListToolsParams]{Params: &gomcp.ListToolsParams{}}
-	res, err := AccountGuard(config.AccountModeShared)(next)(context.Background(), methodListTools, req)
+	res, err := AccountGuard(armed(config.AccountModeShared))(next)(context.Background(), methodListTools, req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

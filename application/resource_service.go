@@ -691,15 +691,20 @@ func (s *resourceService) ListWithFilters(
 }
 
 // checkAccountFilter refuses a listing that names, by an "accountId eq"
-// condition, an account other than the one its caller answers for, outside
-// ACCOUNT_MODE=off. The fence reads the caller's account alone, so without
-// the refusal such a listing answers with nothing and does not say why: a
-// caller who is not a member of the named account is told so
-// (entities.ErrNotAccountMember), and a member who works in another account is
-// told that (entities.ErrAccountNotWorkedIn). The system — a caller that
+// condition, an account other than the one its caller answers for, once the
+// read fence is armed. The armed fence reads the caller's account alone, so
+// without the refusal such a listing answers with nothing and does not say
+// why: a caller who is not a member of the named account is told so
+// (entities.ErrNotAccountMember), and a member who works in another account
+// is told that (entities.ErrAccountNotWorkedIn). The system — a caller that
 // names no account — and a condition naming the instance's own account pass.
+//
+// Unarmed — ACCOUNT_MODE=off, or an instance whose old history is not adopted
+// yet — nothing is refused: the repository then reads by the per-member rule,
+// which has no account predicate, and answers a named account with the
+// caller's own records in it, as it always did. Armed is read per listing.
 func (s *resourceService) checkAccountFilter(ctx context.Context, filters []repositories.FilterCondition) error {
-	if s.fence.Mode() == config.AccountModeOff {
+	if !s.fence.Armed() {
 		return nil
 	}
 	scope := ScopeFromContext(ctx)

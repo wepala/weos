@@ -191,6 +191,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	var resourceRepo repositories.ResourceRepository
 	var refreshRepo weosoauth.RefreshTokenRepository
 	var nativeSessions *handlers.NativeSessionIssuer
+	var accountFence *application.AccountFence
 
 	registry := presets.NewDefaultRegistry()
 
@@ -232,6 +233,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		fx.Populate(&presetHandlers),
 		fx.Populate(&notificationService),
 		fx.Populate(&erasureService, &erasureLocks, &memberQuery, &memberDirectory, &resourceRepo),
+		fx.Populate(&accountFence),
 	}
 	fxOpts = append(fxOpts, extra...)
 	app := fx.New(fxOpts...)
@@ -867,9 +869,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			return nil, nil, fmt.Errorf("failed to create MCP server: %w", mcpErr)
 		}
 		// A tool call that resolves no account is refused before any tool
-		// runs, on an instance that fences by account — over HTTP and in the
-		// in-app assistant's sessions alike, which share this server.
-		mcpSrv.AddReceivingMiddleware(mcpserver.AccountGuard(appCfg.EffectiveAccountMode()))
+		// runs, on an instance whose read fence is armed — over HTTP and in
+		// the in-app assistant's sessions alike, which share this server. The
+		// guard reads the fence on every call, so an instance that arms while
+		// it runs is guarded from then on.
+		mcpSrv.AddReceivingMiddleware(mcpserver.AccountGuard(accountFence))
 		mcpHandler := mcpserver.HandlerForServer(mcpSrv, slog.Default())
 
 		// The in-app agent shares this exact tool surface (epic #397): the

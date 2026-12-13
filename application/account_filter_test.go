@@ -50,7 +50,17 @@ func (r *listingRepo) FindAllByTypeFlatWithFilters(
 	return repositories.PaginatedResponse[map[string]any]{}, nil
 }
 
+// accountFilterService is a resource service over an instance whose fence
+// is armed: every record names its account.
 func accountFilterService(mode string) (*resourceService, *listingRepo) {
+	svc, repo := unarmedAccountFilterService(mode)
+	svc.fence.armed.Store(mode != config.AccountModeOff)
+	return svc, repo
+}
+
+// unarmedAccountFilterService is a resource service over an instance whose
+// old history is not adopted yet, so the read fence does not apply.
+func unarmedAccountFilterService(mode string) (*resourceService, *listingRepo) {
 	repo := &listingRepo{}
 	return &resourceService{
 		repo:        repo,
@@ -138,6 +148,36 @@ func TestListWithFilters_OffNeverRefusesANamedAccount(t *testing.T) {
 	}
 	if repo.listed != 1 {
 		t.Errorf("the listing never reached the repository")
+	}
+}
+
+// Until the fence is armed the repository reads by the per-member rule, which
+// has no account predicate: a person who names an account she is a member of
+// but does not work in gets her own records there, as she did before the
+// refusal existed. So nothing is refused (finding wm-dnui5h).
+func TestListWithFilters_AnUnarmedInstanceNeverRefusesANamedAccount(t *testing.T) {
+	for _, mode := range []string{config.AccountModeShared, config.AccountModeSingle} {
+		svc, repo := unarmedAccountFilterService(mode)
+		for _, named := range []string{"acct-mara", "acct-dana"} {
+			if _, err := svc.ListWithFilters(asMember("jo", "acct-jo"), "transaction", accountIs(named),
+				"", 20, repositories.SortOptions{}); err != nil {
+				t.Errorf("%s, unarmed, naming %s: refused: %v", mode, named, err)
+			}
+			if _, err := svc.ListFlatWithFilters(asMember("jo", "acct-jo"), "transaction", accountIs(named),
+				"", 20, repositories.SortOptions{}); err != nil {
+				t.Errorf("%s, unarmed, naming %s, flat: refused: %v", mode, named, err)
+			}
+		}
+		if repo.listed != 4 {
+			t.Errorf("%s: listed %d times, want 4", mode, repo.listed)
+		}
+		// The same service refuses once the instance is armed: the check
+		// reads Armed on every listing, not once.
+		svc.fence.armed.Store(true)
+		if _, err := svc.ListWithFilters(asMember("jo", "acct-jo"), "transaction", accountIs("acct-mara"),
+			"", 20, repositories.SortOptions{}); !errors.Is(err, entities.ErrAccountNotWorkedIn) {
+			t.Errorf("%s, armed: want ErrAccountNotWorkedIn, got %v", mode, err)
+		}
 	}
 }
 

@@ -103,23 +103,35 @@ const MsgNoAccountForPerson = "You belong to no account on this instance, so the
 	"tell which account to answer for. Ask the owner of an account to add you to it, then " +
 	"connect again."
 
+// AccountFenceState is what the account guard reads of the instance's
+// account fence, on every call: the ACCOUNT_MODE, and whether the instance's
+// history is fully owned so reads are fenced by account.
+// *application.AccountFence is one.
+type AccountFenceState interface {
+	Mode() string
+	Armed() bool
+}
+
 // AccountGuard refuses a tool call whose caller resolves no account on an
-// instance whose ACCOUNT_MODE fences by account, before any tool runs. The
-// read fence answers such a caller with the instance's own records alone, or
-// — for a caller with no identity — with every account's, so a tool that
-// reads with no scope of its own would answer for the whole instance. The
-// refusal names the missing account, so an assistant tells the person to
-// connect again rather than reporting an outage.
+// instance whose read fence is armed, before any tool runs. The read fence
+// answers such a caller with the instance's own records alone, or — for a
+// caller with no identity — with every account's, so a tool that reads with
+// no scope of its own would answer for the whole instance. The refusal names
+// the missing account, so an assistant tells the person to connect again
+// rather than reporting an outage.
 //
-// With ACCOUNT_MODE=off nothing is refused. With single, a caller with no
-// identity is the stdio server on an instance that holds no account yet —
-// every account there is nobody's — and it runs as before; a person who
-// belongs to no account is refused. With shared, every caller that resolves no
-// account is refused.
-func AccountGuard(mode string) gomcp.Middleware {
+// The guard acts only while fence.Armed(), read on every call, as the read
+// fence does: until an instance's old history is adopted, reads follow the
+// per-member rule they always did, and an MCP call is answered the way the
+// web app's reads are. A nil fence, or ACCOUNT_MODE=off, refuses nothing.
+// Armed, with single, a caller with no identity is the stdio server on an
+// instance that holds no account yet — every account there is nobody's — and
+// it runs as before; a person who belongs to no account is refused. With
+// shared, every caller that resolves no account is refused.
+func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 	return func(next gomcp.MethodHandler) gomcp.MethodHandler {
 		return func(ctx context.Context, method string, req gomcp.Request) (gomcp.Result, error) {
-			if method != methodCallTool || mode == config.AccountModeOff {
+			if method != methodCallTool || fence == nil || !fence.Armed() {
 				return next(ctx, method, req)
 			}
 			if scope := application.ScopeFromContext(ctx); scope != nil && scope.AccountID != "" {
@@ -128,7 +140,7 @@ func AccountGuard(mode string) gomcp.Middleware {
 			if auth.AgentFromCtx(ctx) != nil {
 				return refusal(MsgNoAccountForPerson), nil
 			}
-			if mode == config.AccountModeSingle {
+			if fence.Mode() == config.AccountModeSingle {
 				return next(ctx, method, req)
 			}
 			return refusal(MsgNoAccountForConnection), nil
