@@ -266,22 +266,27 @@ func TestNotify_ANotificationRaisedDuringAnInstanceWriteIsTheRecipients(t *testi
 }
 
 // dedupeStore is the resource service as an armed fence reads it: an earlier
-// delivery stored under the recipient's account is found only by a lookup
-// whose context names that account.
+// delivery stored under the recipient's account is found by a lookup whose
+// context names that account, or by the system (no identity, no account
+// named), which reads every account.
 type dedupeStore struct {
 	notifyStore
-	storedUnder string
-	lookups     []string
+	storedUnder  string
+	lookups      []string
+	lookupAgents []string
 }
 
 func (s *dedupeStore) ListByField(ctx context.Context, _, _, _ string) (
 	repositories.PaginatedResponse[*entities.Resource], error) {
-	account := ""
-	if id := auth.AgentFromCtx(ctx); id != nil {
-		account = id.ActiveAccountID
+	account, agent := writeAccountFrom(ctx), ""
+	id := auth.AgentFromCtx(ctx)
+	if id != nil {
+		account, agent = id.ActiveAccountID, id.AgentID
 	}
 	s.lookups = append(s.lookups, account)
-	if account != s.storedUnder {
+	s.lookupAgents = append(s.lookupAgents, agent)
+	system := id == nil && account == ""
+	if !system && account != s.storedUnder {
 		return repositories.PaginatedResponse[*entities.Resource]{}, nil
 	}
 	prior, err := (&entities.Resource{}).With("urn:notification:prior", NotificationTypeSlug,

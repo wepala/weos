@@ -558,6 +558,14 @@ func (f *lexicalReadFence) filters(
 	sqlText, args := lexicalFilters(typeSlugs, nil)
 	sqlText += " AND account_id IN ?"
 	args = append(args, fenceAccounts(fenced))
+	// The index row's account is a copy, kept by a checkpointed subscriber.
+	// After a record moves account the row names the old one until the
+	// subscriber catches up, so a row is read only while its account agrees
+	// with the canonical record's — before ORDER BY ... LIMIT, so the old
+	// account gets neither a hit nor a snippet (Copilot review 6318165484).
+	// resources.id is the primary key, so this is one indexed probe per row.
+	sqlText += " AND EXISTS (SELECT 1 FROM resources WHERE resources.id = resource_search.id" +
+		" AND resources.account_id = resource_search.account_id)"
 	if !memberRuleApplies(fenced) {
 		return sqlText, args, nil
 	}

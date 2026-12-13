@@ -293,6 +293,18 @@ func (s *resourceService) Create(
 	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
 		return nil, err
 	}
+	// A record a person creates under the instance's account is a change to
+	// the instance's records, so it takes the rule an update or a delete of
+	// one does: only the instance's owner or admin (Copilot review
+	// 6318165484). A preset's fixtures (WithInstanceWrite) and the system are
+	// the instance writing for itself, and are not asked.
+	if accountID == InstanceAccountID && !isInstanceWrite(ctx) && s.fence.Mode() != config.AccountModeOff {
+		if ident := auth.AgentFromCtx(ctx); ident != nil {
+			if err := s.checkInstanceRecordAccess(ctx, ident, "create"); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	behavior := s.behaviorFor(ctx, rt)
 
@@ -561,8 +573,12 @@ func (s *resourceService) checkMemberAccess(
 	if has, _ := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action); has {
 		return nil
 	}
-	// Backward compatibility: pre-migration resources with no owner
-	if entity.CreatedBy() == "" {
+	// Backward compatibility: pre-migration resources with no owner. Once
+	// the fence is armed a creatorless record is its account's, not every
+	// caller's, and a read of a type that is not shared in the account keeps
+	// the per-member rule — as a listing of it does (Copilot review
+	// 6318165484). Who changes such a record is unchanged.
+	if entity.CreatedBy() == "" && (action != "read" || !s.fence.Armed()) {
 		return nil
 	}
 	return entities.ErrAccessDenied

@@ -312,7 +312,12 @@ func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {
 		declared = p.Registry.AccountScopes()
 	}
 	fence.SetReadVisibility(p.Config.EffectiveAccountVisibility(), declared)
-	fence.instanceAdmin = strings.TrimSpace(p.Config.InstanceAdminAccountID)
+	// With no sign-in every caller is the seeded dev user and
+	// INSTANCE_ADMIN_ACCOUNT is ignored — the schema-change guard says so at
+	// start — so the fence ignores it too (Copilot review 6318165484).
+	if p.Config.AuthEnabled() {
+		fence.instanceAdmin = strings.TrimSpace(p.Config.InstanceAdminAccountID)
+	}
 	if fence.mode != config.AccountModeOff {
 		// Who inside one account reads whose records, once the fence arms.
 		// The default (member) is the narrower reading, so the start says

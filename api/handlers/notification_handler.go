@@ -53,6 +53,9 @@ func (h *NotificationHandler) List(c echo.Context) error {
 	}
 	limit, _ := strconv.Atoi(c.QueryParam("limit")) //nolint:errcheck // 0 => service default
 	views, err := h.notifications.List(c.Request().Context(), limit)
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		h.logger.Error(c.Request().Context(), "list notifications failed", "error", err)
 		return respondError(c, http.StatusInternalServerError, err.Error())
@@ -66,6 +69,9 @@ func (h *NotificationHandler) UnreadCount(c echo.Context) error {
 		return respondUnauthorized(c)
 	}
 	count, err := h.notifications.UnreadCount(c.Request().Context())
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		h.logger.Error(c.Request().Context(), "unread count failed", "error", err)
 		return respondError(c, http.StatusInternalServerError, err.Error())
@@ -81,6 +87,8 @@ func (h *NotificationHandler) MarkRead(c echo.Context) error {
 	view, err := h.notifications.MarkRead(c.Request().Context(), c.Param("id"))
 	if err != nil {
 		switch {
+		case errors.Is(err, repositories.ErrNoActiveAccount):
+			return respondNoActiveAccount(c)
 		case errors.Is(err, entities.ErrAccessDenied):
 			return respondForbidden(c)
 		case errors.Is(err, repositories.ErrNotFound):
@@ -100,6 +108,9 @@ func (h *NotificationHandler) MarkAllRead(c echo.Context) error {
 		return respondUnauthorized(c)
 	}
 	marked, err := h.notifications.MarkAllRead(c.Request().Context())
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		h.logger.Error(c.Request().Context(), "mark all notifications read failed", "error", err)
 		return respondError(c, http.StatusInternalServerError, err.Error())

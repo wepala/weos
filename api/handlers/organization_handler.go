@@ -71,6 +71,9 @@ func (h *OrganizationHandler) Create(c echo.Context) error {
 
 func (h *OrganizationHandler) Get(c echo.Context) error {
 	entity, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusNotFound, "organization not found")
 	}
@@ -86,6 +89,9 @@ func (h *OrganizationHandler) List(c echo.Context) error {
 	result, err := h.resourceService.List(
 		c.Request().Context(), "organization", cursor, limit, repositories.SortOptions{},
 	)
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -129,6 +135,9 @@ func (h *OrganizationHandler) Delete(c echo.Context) error {
 func (h *OrganizationHandler) Members(c echo.Context) error {
 	orgID := c.Param("id")
 	if _, err := h.resourceService.GetByID(c.Request().Context(), orgID); err != nil {
+		if errors.Is(err, repositories.ErrNoActiveAccount) {
+			return respondNoActiveAccount(c)
+		}
 		return respondError(c, http.StatusNotFound, "organization not found")
 	}
 
@@ -143,6 +152,9 @@ func (h *OrganizationHandler) Members(c echo.Context) error {
 	result, err := h.resourceService.ListWithFilters(
 		c.Request().Context(), "person", filters, cursor, limit, repositories.SortOptions{},
 	)
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}

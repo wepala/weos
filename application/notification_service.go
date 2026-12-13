@@ -173,20 +173,19 @@ func (s *notificationService) Notify(
 	if storedKey != "" {
 		// Namespace the stored key by recipient so idempotency is per-recipient
 		// and the lookup needs no JSON-LD parse: any row with this composite key
-		// is definitively this recipient's prior delivery. The lookup runs as
-		// the recipient, in the account the notification is stored under: once
-		// the account fence is armed a read is fenced to the account its
-		// context names, and the sender's would miss a delivery stored under
-		// the recipient's (finding wm-9mwp3z).
+		// is definitively this recipient's prior delivery.
+		//
+		// The lookup runs as the system, across every account. Once the fence
+		// is armed a read is fenced to the account its context names: the
+		// sender's missed a delivery stored under the recipient's (finding
+		// wm-9mwp3z), the recipient's resolved account misses one stored
+		// under another of her accounts when a retry resolves a different
+		// work account (Copilot review 6318165484), and an agent with no
+		// account is refused (finding wm-2592fr). The key is the recipient's
+		// own, so the system lookup finds only her deliveries; the write
+		// below still runs as the recipient, in the account it resolves.
 		storedKey = dedupeKey(in.Recipient, in.DedupeKey)
-		lookupCtx := ownerCtx
-		if id := auth.AgentFromCtx(ownerCtx); id == nil || id.ActiveAccountID == "" {
-			// No account resolved for the recipient, so there is none to look
-			// in, and an armed fence refuses a read by an agent with no
-			// account (finding wm-2592fr). The lookup runs as the system: the
-			// key is the recipient's own, so it finds only her delivery.
-			lookupCtx = withoutInstanceWrite(withoutWriteAccount(auth.ContextWithAgent(ctx, nil)))
-		}
+		lookupCtx := withoutInstanceWrite(withoutWriteAccount(auth.ContextWithAgent(ctx, nil)))
 		if existing, err := s.findByDedupeKey(lookupCtx, storedKey); err != nil {
 			s.logger.Error(ctx, "notification dedup lookup failed",
 				"recipient", in.Recipient, "error", err)
@@ -270,10 +269,10 @@ func (s *notificationService) recipientContext(ctx context.Context, recipient st
 }
 
 // findByDedupeKey looks up a prior notification by its stored (composite) key.
-// ListByField takes no visibility scope, so it finds the earlier delivery
-// whichever identity emits the current signal — but once the account fence
-// is armed it is fenced to the account ctx names, so ctx must be the
-// recipient's (recipientContext), the account the delivery is stored under.
+// ListByField takes no visibility scope, but once the account fence is armed
+// it is fenced to the account ctx names, so Notify calls it as the system:
+// the key is namespaced by recipient, so only her deliveries match, in
+// whichever of her accounts each was stored.
 func (s *notificationService) findByDedupeKey(
 	ctx context.Context, storedKey string,
 ) (*entities.Resource, error) {

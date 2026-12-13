@@ -553,14 +553,36 @@ func TestLexicalIndex_Owner_Postgres(t *testing.T) {
 // fencedScopeDB adds the resource types the fenced search reads to db.
 func fencedScopeDB(t *testing.T, db *gormlib.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&models.ResourceType{}); err != nil {
-		t.Fatalf("migrate resource types: %v", err)
+	if err := db.AutoMigrate(&models.ResourceType{}, &models.Resource{}); err != nil {
+		t.Fatalf("migrate resource types and records: %v", err)
 	}
 	for _, slug := range []string{"task", "consent"} {
 		if err := db.Create(&models.ResourceType{ID: "urn:type:" + slug, Name: slug, Slug: slug, Status: "active"}).Error; err != nil {
 			t.Fatalf("create type %s: %v", slug, err)
 		}
 	}
+}
+
+// mustRecord stores the canonical record of an indexed resource, under the
+// owner the resources table holds for it.
+func mustRecord(t *testing.T, db *gormlib.DB, id, typeSlug string, owner repositories.LexicalOwner) {
+	t.Helper()
+	if err := db.Create(&models.Resource{
+		ID: id, TypeSlug: typeSlug, Data: "{}", Status: "active",
+		CreatedBy: owner.CreatedBy, AccountID: owner.AccountID,
+	}).Error; err != nil {
+		t.Fatalf("create record %s: %v", id, err)
+	}
+}
+
+// mustIndexRecord indexes a resource and stores its canonical record under
+// the same owner, as an index that has caught up holds it.
+func mustIndexRecord(t *testing.T, idx repositories.LexicalIndex, db *gormlib.DB, id, typeSlug, content string,
+	owner repositories.LexicalOwner,
+) {
+	t.Helper()
+	mustIndex(t, idx, id, typeSlug, content, owner)
+	mustRecord(t, db, id, typeSlug, owner)
 }
 
 // accountWideFence is stubReadFence, armed, whose system caller names an
@@ -589,13 +611,19 @@ func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormli
 	t.Helper()
 	fencedScopeDB(t, db)
 	mate := repositories.LexicalOwner{CreatedBy: "agent-mate", AccountID: "harbor"}
-	mustIndex(t, idx, "urn:task:harbor", "task", "Dunmore settlement balance", harbor)
-	mustIndex(t, idx, "urn:task:mate", "task", "Dunmore mooring rota", mate)
-	mustIndex(t, idx, "urn:consent:mate", "consent", "Dunmore consent of the mate", mate)
-	mustIndex(t, idx, "urn:task:cedar-system", "task", "Dunmore cedar escrow figures",
+	mustIndexRecord(t, idx, db, "urn:task:harbor", "task", "Dunmore settlement balance", harbor)
+	mustIndexRecord(t, idx, db, "urn:task:mate", "task", "Dunmore mooring rota", mate)
+	mustIndexRecord(t, idx, db, "urn:consent:mate", "consent", "Dunmore consent of the mate", mate)
+	mustIndexRecord(t, idx, db, "urn:task:cedar-system", "task", "Dunmore cedar escrow figures",
 		repositories.LexicalOwner{AccountID: "cedar"})
-	mustIndex(t, idx, "urn:task:instance", "task", "Dunmore checklist from a preset",
+	mustIndexRecord(t, idx, db, "urn:task:instance", "task", "Dunmore checklist from a preset",
 		repositories.LexicalOwner{AccountID: "instance"})
+	// Copilot review 6318165484: a record harbor wrote has moved to cedar,
+	// and the checkpointed subscriber has not yet re-indexed it, so its
+	// index row still names harbor. Armed, harbor must get neither a hit nor
+	// a snippet of it: the index row's account must agree with the record's.
+	mustIndex(t, idx, "urn:task:moved", "task", "Dunmore ledger before the move", harbor)
+	mustRecord(t, db, "urn:task:moved", "task", repositories.LexicalOwner{CreatedBy: harbor.CreatedBy, AccountID: "cedar"})
 
 	fenced, ok := idx.(interface{ SetReadFence(repositories.ReadFence) })
 	if !ok {
@@ -606,7 +634,13 @@ func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormli
 
 	assertHits(t, idx, "armed, harbor", "dunmore", 10, scopeOf(harbor),
 		"urn:task:harbor", "urn:task:mate", "urn:task:instance")
-	hits, err := idx.Search(context.Background(), repositories.LexicalQuery{Text: "escrow", Limit: 10}, scopeOf(harbor))
+	hits, err := idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "ledger move", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor's any-word search for a record moved to cedar: hits = %+v, err = %v; want none", hits, err)
+	}
+	assertHits(t, idx, "armed, cedar before the index catches up", "ledger", 10, scopeOf(cedar))
+	hits, err = idx.Search(context.Background(), repositories.LexicalQuery{Text: "escrow", Limit: 10}, scopeOf(harbor))
 	if err != nil || len(hits) != 0 {
 		t.Errorf("armed, harbor searching a creatorless word of cedar's: hits = %+v, err = %v; want no hit and no snippet", hits, err)
 	}
@@ -636,7 +670,7 @@ func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormli
 
 	fenced.SetReadFence(stubReadFence{armed: false})
 	assertHits(t, idx, "unarmed, harbor", "dunmore", 10, scopeOf(harbor),
-		"urn:task:harbor", "urn:task:cedar-system", "urn:task:instance")
+		"urn:task:harbor", "urn:task:cedar-system", "urn:task:instance", "urn:task:moved")
 }
 
 func TestLexicalIndex_ReadFence_SQLite(t *testing.T) {
