@@ -39,6 +39,17 @@ var eventLogIndexes = []string{
 	"CREATE INDEX IF NOT EXISTS idx_events_event_type ON events (event_type)",
 }
 
+// deletedAccountIndex is the partial index the deleted-record rule finds a
+// caller's deletions by (EventLogRepository.deletedRecordsCreatedBy): the
+// Resource.Deleted rows alone, keyed by the account stamped on each. The
+// expression differs per dialect and must be the one the rule's query reads
+// (payloadFieldOf), or the planner cannot use it. It holds one entry per
+// deletion, so it costs writes nothing but a delete's.
+func deletedAccountIndex(db *gorm.DB) string {
+	return "CREATE INDEX IF NOT EXISTS idx_events_deleted_account ON events ((" +
+		payloadFieldOf(db, "", "AccountID") + ")) WHERE event_type = '" + resourceDeletedEventType + "'"
+}
+
 // EventLogRepository queries the pericarp events table read-only.
 type EventLogRepository struct {
 	db *gorm.DB
@@ -91,8 +102,13 @@ func (r *EventLogRepository) fence(ctx context.Context, q *gorm.DB) (*gorm.DB, e
 	if created == nil {
 		return q.Where("aggregate_id IN (?)", sub), nil
 	}
-	return q.Where("(aggregate_id IN (?) OR (aggregate_id IN (?) AND "+
-		payloadFieldOf(r.db, "events", "AccountID")+" = ?))", sub, created, scope.AccountID), nil
+	// One IN over both sets, at the top level, so PostgreSQL semi-joins it
+	// and reads events through the aggregate_id index; an IN inside an OR it
+	// can only test row by row, over the whole log (finding wm-6caw6j). The
+	// stamp is then a filter on the rows that index already found.
+	return q.Where("aggregate_id IN (? UNION ALL ?)", sub, created).
+		Where("(aggregate_id IN (?) OR "+payloadFieldOf(r.db, "events", "AccountID")+" = ?)",
+			sub, scope.AccountID), nil
 }
 
 // The stored names of the resource events the deleted-record rule reads.
@@ -102,21 +118,21 @@ var (
 )
 
 // deletedRecordsCreatedBy is the subquery of the deleted records whose
-// creator is the person scope names: every aggregate whose history records
-// a Resource.Deleted, that has no row in resources, and whose first event is
-// a Resource.Created naming that person as its creator. It is nil when the
-// scope names no person, or is work done for the whole account: the rule is
-// the creator's alone. A record whose first event is gone or is not its
-// Resource.Created has no creator it can read, and stays hidden.
+// creator is the person scope names: every aggregate with a Resource.Deleted
+// stamped with the scope's account, that has no row in resources, and whose
+// first event is a Resource.Created naming that person as its creator. It is
+// nil when the scope names no person, or is work done for the whole account:
+// the rule is the creator's alone. A record whose first event is gone or is
+// not its Resource.Created has no creator it can read, and stays hidden.
 //
-// It reads two payload fields, and bounds what it parses. The deletions are
-// found through the event_type index, a row through the resources key, and
-// each deleted record's creation through the unique (aggregate_id,
-// sequence_no) index — Resource.Created is always an aggregate's event 1 —
-// so one creator is parsed per deleted record, never one per event or per
-// record of the log. The stamp the fence then compares is parsed only on the
-// events of those records. pericarp's events table has no account column, so
-// the stamp (story wm-lj4hjr.1) is read from the payload.
+// Its cost is bounded by the caller's own account's deletions, not by the
+// log or the instance (finding wm-6caw6j). The deletions are found through
+// the partial index on their stamped account (deletedAccountIndex), each
+// one's row through the resources key, and its creation through the unique
+// (aggregate_id, sequence_no) index — Resource.Created is always an
+// aggregate's event 1 — so one creator is parsed per deletion in the account.
+// pericarp's events table has no account column, so the stamp (story
+// wm-lj4hjr.1) and the creator are read from the payload.
 func (r *EventLogRepository) deletedRecordsCreatedBy(
 	ctx context.Context, scope *repositories.VisibilityScope,
 ) *gorm.DB {
@@ -124,7 +140,8 @@ func (r *EventLogRepository) deletedRecordsCreatedBy(
 		return nil
 	}
 	return r.db.WithContext(ctx).Table("events AS d").Select("d.aggregate_id").
-		Where("d.event_type = ?", resourceDeletedEventType).
+		Where("d.event_type = ? AND "+payloadFieldOf(r.db, "d", "AccountID")+" = ?",
+			resourceDeletedEventType, scope.AccountID).
 		Where("NOT EXISTS (SELECT 1 FROM resources WHERE resources.id = d.aggregate_id)").
 		Where("EXISTS (SELECT 1 FROM events AS c WHERE c.aggregate_id = d.aggregate_id AND c.sequence_no = 1"+
 			" AND c.event_type = ? AND "+payloadFieldOf(r.db, "c", "CreatedBy")+" = ?)",
@@ -147,7 +164,7 @@ func ProvideEventLogRepository(params struct {
 	// after pericarp has migrated the events table the indexes target.
 	EventStore pericarpdomain.EventStore
 }) (EventLogRepositoryResult, error) {
-	for _, ddl := range eventLogIndexes {
+	for _, ddl := range append(append([]string(nil), eventLogIndexes...), deletedAccountIndex(params.DB)) {
 		if err := params.DB.Exec(ddl).Error; err != nil {
 			return EventLogRepositoryResult{}, fmt.Errorf("failed to create event log index: %w", err)
 		}

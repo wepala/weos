@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -31,6 +32,7 @@ import (
 
 	pericarpdomain "github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/infrastructure"
+	"go.uber.org/fx"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -273,22 +275,27 @@ func TestEventLog_ArmedTheCreatorRecallsHerDeletedRecord_Postgres(t *testing.T) 
 	if dsn == "" {
 		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL deleted-record recall is skipped")
 	}
-	checkCreatorRecallsTheDeletedRecord(t, func() *gorm.DB {
-		fresh, err := testpg.FreshDatabase(t, dsn, "deleted_recall")
-		if err != nil {
-			t.Fatal(err)
-		}
-		db, err := gorm.Open(postgres.Open(fresh), &gorm.Config{Logger: logger.Discard})
-		if err != nil {
-			t.Fatal(err)
-		}
-		sqlDB, err := db.DB()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = sqlDB.Close() })
-		return db
-	})
+	checkCreatorRecallsTheDeletedRecord(t, func() *gorm.DB { return freshPostgres(t, dsn) })
+}
+
+// freshPostgres opens an empty database on dsn's server, dropped when the
+// test ends.
+func freshPostgres(t *testing.T, dsn string) *gorm.DB {
+	t.Helper()
+	fresh, err := testpg.FreshDatabase(t, dsn, "deleted_recall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := gorm.Open(postgres.Open(fresh), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db
 }
 
 // adminReadFence is stubReadFence whose scopes are an admin's.
@@ -374,28 +381,23 @@ func TestFindAccessibleIDs_ADeletedRecordIsNoGraphNode(t *testing.T) {
 }
 
 // TestEventLog_DeletedRecordRecallSearchesByIndex pins the cost of the
-// creator's rule on SQLite: both halves of the fenced recall search events by
-// the aggregate_id index (no scan of the log), the deletions are found by the
-// event_type index, and each deleted record's creator is read from its
-// event 1 through the unique (aggregate_id, sequence_no) index, so one
-// payload is parsed per deleted record and not one per creation in the log.
+// creator's rule on SQLite: the fenced recall searches events by the
+// aggregate_id index (no scan of the log), the caller's deletions are found
+// by the partial index on their stamped account (finding wm-6caw6j), and each
+// deleted record's creator is read from its event 1 through the unique
+// (aggregate_id, sequence_no) index, so one payload is parsed per deletion in
+// the caller's account.
 func TestEventLog_DeletedRecordRecallSearchesByIndex(t *testing.T) {
 	t.Parallel()
 	log := deletedRecordLog(t, newTestDB(t), stubReadFence{armed: true, shared: map[string]bool{}})
-	for _, ddl := range eventLogIndexes {
-		if err := log.db.Exec(ddl).Error; err != nil {
-			t.Fatal(err)
-		}
+	if _, err := ProvideEventLogRepository(struct {
+		fx.In
+		DB         *gorm.DB
+		EventStore pericarpdomain.EventStore
+	}{DB: log.db}); err != nil {
+		t.Fatal(err)
 	}
-	ctx := asAgent(t.Context(), "mara", "acct-mara")
-	stmt := log.db.ToSQL(func(tx *gorm.DB) *gorm.DB {
-		q, err := log.fence(ctx, tx.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var rows []infrastructure.GormEventModel
-		return q.Order("created_at DESC, id DESC").Limit(50).Find(&rows)
-	})
+	stmt := fencedRecallSQL(t, log, asAgent(t.Context(), "mara", "acct-mara"))
 	var plan []struct{ Detail string }
 	if err := log.db.Raw("EXPLAIN QUERY PLAN " + stmt).Scan(&plan).Error; err != nil {
 		t.Fatal(err)
@@ -406,20 +408,97 @@ func TestEventLog_DeletedRecordRecallSearchesByIndex(t *testing.T) {
 	}
 	joined := strings.Join(details, " | ")
 	for _, want := range []string{
-		"MULTI-INDEX OR",
-		"SEARCH d USING INDEX idx_events_event_type (event_type=?)",
+		"SEARCH events USING INDEX idx_events_aggregate_id (aggregate_id=?)",
+		"SEARCH d USING INDEX idx_events_deleted_account (<expr>=?)",
 		"SEARCH c USING INDEX idx_aggregate_sequence (aggregate_id=? AND sequence_no=?)",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("fenced recall plan = %s\nwant %q", joined, want)
 		}
 	}
-	if n := strings.Count(joined, "SEARCH events USING INDEX idx_events_aggregate_id (aggregate_id=?)"); n != 2 {
-		t.Errorf("fenced recall plan = %s\nwant both halves to search events by aggregate_id", joined)
-	}
 	for _, scan := range []string{"SCAN events", "SCAN d", "SCAN c"} {
 		if strings.Contains(joined, scan) {
 			t.Errorf("fenced recall plan = %s\nwant no %q", joined, scan)
+		}
+	}
+}
+
+// fencedRecallSQL is the statement a fenced Query for the caller on ctx runs.
+func fencedRecallSQL(t *testing.T, log *EventLogRepository, ctx context.Context) string {
+	t.Helper()
+	return log.db.ToSQL(func(tx *gorm.DB) *gorm.DB {
+		q, err := log.fence(ctx, tx.WithContext(ctx).Model(&infrastructure.GormEventModel{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []infrastructure.GormEventModel
+		return q.Order("created_at ASC, id ASC").Limit(101).Find(&rows)
+	})
+}
+
+// outerEventsScan matches a plan node that reads the recalled events table
+// (no alias) by scanning it, or by walking its created_at index and
+// filtering every row.
+var outerEventsScan = regexp.MustCompile(
+	`(Seq Scan|Index Scan(?: Backward)? using idx_events_created_at|Index Only Scan using \S+) on events +\(`)
+
+// TestEventLog_DeletedRecordRecallSearchesByIndex_Postgres pins finding
+// wm-6caw6j: on PostgreSQL a fenced recall reads events through the
+// aggregate_id index — never by scanning the log or filtering each of its rows
+// against the fence — and finds the caller's deletions through the partial
+// index on their account, so the deleted-record rule reads only the caller's
+// own account's deletions. The log holds 50,000 other events, a fifth of
+// their records deleted, so the planner has a real choice. Set
+// TEST_POSTGRES_DSN to run it.
+func TestEventLog_DeletedRecordRecallSearchesByIndex_Postgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL recall plan is skipped")
+	}
+	db := freshPostgres(t, dsn)
+	log := deletedRecordLog(t, db, stubReadFence{armed: true, shared: map[string]bool{}})
+	if _, err := ProvideEventLogRepository(struct {
+		fx.In
+		DB         *gorm.DB
+		EventStore pericarpdomain.EventStore
+	}{DB: db}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO events (id, aggregate_id, event_type, sequence_no, transaction_id, position, payload, metadata, created_at)
+		 SELECT 'noise-'||i||'-'||s, 'urn:task:noise'||i,
+		   CASE WHEN s = 1 THEN 'Resource.Created' WHEN s = 5 AND i % 5 = 0 THEN 'Resource.Deleted' ELSE 'Resource.Updated' END,
+		   s, 'noise-tx-'||i||'-'||s, 1000000 + i*5 + s,
+		   CASE WHEN s = 1 THEN jsonb_build_object('TypeSlug', 'task', 'CreatedBy', 'noise-agent-'||(i % 500), 'AccountID', 'noise-acct-'||(i % 100))
+		        ELSE jsonb_build_object('AccountID', 'noise-acct-'||(i % 100)) END,
+		   '{}'::jsonb, timestamp '2026-01-01' + (i*5 + s) * interval '1 minute'
+		 FROM generate_series(1, 10000) i, generate_series(1, 5) s`,
+		`INSERT INTO resources (id, type_slug, data, status, created_by, account_id, sequence_no, created_at, updated_at)
+		 SELECT 'urn:task:noise'||i, 'task', '{}', 'active', 'noise-agent-'||(i % 500), 'noise-acct-'||(i % 100), 5, now(), now()
+		 FROM generate_series(1, 10000) i WHERE i % 5 <> 0`,
+		"ANALYZE",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, caller := range []context.Context{
+		asAgent(t.Context(), "mara", "acct-mara"),
+		asAgent(t.Context(), "dana", "acct-dana"),
+	} {
+		var lines []string
+		if err := db.Raw("EXPLAIN " + fencedRecallSQL(t, log, caller)).Scan(&lines).Error; err != nil {
+			t.Fatal(err)
+		}
+		plan := strings.Join(lines, "\n")
+		if outerEventsScan.MatchString(plan) {
+			t.Errorf("fenced recall plan reads the whole log:\n%s", plan)
+		}
+		if !strings.Contains(plan, "idx_events_aggregate_id") {
+			t.Errorf("fenced recall plan does not read events by aggregate_id:\n%s", plan)
+		}
+		if !strings.Contains(plan, "idx_events_deleted_account") {
+			t.Errorf("fenced recall plan does not find the caller's deletions by their account:\n%s", plan)
 		}
 	}
 }
