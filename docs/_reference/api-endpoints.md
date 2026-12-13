@@ -227,6 +227,8 @@ page.
 | GET | `/api/:typeSlug/:id/permissions` | List permissions | |
 | DELETE | `/api/:typeSlug/:id/permissions/:agentId` | Revoke permissions | |
 
+Once the account fence is armed (`ACCOUNT_MODE` `single` or `shared`, and no record names no account), a grant never carries a read across accounts. So `POST` refuses a grantee who is not a member of the record's account, and any grant on a record the instance owns, with `422` and the code `grantee_not_in_account`. Off mode, and an instance whose fence is not armed yet, accept the grant as before.
+
 ## Error Responses
 
 | Status | Meaning |

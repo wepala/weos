@@ -16,11 +16,13 @@ package gorm
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/wepala/weos/v3/infrastructure/models"
+	"github.com/wepala/weos/v3/internal/testpg"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -134,5 +136,90 @@ func TestAccountFenceReader_ProbesForTheMembersTableOnlyUntilItExists(t *testing
 	}
 	if !reader.membersTable.Load() {
 		t.Fatal("the members table was found and not remembered: every later write probes for it again")
+	}
+}
+
+// TestAccountFenceReader_CountsAProjectionRowThatMissedItsOwner pins that an
+// owned record whose projection row names no account holds the fence back:
+// the read fence filters the projection row, so arming over it would hide
+// the record from its person. A row owned as its record is, the identity
+// tables, and a table adoption never stamps are not counted (finding
+// wm-zmp5op).
+func TestAccountFenceReader_CountsAProjectionRowThatMissedItsOwner(t *testing.T) {
+	checkOwnerlessCountsTheAdoptedTables(t, newPurgeFixture(t))
+}
+
+// The same, on PostgreSQL, where a text id compared with an integer id is an
+// error rather than a conversion. Set TEST_POSTGRES_DSN to run it.
+func TestAccountFenceReader_CountsAProjectionRowThatMissedItsOwner_Postgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN not set — the PostgreSQL ownerless count is skipped")
+	}
+	fresh, err := testpg.FreshDatabase(t, dsn, "fence_reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOwnerlessCountsTheAdoptedTables(t, newPurgeFixtureOn(t, openPostgresReplica(t, fresh)))
+}
+
+// ownerlessProber is the reader's existence probe, which the fence's start
+// asks in place of a count.
+type ownerlessProber interface {
+	HasOwnerless(ctx context.Context) (bool, error)
+}
+
+func checkOwnerlessCountsTheAdoptedTables(t *testing.T, f *purgeFixture) {
+	t.Helper()
+	ctx := context.Background()
+	reader := ProvideAccountFenceReader(f.db)
+	f.account("acct-harbor")
+	f.person("agent-1", "acct-harbor")
+	f.recipe("urn:recipe:owned", "acct-harbor", "agent-1")
+	// The instance's own tables with an account and an integer id
+	// (behavior_settings, feature_grants) are migrated by the fixture. A
+	// table that is no type's projection, which adoption never stamps, holds
+	// a row with no account under an owned record's id: it must not count,
+	// or one such row holds the fence unarmed forever while adoption reports
+	// nothing left to adopt.
+	f.must(f.db.Exec("CREATE TABLE side_notes (id TEXT PRIMARY KEY, account_id TEXT)").Error)
+	f.must(f.db.Exec("INSERT INTO side_notes (id, account_id) VALUES (?, '')", "urn:recipe:owned").Error)
+
+	n, err := reader.CountOwnerless(ctx)
+	f.must(err)
+	if n != 0 {
+		t.Fatalf("an instance whose every record and row names an account counts %d without one", n)
+	}
+	prober, ok := reader.(ownerlessProber)
+	if !ok {
+		t.Fatal("the fence reader has no existence probe, so the start counts every table to arm the fence")
+	}
+	holds, err := prober.HasOwnerless(ctx)
+	f.must(err)
+	if holds {
+		t.Fatal("an instance whose every record and row names an account probes as holding one without")
+	}
+	found, err := reader.FindOwnerless(ctx, 0)
+	f.must(err)
+	if len(found) != 0 {
+		t.Fatalf("an instance whose every record and row names an account lists %v without one", found)
+	}
+
+	f.recipe("urn:recipe:gap", "acct-harbor", "agent-1")
+	f.must(f.db.Exec("UPDATE recipes SET account_id = '' WHERE id = ?", "urn:recipe:gap").Error)
+	n, err = reader.CountOwnerless(ctx)
+	f.must(err)
+	if n != 1 {
+		t.Fatalf("an owned record whose projection row names no account counts %d, want 1", n)
+	}
+	holds, err = prober.HasOwnerless(ctx)
+	f.must(err)
+	if !holds {
+		t.Fatal("an owned record whose projection row names no account is not found by the probe")
+	}
+	found, err = reader.FindOwnerless(ctx, 0)
+	f.must(err)
+	if len(found) != 1 || found[0].ID != "urn:recipe:gap" || found[0].RecordAccountID != "acct-harbor" {
+		t.Fatalf("the resources with no account listed = %+v, want urn:recipe:gap with its record's owner acct-harbor", found)
 	}
 }

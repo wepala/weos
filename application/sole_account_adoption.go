@@ -142,6 +142,25 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		return report, fmt.Errorf("adopt into the sole account: %w", err)
 	}
 	report.Left = report.Ownerless
+	// The reader lists two kinds of resource (finding wm-zmp5op): records
+	// that name no account, which the run gives one, and owned records with a
+	// projection row that names none, which it fills from the record. Only
+	// the first is a decision about whose a record is, so only it can be
+	// refused.
+	var records, rowGaps []repositories.OwnerlessResource
+	if report.Ownerless > 0 {
+		listed, err := s.fenceReader.FindOwnerless(ctx, 0)
+		if err != nil {
+			return report, fmt.Errorf("adopt into the sole account: %w", err)
+		}
+		for _, r := range listed {
+			if r.RecordAccountID != "" {
+				rowGaps = append(rowGaps, r)
+			} else {
+				records = append(records, r)
+			}
+		}
+	}
 
 	var refusal error
 	switch {
@@ -154,8 +173,8 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		// Named even when nothing is ownerless: the account's records may
 		// still have projection rows an earlier run did not reach.
 		report.AccountID = accounts[0]
-	case report.Ownerless == 0:
-		// Nothing names no account, so there is nothing to refuse: a shared
+	case len(records) == 0:
+		// No record names no account, so there is nothing to refuse: a shared
 		// instance with many accounts starts clean on every boot.
 	case len(accounts) == 0:
 		report.Refused = true
@@ -166,7 +185,7 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 			"name the account the old history joins with --account", len(accounts))
 		refusal = ErrSoleAccountAmbiguous
 	}
-	gaps, err := s.projectionGaps(ctx, report.AccountID)
+	gaps, err := s.projectionGaps(ctx, report.AccountID, rowGaps)
 	if err != nil {
 		return report, err
 	}
@@ -185,12 +204,7 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 		return report, fmt.Errorf("adopt into the sole account: the resource repository %T cannot fill the owner "+
 			"of its projection rows", s.repo)
 	}
-	var ownerless []repositories.OwnerlessResource
-	if report.Ownerless > 0 {
-		if ownerless, err = s.fenceReader.FindOwnerless(ctx, 0); err != nil {
-			return report, fmt.Errorf("adopt into the sole account: %w", err)
-		}
-	}
+	ownerless := records
 	everyone := func(*entities.Resource) bool { return true }
 	every := s.adoptionProgressEvery
 	if every <= 0 {
@@ -300,29 +314,42 @@ func (s *OwnerBackfillService) AdoptSoleAccount(
 }
 
 // projectionGaps lists the records of account (when the run adopts into one)
-// and of the instance whose projection rows have no owner. It lists none
-// from a service built with no repository that can find them.
+// and of the instance whose projection rows have no owner, then the ones of
+// any other account the fence reader listed (listed), each once. Filling a
+// row from its own record decides nothing about whose the record is, so a
+// row of another account is filled as well: the fence counts it, and would
+// stay unarmed over it on every boot. With no repository that can find them
+// it lists only what the reader listed.
 func (s *OwnerBackfillService) projectionGaps(
-	ctx context.Context, account string,
+	ctx context.Context, account string, listed []repositories.OwnerlessResource,
 ) ([]repositories.OwnerlessResource, error) {
-	if s.gapFinder == nil {
-		return nil, nil
-	}
 	var gaps []repositories.OwnerlessResource
-	for _, owner := range []string{account, InstanceAccountID} {
-		if owner == "" {
-			continue
+	seen := map[string]bool{}
+	add := func(found []repositories.OwnerlessResource) {
+		for _, g := range found {
+			if !seen[g.ID] {
+				seen[g.ID] = true
+				gaps = append(gaps, g)
+			}
 		}
-		found, err := s.gapFinder.FindOwnedWithOwnerlessRows(ctx, owner)
-		if err != nil {
-			return nil, fmt.Errorf("adopt into the sole account: find the records of %s whose projection rows "+
-				"have no owner: %w", owner, err)
-		}
-		for i := range found {
-			found[i].RecordAccountID = owner
-		}
-		gaps = append(gaps, found...)
 	}
+	if s.gapFinder != nil {
+		for _, owner := range []string{account, InstanceAccountID} {
+			if owner == "" {
+				continue
+			}
+			found, err := s.gapFinder.FindOwnedWithOwnerlessRows(ctx, owner)
+			if err != nil {
+				return nil, fmt.Errorf("adopt into the sole account: find the records of %s whose projection rows "+
+					"have no owner: %w", owner, err)
+			}
+			for i := range found {
+				found[i].RecordAccountID = owner
+			}
+			add(found)
+		}
+	}
+	add(listed)
 	return gaps, nil
 }
 

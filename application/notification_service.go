@@ -167,13 +167,26 @@ func (s *notificationService) Notify(
 		return nil, fmt.Errorf("notification title is required")
 	}
 
+	ownerCtx := s.recipientContext(ctx, in.Recipient)
+
 	storedKey := in.DedupeKey
 	if storedKey != "" {
 		// Namespace the stored key by recipient so idempotency is per-recipient
 		// and the lookup needs no JSON-LD parse: any row with this composite key
 		// is definitively this recipient's prior delivery.
+		//
+		// The lookup runs as the system, across every account. Once the fence
+		// is armed a read is fenced to the account its context names: the
+		// sender's missed a delivery stored under the recipient's (finding
+		// wm-9mwp3z), the recipient's resolved account misses one stored
+		// under another of her accounts when a retry resolves a different
+		// work account (Copilot review 6318165484), and an agent with no
+		// account is refused (finding wm-2592fr). The key is the recipient's
+		// own, so the system lookup finds only her deliveries; the write
+		// below still runs as the recipient, in the account it resolves.
 		storedKey = dedupeKey(in.Recipient, in.DedupeKey)
-		if existing, err := s.findByDedupeKey(ctx, storedKey); err != nil {
+		lookupCtx := withoutInstanceWrite(withoutWriteAccount(auth.ContextWithAgent(ctx, nil)))
+		if existing, err := s.findByDedupeKey(lookupCtx, storedKey); err != nil {
 			s.logger.Error(ctx, "notification dedup lookup failed",
 				"recipient", in.Recipient, "error", err)
 			return nil, err
@@ -202,40 +215,6 @@ func (s *notificationService) Notify(
 		return nil, fmt.Errorf("marshal notification: %w", err)
 	}
 
-	// A notification is its recipient's alone. Only the recipient (created_by)
-	// or an explicit permission grant can read or mutate it, on EVERY route —
-	// the generic resource routes (GET/PATCH/DELETE /:typeSlug/:id) as well as
-	// this service — so an account admin cannot see a member's notification
-	// body. The standard ownership visibility scope shows it only in the
-	// recipient's inbox (created_by match), independent of account.
-	//
-	// With ACCOUNT_MODE=off it carries no account: creating it under a
-	// recipient identity with an empty ActiveAccountID leaves
-	// entity.AccountID() == "", which is what keeps the ResourceService account
-	// admin/owner bypass away from it there.
-	//
-	// Outside "off" a record with no account is one the account fence cannot
-	// place, so the notification names an account the RECIPIENT is a member of
-	// (AccountForAgent), never the sender's alone. The admin/owner bypass
-	// would then apply, so checkInstanceAccess leaves notifications out of it
-	// by type.
-	//
-	// The account a system rail named (SystemForAccount) is the SENDER's.
-	// AccountForAgent has already used it where the recipient is a member of
-	// it, so it is cleared before the write: a recipient whose account does
-	// not resolve gets the fence's judgement (refused in shared mode), never
-	// the sender's account by inheritance. For the same reason the mark of an
-	// instance write (a preset's fixtures being seeded) is cleared: under it
-	// the notification would be stored as the instance's, with no creator.
-	owner := &auth.Identity{AgentID: in.Recipient}
-	if s.fence.Mode() != config.AccountModeOff {
-		if account := AccountForAgent(ctx, s.accounts, in.Recipient); account != "" {
-			owner.ActiveAccountID = account
-			owner.AccountIDs = []string{account}
-		}
-	}
-	ownerCtx := WithWriteRail(auth.ContextWithAgent(withoutInstanceWrite(withoutWriteAccount(ctx)), owner),
-		"the notification service")
 	created, err := s.resources.Create(ownerCtx, CreateResourceCommand{
 		TypeSlug: NotificationTypeSlug,
 		Data:     data,
@@ -248,9 +227,52 @@ func (s *notificationService) Notify(
 	return created, nil
 }
 
+// recipientContext is the context a notification for recipient is written and
+// looked up under: the recipient's identity, in an account the recipient is a
+// member of.
+//
+// A notification is its recipient's alone. Only the recipient (created_by)
+// or an explicit permission grant can read or mutate it, on EVERY route —
+// the generic resource routes (GET/PATCH/DELETE /:typeSlug/:id) as well as
+// this service — so an account admin cannot see a member's notification
+// body. The standard ownership visibility scope shows it only in the
+// recipient's inbox (created_by match), independent of account.
+//
+// With ACCOUNT_MODE=off it carries no account: creating it under a
+// recipient identity with an empty ActiveAccountID leaves
+// entity.AccountID() == "", which is what keeps the ResourceService account
+// admin/owner bypass away from it there.
+//
+// Outside "off" a record with no account is one the account fence cannot
+// place, so the notification names an account the RECIPIENT is a member of
+// (AccountForAgent), never the sender's alone. The admin/owner bypass
+// would then apply, so checkInstanceAccess leaves notifications out of it
+// by type.
+//
+// The account a system rail named (SystemForAccount) is the SENDER's.
+// AccountForAgent has already used it where the recipient is a member of
+// it, so it is cleared before the write: a recipient whose account does
+// not resolve gets the fence's judgement (refused in shared mode), never
+// the sender's account by inheritance. For the same reason the mark of an
+// instance write (a preset's fixtures being seeded) is cleared: under it
+// the notification would be stored as the instance's, with no creator.
+func (s *notificationService) recipientContext(ctx context.Context, recipient string) context.Context {
+	owner := &auth.Identity{AgentID: recipient}
+	if s.fence.Mode() != config.AccountModeOff {
+		if account := AccountForAgent(ctx, s.accounts, recipient); account != "" {
+			owner.ActiveAccountID = account
+			owner.AccountIDs = []string{account}
+		}
+	}
+	return WithWriteRail(auth.ContextWithAgent(withoutInstanceWrite(withoutWriteAccount(ctx)), owner),
+		"the notification service")
+}
+
 // findByDedupeKey looks up a prior notification by its stored (composite) key.
-// ListByField is unscoped by design, so this finds the earlier delivery
-// regardless of which identity (or none) is emitting the current signal.
+// ListByField takes no visibility scope, but once the account fence is armed
+// it is fenced to the account ctx names, so Notify calls it as the system:
+// the key is namespaced by recipient, so only her deliveries match, in
+// whichever of her accounts each was stored.
 func (s *notificationService) findByDedupeKey(
 	ctx context.Context, storedKey string,
 ) (*entities.Resource, error) {

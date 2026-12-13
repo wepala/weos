@@ -39,12 +39,19 @@ type PresetResourceType struct {
 	Context     json.RawMessage
 	Schema      json.RawMessage
 	Fixtures    []json.RawMessage // optional seed data created on install
-	// AccountScope says who owns the type's records. Empty, the default, is an
-	// account: every record names the account it was written for.
+	// AccountScope says who owns the type's records, and who reads them once
+	// the read fence is armed. Empty, the default, is an account: every record
+	// names the account it was written for, and inside the account the
+	// instance's ACCOUNT_VISIBILITY decides who reads it.
 	// AccountScopeInstance declares the type instance-scoped: its records are
 	// the instance's own configuration and belong to no person, so outside
 	// ACCOUNT_MODE=off they are stored under InstanceAccountID whoever writes
-	// them, and a write of one with no account is never refused.
+	// them, a write of one with no account is never refused, every account
+	// reads them, and only the instance's admin changes them.
+	// AccountScopeMember declares the type member-private: inside the account
+	// fence only the record's creator, or a member holding a read grant, reads
+	// it, whatever ACCOUNT_VISIBILITY says. AccountScopeAccount declares it
+	// account-shared: every member and agent of the account reads it.
 	AccountScope string
 }
 
@@ -365,6 +372,28 @@ func (r *PresetRegistry) List() []PresetDefinition {
 		return result[i].Name < result[j].Name
 	})
 	return result
+}
+
+// WithAccountScope returns t declaring scope as its AccountScope.
+func (t PresetResourceType) WithAccountScope(scope string) PresetResourceType {
+	t.AccountScope = scope
+	return t
+}
+
+// AccountScopes returns the AccountScope each registered preset declares for
+// a type, by slug, for the types that declare one.
+func (r *PresetRegistry) AccountScopes() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	scopes := make(map[string]string)
+	for _, def := range r.presets {
+		for _, t := range def.Types {
+			if t.AccountScope != "" {
+				scopes[t.Slug] = t.AccountScope
+			}
+		}
+	}
+	return scopes
 }
 
 // InstanceScopedTypes returns the slugs of the resource types the registered

@@ -73,6 +73,9 @@ func (h *PersonHandler) Create(c echo.Context) error {
 
 func (h *PersonHandler) Get(c echo.Context) error {
 	entity, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
+	}
 	if err != nil {
 		return respondError(c, http.StatusNotFound, "person not found")
 	}
@@ -109,6 +112,9 @@ func (h *PersonHandler) List(c echo.Context) error {
 		result, err = h.resourceService.List(
 			c.Request().Context(), "person", cursor, limit, repositories.SortOptions{},
 		)
+	}
+	if errors.Is(err, repositories.ErrNoActiveAccount) {
+		return respondNoActiveAccount(c)
 	}
 	if err != nil {
 		return respondError(c, http.StatusInternalServerError, err.Error())

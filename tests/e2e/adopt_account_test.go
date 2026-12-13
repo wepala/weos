@@ -30,6 +30,7 @@ import (
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	gormprov "github.com/wepala/weos/v3/infrastructure/database/gorm"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
@@ -1029,4 +1030,45 @@ func TestAdoptAccount_TheCommandRefusesASourceWithUploads(t *testing.T) {
 		}
 	}
 	env.requireOwner(t, "task", f.orphanTask1, orphanAccountID, "after the refused command")
+}
+
+// Copilot review 6317066829: once the account fence is armed, the run's
+// grant read the source account's record as an owner of the target — the
+// fence answered not found, and the grant's membership check would have
+// refused the grantee for the member-less source as well — so adopt-account
+// stopped on its first resource. The run moves every resource and grants the
+// agent read on each, armed as it does unarmed, and a re-run grants nothing
+// twice.
+func TestAdoptAccount_MovesAndGrantsWithTheFenceArmed(t *testing.T) {
+	env := newAssignOwnerEnvMode(t, false, config.AccountModeSingle)
+	f := env.seedOrphan(t)
+	ctx := context.Background()
+	if _, err := env.fence.Refresh(ctx); err != nil || !env.fence.Armed() {
+		t.Fatalf("the fence is not armed after the seed (err %v): the test would prove nothing", err)
+	}
+	if _, err := env.adoption.AdoptAccount(ctx, env.adoptCommand(false)); err != nil {
+		t.Fatalf("move with the fence armed: %v", err)
+	}
+	env.requireAdopted(t, f, "after an armed move")
+	var grants int64
+	if err := env.db.Table("resource_permissions").
+		Where("agent_id = ? AND actions LIKE ?", env.ownerAgent, `%"read"%`).
+		Where("resource_id IN ?", []string{f.orphanTask1, f.orphanTask2, f.orphanProject}).
+		Count(&grants).Error; err != nil {
+		t.Fatal(err)
+	}
+	if grants != 3 {
+		t.Errorf("read grants for the agent on the moved resources = %d, want 3", grants)
+	}
+	if _, err := env.adoption.AdoptAccount(ctx, env.adoptCommand(false)); err != nil {
+		t.Fatalf("re-run: %v", err)
+	}
+	var again int64
+	if err := env.db.Table("resource_permissions").Where("agent_id = ?", env.ownerAgent).
+		Count(&again).Error; err != nil {
+		t.Fatal(err)
+	}
+	if again != grants {
+		t.Errorf("a re-run changed the agent's grants: %d before, %d after", grants, again)
+	}
 }

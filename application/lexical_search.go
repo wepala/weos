@@ -149,7 +149,8 @@ func (s *lexicalSearch) Search(
 		// The caller's scope goes into the index query itself, never onto
 		// its answer: filtering after the LIMIT would let another account's
 		// better-ranked matches spend the limit, and the snippets are built
-		// in the same query.
+		// in the same query. Once the account fence is armed the index adds
+		// the account rule to it, as a listing does (finding wm-pdhhrf).
 		hits, err := s.index.Search(ctx, q, visibilityScopeFromContext(ctx))
 		return hits, s.index.Engine(), err
 	}

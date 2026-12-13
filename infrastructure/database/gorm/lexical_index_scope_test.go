@@ -17,6 +17,7 @@ package gorm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -545,4 +546,192 @@ func TestLexicalIndex_Owner_Postgres(t *testing.T) {
 	t.Parallel()
 	db, cfg := postgresScopeDB(t)
 	runOwnerCases(t, ProvideLexicalIndex(db, cfg, &testLogger{}), db)
+}
+
+// --- The account read fence (finding wm-pdhhrf) ---
+
+// fencedScopeDB adds the resource types the fenced search reads to db.
+func fencedScopeDB(t *testing.T, db *gormlib.DB) {
+	t.Helper()
+	if err := db.AutoMigrate(&models.ResourceType{}, &models.Resource{}); err != nil {
+		t.Fatalf("migrate resource types and records: %v", err)
+	}
+	for _, slug := range []string{"task", "consent"} {
+		if err := db.Create(&models.ResourceType{ID: "urn:type:" + slug, Name: slug, Slug: slug, Status: "active"}).Error; err != nil {
+			t.Fatalf("create type %s: %v", slug, err)
+		}
+	}
+}
+
+// mustRecord stores the canonical record of an indexed resource, under the
+// owner the resources table holds for it.
+func mustRecord(t *testing.T, db *gormlib.DB, id, typeSlug string, owner repositories.LexicalOwner) {
+	t.Helper()
+	if err := db.Create(&models.Resource{
+		ID: id, TypeSlug: typeSlug, Data: "{}", Status: "active",
+		CreatedBy: owner.CreatedBy, AccountID: owner.AccountID,
+	}).Error; err != nil {
+		t.Fatalf("create record %s: %v", id, err)
+	}
+}
+
+// mustIndexRecord indexes a resource and stores its canonical record under
+// the same owner, as an index that has caught up holds it.
+func mustIndexRecord(t *testing.T, idx repositories.LexicalIndex, db *gormlib.DB, id, typeSlug, content string,
+	owner repositories.LexicalOwner,
+) {
+	t.Helper()
+	mustIndex(t, idx, id, typeSlug, content, owner)
+	mustRecord(t, db, id, typeSlug, owner)
+}
+
+// accountWideFence is stubReadFence, armed, whose system caller names an
+// account: work SystemForAccount named one for, with no actor.
+type accountWideFence struct {
+	stubReadFence
+	account string
+}
+
+func (f accountWideFence) ScopeFromContext(ctx context.Context) *repositories.VisibilityScope {
+	if s := f.stubReadFence.ScopeFromContext(ctx); s != nil {
+		return s
+	}
+	if f.account == "" {
+		return nil
+	}
+	return &repositories.VisibilityScope{AccountID: f.account, AccountWide: true}
+}
+
+// runFencedScopeCases: once the fence is armed, a search reads the caller's
+// account and the instance, and inside the account the per-member rule of a
+// type not shared in it. A creatorless record of another account — what the
+// stdio server and the consolidation pass write — is neither a hit nor a
+// snippet. Unarmed, the search reads as it did before the fence.
+func runFencedScopeCases(t *testing.T, idx repositories.LexicalIndex, db *gormlib.DB) {
+	t.Helper()
+	fencedScopeDB(t, db)
+	mate := repositories.LexicalOwner{CreatedBy: "agent-mate", AccountID: "harbor"}
+	mustIndexRecord(t, idx, db, "urn:task:harbor", "task", "Dunmore settlement balance", harbor)
+	mustIndexRecord(t, idx, db, "urn:task:mate", "task", "Dunmore mooring rota", mate)
+	mustIndexRecord(t, idx, db, "urn:consent:mate", "consent", "Dunmore consent of the mate", mate)
+	mustIndexRecord(t, idx, db, "urn:task:cedar-system", "task", "Dunmore cedar escrow figures",
+		repositories.LexicalOwner{AccountID: "cedar"})
+	mustIndexRecord(t, idx, db, "urn:task:instance", "task", "Dunmore checklist from a preset",
+		repositories.LexicalOwner{AccountID: "instance"})
+	// Copilot review 6318165484: a record harbor wrote has moved to cedar,
+	// and the checkpointed subscriber has not yet re-indexed it, so its
+	// index row still names harbor. Armed, harbor must get neither a hit nor
+	// a snippet of it: the index row's account must agree with the record's.
+	mustIndex(t, idx, "urn:task:moved", "task", "Dunmore ledger before the move", harbor)
+	mustRecord(t, db, "urn:task:moved", "task", repositories.LexicalOwner{CreatedBy: harbor.CreatedBy, AccountID: "cedar"})
+
+	fenced, ok := idx.(interface{ SetReadFence(repositories.ReadFence) })
+	if !ok {
+		t.Fatal("the lexical index takes no read fence, so an armed instance's search reads every account")
+	}
+	fence := accountWideFence{stubReadFence: stubReadFence{armed: true, shared: map[string]bool{"task": true}}}
+	fenced.SetReadFence(fence)
+
+	assertHits(t, idx, "armed, harbor", "dunmore", 10, scopeOf(harbor),
+		"urn:task:harbor", "urn:task:mate", "urn:task:instance")
+	hits, err := idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "ledger move", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor's any-word search for a record moved to cedar: hits = %+v, err = %v; want none", hits, err)
+	}
+	assertHits(t, idx, "armed, cedar before the index catches up", "ledger", 10, scopeOf(cedar))
+	hits, err = idx.Search(context.Background(), repositories.LexicalQuery{Text: "escrow", Limit: 10}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor searching a creatorless word of cedar's: hits = %+v, err = %v; want no hit and no snippet", hits, err)
+	}
+	hits, err = idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "escrow", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil || len(hits) != 0 {
+		t.Errorf("armed, harbor's any-word search for cedar's word: hits = %+v, err = %v; want none", hits, err)
+	}
+	assertHits(t, idx, "armed, the mate reads her own consent", "consent", 10,
+		scopeOf(mate), "urn:consent:mate")
+	assertHits(t, idx, "armed, harbor does not read the mate's consent", "consent", 10, scopeOf(harbor))
+	// A system caller that names no account is the system's, unfenced.
+	assertHits(t, idx, "armed, the system", "escrow", 10, nil, "urn:task:cedar-system")
+	// Work done for one account with no actor reads every row of it.
+	fence.account = "harbor"
+	fenced.SetReadFence(fence)
+	assertHits(t, idx, "armed, work for harbor", "dunmore", 10, nil,
+		"urn:task:harbor", "urn:task:mate", "urn:consent:mate", "urn:task:instance")
+
+	// Finding wm-2592fr: an agent acting in no account is refused, not
+	// answered with the instance's rows alone.
+	_, err = idx.Search(context.Background(), repositories.LexicalQuery{Text: "dunmore", Limit: 10},
+		&repositories.VisibilityScope{AgentID: "agent-harbor"})
+	if !errors.Is(err, repositories.ErrNoActiveAccount) {
+		t.Errorf("armed, an agent with no active account: err = %v, want ErrNoActiveAccount", err)
+	}
+
+	fenced.SetReadFence(stubReadFence{armed: false})
+	assertHits(t, idx, "unarmed, harbor", "dunmore", 10, scopeOf(harbor),
+		"urn:task:harbor", "urn:task:cedar-system", "urn:task:instance", "urn:task:moved")
+}
+
+func TestLexicalIndex_ReadFence_SQLite(t *testing.T) {
+	t.Parallel()
+	db := sqliteScopeDB(t)
+	runFencedScopeCases(t, ProvideLexicalIndex(db, config.Default(), &testLogger{}), db)
+}
+
+func TestLexicalIndex_ReadFence_Postgres(t *testing.T) {
+	t.Parallel()
+	db, cfg := postgresScopeDB(t)
+	runFencedScopeCases(t, ProvideLexicalIndex(db, cfg, &testLogger{}), db)
+}
+
+// Copilot review 6318969683: the SQLite any-word search picks its page under
+// the read fence, then reads each hit's snippet in a second query. A record
+// that moves to another account and is re-indexed between the two must not
+// hand the first caller a snippet of its new account's text: the snippet
+// query applies the same fence, and a hit that no longer passes it is
+// dropped.
+func TestLexicalIndex_AnyWordSnippetsKeepTheFence_SQLite(t *testing.T) {
+	t.Parallel()
+	db := sqliteScopeDB(t)
+	idx := ProvideLexicalIndex(db, config.Default(), &testLogger{})
+	fencedScopeDB(t, db)
+	mustIndexRecord(t, idx, db, "urn:task:wexford", "task", "Wexford tide ledger", harbor)
+	idx.(interface{ SetReadFence(repositories.ReadFence) }).SetReadFence(
+		stubReadFence{armed: true, shared: map[string]bool{"task": true}})
+
+	moved := false
+	if err := db.Callback().Row().Before("gorm:row").Register("test:move_between_phases", func(tx *gormlib.DB) {
+		if moved || !strings.Contains(tx.Statement.SQL.String(), "snippet(") {
+			return
+		}
+		moved = true
+		ctx := context.Background()
+		if err := db.Session(&gormlib.Session{NewDB: true}).Model(&models.Resource{}).
+			Where("id = ?", "urn:task:wexford").Update("account_id", "cedar").Error; err != nil {
+			t.Errorf("move the record: %v", err)
+		}
+		if err := idx.Index(ctx, "urn:task:wexford", "task", "Wexford cedar private terms", cedar); err != nil {
+			t.Errorf("re-index the record: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := idx.Search(context.Background(),
+		repositories.LexicalQuery{Text: "wexford", Limit: 10, Match: repositories.MatchAny}, scopeOf(harbor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !moved {
+		t.Fatal("the record was not moved between the two phases: the test would prove nothing")
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Snippet, "cedar") {
+			t.Errorf("harbor's any-word search read a snippet of cedar's text: %+v", h)
+		}
+	}
+	if len(hits) != 0 {
+		t.Errorf("a hit that no longer passes the fence was kept: %+v", hits)
+	}
 }

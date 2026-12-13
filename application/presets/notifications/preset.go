@@ -72,7 +72,9 @@ func Register(registry *application.PresetRegistry) {
 					},
 					"required": ["recipient", "title", "occurredAt", "read"]
 				}`,
-			),
+			// A notification is its recipient's alone: inside the account
+			// fence the other members of the account do not read it.
+			).WithAccountScope(application.AccountScopeMember),
 		},
 	})
 }

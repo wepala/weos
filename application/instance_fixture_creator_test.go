@@ -61,10 +61,13 @@ func TestCreate_AnInstanceFixtureNamesNoPersonalCreatorOutsideOff(t *testing.T) 
 	}
 
 	// A person's own write of an instance-scoped type keeps its creator: only
-	// a write made FOR the instance drops it.
+	// a write made FOR the instance drops it. Creating an instance record is
+	// the instance owner's or admin's (Copilot review 6318165484), so the
+	// installer owns the account she acts in.
 	svc := fixtureService(config.AccountModeShared)
 	svc.fence = NewAccountFence(config.AccountModeShared, &fenceReader{accounts: []string{"acct-harbor"}},
 		noopLogger{}, map[string]bool{"category": true})
+	svc.accountRepo = fakeAccounts{roles: map[string]string{"acct-harbor|agent-installer": "owner"}}
 	created, err := svc.Create(installer, CreateResourceCommand{
 		TypeSlug: "category", Data: json.RawMessage(`{"name":"Groceries"}`),
 	})

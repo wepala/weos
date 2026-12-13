@@ -65,7 +65,7 @@ func ProvideLexicalIndex(db *gorm.DB, cfg config.Config, logger entities.Logger)
 		return nopLexicalIndex{}
 	}
 	logLexicalRecreate(ctx, logger, recreated)
-	return &sqliteLexicalIndex{db: db}
+	return &sqliteLexicalIndex{db: db, lexicalReadFence: lexicalReadFence{db: db}}
 }
 
 // sqliteLexicalSchema is the FTS5 table. Only content is tokenized; the owner
@@ -143,6 +143,7 @@ func logLexicalRecreate(ctx context.Context, logger entities.Logger, recreated b
 
 type sqliteLexicalIndex struct {
 	db *gorm.DB
+	lexicalReadFence
 }
 
 func (s *sqliteLexicalIndex) Active() bool   { return true }
@@ -212,7 +213,10 @@ func (s *sqliteLexicalIndex) Search(
 	if match == "" {
 		return nil, nil
 	}
-	filter, filterArgs := lexicalFilters(q.TypeSlugs, scope)
+	filter, filterArgs, err := s.filters(ctx, q.TypeSlugs, scope)
+	if err != nil {
+		return nil, err
+	}
 	sqlText := "SELECT id, type_slug, snippet(resource_search, 0, '', '', '…', 12) AS snippet " +
 		"FROM resource_search WHERE resource_search MATCH ?" + filter + " ORDER BY rank LIMIT ?"
 	args := append(append([]any{match}, filterArgs...), q.Limit)
@@ -247,7 +251,10 @@ func (s *sqliteLexicalIndex) searchAny(
 		return nil, nil
 	}
 	match := fts5AnyMatch(words)
-	filter, filterArgs := lexicalFilters(q.TypeSlugs, scope)
+	filter, filterArgs, err := s.filters(ctx, q.TypeSlugs, scope)
+	if err != nil {
+		return nil, err
+	}
 	candidates, err := s.anyCandidates(ctx, q.Text, words, lexical.Floor(q.MinMatch, len(words)),
 		"SELECT id, type_slug, content, rank FROM resource_search WHERE resource_search MATCH ?"+filter,
 		append([]any{match}, filterArgs...))
@@ -270,13 +277,17 @@ func (s *sqliteLexicalIndex) searchAny(
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	snippets, err := s.anySnippets(ctx, q.Text, match, candidates)
+	snippets, err := s.anySnippets(ctx, q.Text, match, filter, filterArgs, candidates)
 	if err != nil {
 		return nil, err
 	}
 	hits := make([]repositories.LexicalHit, 0, len(candidates))
 	for _, c := range candidates {
-		hits = append(hits, repositories.LexicalHit{ID: c.id, TypeSlug: c.typeSlug, Snippet: snippets[c.id]})
+		snippet, ok := snippets[c.id]
+		if !ok {
+			continue // no longer passes the filters (Copilot review 6318969683)
+		}
+		hits = append(hits, repositories.LexicalHit{ID: c.id, TypeSlug: c.typeSlug, Snippet: snippet})
 	}
 	return hits, nil
 }
@@ -317,9 +328,13 @@ func (s *sqliteLexicalIndex) anyCandidates(
 	return out, nil
 }
 
-// anySnippets builds the snippet of each returned hit, by id.
+// anySnippets builds the snippet of each returned hit, by id. It is a second
+// read of the index, so it applies the same filters as the candidate query
+// (the type filter, the caller's scope and, armed, the account fence): a row
+// moved to another account and re-indexed between the two reads gets no
+// snippet, and the caller drops a hit with none (Copilot review 6318969683).
 func (s *sqliteLexicalIndex) anySnippets(
-	ctx context.Context, query, match string, page []sqliteAnyCandidate,
+	ctx context.Context, query, match, filter string, filterArgs []any, page []sqliteAnyCandidate,
 ) (map[string]string, error) {
 	ids := make([]string, 0, len(page))
 	for _, c := range page {
@@ -328,7 +343,8 @@ func (s *sqliteLexicalIndex) anySnippets(
 	var rows []lexicalRow
 	if err := s.db.WithContext(ctx).Raw(
 		"SELECT id, snippet(resource_search, 0, '', '', '…', 12) AS snippet "+
-			"FROM resource_search WHERE resource_search MATCH ? AND id IN ?", match, ids,
+			"FROM resource_search WHERE resource_search MATCH ? AND id IN ?"+filter,
+		append([]any{match, ids}, filterArgs...)...,
 	).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("lexical index: search %q: snippets: %w", query, err)
 	}
@@ -495,12 +511,105 @@ func lexicalFilters(typeSlugs []string, scope *repositories.VisibilityScope) (st
 // resource). It is the FindAccessibleIDs rule (accessiblePredicate) applied in
 // the WHERE clause, before ORDER BY ... LIMIT, so the limit is spent on rows
 // the caller may read and another account's better-ranked matches cannot push
-// the caller's own out of the page.
+// the caller's own out of the page. Once the account fence is armed the
+// search applies lexicalReadFence.filters instead.
 func lexicalScopeFilter(scope *repositories.VisibilityScope) (string, []any) {
 	if scope == nil || scope.IsAdmin {
 		return "", nil
 	}
 	return accessiblePredicate(scope)
+}
+
+// lexicalReadFence is the account fence (ACCOUNT_MODE) as a search applies
+// it (finding wm-pdhhrf). Nil, or not armed, a search reads exactly as it did
+// before the fence. Armed, it reads as a listing does (ResourceRepository.
+// scopeRead): the rows of the caller's account and of the instance, and
+// inside the account the per-member rule — the caller's own rows, the rows
+// she holds a read grant on — for a type not shared in the account. A
+// record with no creator is no longer every caller's: it is its account's.
+type lexicalReadFence struct {
+	db    *gorm.DB
+	fence repositories.ReadFence
+}
+
+// SetReadFence gives the index the account fence its searches apply. The
+// application wires it once at start; an index without one is never fenced.
+func (f *lexicalReadFence) SetReadFence(fence repositories.ReadFence) {
+	f.fence = fence
+}
+
+// filters is lexicalFilters with the account fence applied when it is armed.
+// A search given no scope is fenced to the account its context names, every
+// row of it, as a repository read given none is; it is the system's,
+// unfenced, when the context names none.
+func (f *lexicalReadFence) filters(
+	ctx context.Context, typeSlugs []string, scope *repositories.VisibilityScope,
+) (string, []any, error) {
+	if f.fence == nil || !f.fence.Armed() {
+		if scope != nil && scope.AccountWide {
+			scope = nil // an account-wide scope reads as none while unarmed
+		}
+		sqlText, args := lexicalFilters(typeSlugs, scope)
+		return sqlText, args, nil
+	}
+	fenced := scope
+	if fenced == nil {
+		caller := f.fence.ScopeFromContext(ctx)
+		if caller == nil {
+			sqlText, args := lexicalFilters(typeSlugs, nil)
+			return sqlText, args, nil
+		}
+		fenced = &repositories.VisibilityScope{AgentID: caller.AgentID, AccountID: caller.AccountID, AccountWide: true}
+	}
+	if err := noActiveAccount(fenced); err != nil {
+		return "", nil, fmt.Errorf("lexical index: %w", err)
+	}
+	sqlText, args := lexicalFilters(typeSlugs, nil)
+	sqlText += " AND account_id IN ?"
+	args = append(args, fenceAccounts(fenced))
+	// The index row's account is a copy, kept by a checkpointed subscriber.
+	// After a record moves account the row names the old one until the
+	// subscriber catches up, so a row is read only while its account agrees
+	// with the canonical record's — before ORDER BY ... LIMIT, so the old
+	// account gets neither a hit nor a snippet (Copilot review 6318165484).
+	// resources.id is the primary key, so this is one indexed probe per row.
+	sqlText += " AND EXISTS (SELECT 1 FROM resources WHERE resources.id = resource_search.id" +
+		" AND resources.account_id = resource_search.account_id)"
+	if !memberRuleApplies(fenced) {
+		return sqlText, args, nil
+	}
+	shared, err := f.sharedTypes(ctx, typeSlugs)
+	if err != nil {
+		return "", nil, err
+	}
+	predicate := "account_id = ? OR created_by = ? OR id IN " +
+		"(SELECT resource_id FROM resource_permissions WHERE agent_id = ? AND actions LIKE ?)"
+	args = append(args, entities.InstanceAccountID, fenced.AgentID, fenced.AgentID, `%"read"%`)
+	if len(shared) > 0 {
+		predicate += " OR type_slug IN ?"
+		args = append(args, shared)
+	}
+	return sqlText + " AND (" + predicate + ")", args, nil
+}
+
+// sharedTypes lists the stored resource types every member of an account
+// reads in it (ReadFence.SharedInAccount), narrowed to typeSlugs when the
+// search names types. A row of any other type is read by the per-member rule.
+func (f *lexicalReadFence) sharedTypes(ctx context.Context, typeSlugs []string) ([]string, error) {
+	slugs := lexicalTypeFilter(typeSlugs)
+	if len(slugs) == 0 {
+		if err := f.db.WithContext(ctx).Table("resource_types").Where("deleted_at IS NULL").
+			Distinct("slug").Order("slug").Pluck("slug", &slugs).Error; err != nil {
+			return nil, fmt.Errorf("lexical index: list the resource types the read fence shares: %w", err)
+		}
+	}
+	var shared []string
+	for _, slug := range slugs {
+		if f.fence.SharedInAccount(slug) {
+			shared = append(shared, slug)
+		}
+	}
+	return shared, nil
 }
 
 // nopLexicalIndex is the inactive fallback.

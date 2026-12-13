@@ -209,6 +209,39 @@ func TestAccountFence_ArmsOnlyWhenNoRecordIsWithoutAnAccount(t *testing.T) {
 	}
 }
 
+// probingReader answers the existence probe, and counts the calls to the
+// count it stands in for.
+type probingReader struct {
+	fenceReader
+	holds  bool
+	counts int
+}
+
+func (r *probingReader) HasOwnerless(context.Context) (bool, error) { return r.holds, nil }
+func (r *probingReader) CountOwnerless(ctx context.Context) (int, error) {
+	r.counts++
+	return r.fenceReader.CountOwnerless(ctx)
+}
+
+// Finding wm-zmp5op: the start arms the fence on every boot, and needs only
+// whether anything is ownerless. With a reader that can probe, a clean
+// instance is armed without a count; one that holds ownerless records is
+// still counted, so the start's log can say how many.
+func TestAccountFence_RefreshProbesBeforeItCounts(t *testing.T) {
+	reader := &probingReader{fenceReader: fenceReader{accounts: []string{"acct-a"}}}
+	fence := NewAccountFence(config.AccountModeSingle, reader, &errorLog{}, nil)
+	if n, err := fence.Refresh(context.Background()); err != nil || n != 0 || !fence.Armed() {
+		t.Fatalf("a clean instance: n=%d err=%v armed=%v, want armed with none", n, err, fence.Armed())
+	}
+	if reader.counts != 0 {
+		t.Fatalf("a clean instance was counted %d time(s); the probe alone answers it", reader.counts)
+	}
+	reader.holds, reader.ownerless = true, 4
+	if n, err := fence.Refresh(context.Background()); err != nil || n != 4 || fence.Armed() {
+		t.Fatalf("an instance with 4 ownerless: n=%d err=%v armed=%v, want 4 and unarmed", n, err, fence.Armed())
+	}
+}
+
 func TestAccountFence_SessionAccount(t *testing.T) {
 	single, _ := newFence(config.AccountModeSingle, "acct-a")
 	if got, err := single.SessionAccount(context.Background(), ""); err != nil || got != "acct-a" {
@@ -371,5 +404,62 @@ func TestProvideAccountFence_RefusesAnAccountModeNobodyDefined(t *testing.T) {
 	)
 	if err := app.Err(); !errors.Is(err, config.ErrInvalidAccountMode) {
 		t.Fatalf("the application started with ACCOUNT_MODE=shraed: err = %v", err)
+	}
+}
+
+// kvLog keeps each Info line with its fields.
+type kvLog struct {
+	levels
+	infos []map[string]any
+}
+
+func (l *kvLog) Info(_ context.Context, msg string, kv ...any) {
+	line := map[string]any{"msg": msg}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if k, ok := kv[i].(string); ok {
+			line[k] = kv[i+1]
+		}
+	}
+	l.infos = append(l.infos, line)
+}
+
+// Finding wm-d52vj7: ACCOUNT_VISIBILITY decides whether the members of one
+// account read each other's records, and its default (member) is the
+// narrower one. The start says which visibility is in effect, and whether it
+// was set or defaulted, whenever the mode is not off; off logs nothing.
+func TestProvideAccountFence_LogsTheReadVisibilityInEffect(t *testing.T) {
+	cases := []struct {
+		name, mode, set, want, source string
+	}{
+		{"defaulted", config.AccountModeShared, "", config.AccountVisibilityMember, "default"},
+		{"set", config.AccountModeSingle, config.AccountVisibilityAccount, config.AccountVisibilityAccount, "ACCOUNT_VISIBILITY"},
+		{"off", config.AccountModeOff, "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &kvLog{}
+			if _, err := ProvideAccountFence(AccountFenceParams{
+				Config: config.Config{AccountMode: tc.mode, AccountVisibility: tc.set},
+				Reader: &fenceReader{accounts: []string{"acct-a"}},
+				Logger: log,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var found map[string]any
+			for _, line := range log.infos {
+				if _, ok := line["accountVisibility"]; ok {
+					found = line
+				}
+			}
+			if tc.mode == config.AccountModeOff {
+				if found != nil {
+					t.Fatalf("off logged a read visibility: %v", found)
+				}
+				return
+			}
+			if found == nil || found["accountVisibility"] != tc.want || found["source"] != tc.source || found["mode"] != tc.mode {
+				t.Fatalf("the start logged %v, want accountVisibility=%s source=%s mode=%s", found, tc.want, tc.source, tc.mode)
+			}
+		})
 	}
 }

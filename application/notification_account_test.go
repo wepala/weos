@@ -264,3 +264,93 @@ func TestNotify_ANotificationRaisedDuringAnInstanceWriteIsTheRecipients(t *testi
 		})
 	}
 }
+
+// dedupeStore is the resource service as an armed fence reads it: an earlier
+// delivery stored under the recipient's account is found by a lookup whose
+// context names that account, or by the system (no identity, no account
+// named), which reads every account.
+type dedupeStore struct {
+	notifyStore
+	storedUnder  string
+	lookups      []string
+	lookupAgents []string
+}
+
+func (s *dedupeStore) ListByField(ctx context.Context, _, _, _ string) (
+	repositories.PaginatedResponse[*entities.Resource], error) {
+	account, agent := writeAccountFrom(ctx), ""
+	id := auth.AgentFromCtx(ctx)
+	if id != nil {
+		account, agent = id.ActiveAccountID, id.AgentID
+	}
+	s.lookups = append(s.lookups, account)
+	s.lookupAgents = append(s.lookupAgents, agent)
+	system := id == nil && account == ""
+	if !system && account != s.storedUnder {
+		return repositories.PaginatedResponse[*entities.Resource]{}, nil
+	}
+	prior, err := (&entities.Resource{}).With("urn:notification:prior", NotificationTypeSlug,
+		json.RawMessage(`{"title":"x"}`), "agent-ruth", s.storedUnder)
+	if err != nil {
+		return repositories.PaginatedResponse[*entities.Resource]{}, err
+	}
+	return repositories.PaginatedResponse[*entities.Resource]{Data: []*entities.Resource{prior}}, nil
+}
+
+// Finding wm-9mwp3z: once the fence is armed, the dedupe lookup is fenced to
+// the account its context names. Run as the sender, it missed a delivery
+// stored under the recipient's account, and every retry raised a duplicate.
+// It runs as the recipient, in the account the notification is stored under.
+func TestNotify_TheDedupeLookupRunsInTheRecipientsAccount(t *testing.T) {
+	accounts := memberships{of: map[string][]string{"agent-sender": {"acct-sender"}, "agent-ruth": {"acct-ruth"}}}
+	store := &dedupeStore{storedUnder: "acct-ruth"}
+	svc := &notificationService{
+		resources: store, logger: noopLogger{}, accounts: accounts,
+		fence: armedFence(t, config.AccountModeShared),
+	}
+	got, err := svc.Notify(asAgent("agent-sender", "acct-sender"), NotificationInput{
+		Recipient: "agent-ruth", Title: "Your statement is ready", DedupeKey: "statement-7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.created) != 0 || got == nil || got.GetID() != "urn:notification:prior" {
+		t.Fatalf("a retried notification was created %d time(s) (lookups ran in %v), want the earlier delivery returned",
+			len(store.created), store.lookups)
+	}
+}
+
+// accountlessRefusingStore refuses a read by an agent with no active account,
+// as the armed repository does (finding wm-2592fr), and finds nothing for any
+// other caller.
+type accountlessRefusingStore struct {
+	notifyStore
+}
+
+func (s *accountlessRefusingStore) ListByField(ctx context.Context, _, _, _ string) (
+	repositories.PaginatedResponse[*entities.Resource], error) {
+	if id := auth.AgentFromCtx(ctx); id != nil && id.ActiveAccountID == "" {
+		return repositories.PaginatedResponse[*entities.Resource]{}, repositories.ErrNoActiveAccount
+	}
+	return repositories.PaginatedResponse[*entities.Resource]{}, nil
+}
+
+// A recipient whose account does not resolve has no account to look a prior
+// delivery up in. The armed repository refuses a read by an agent with no
+// account, so the lookup runs as the system (the key is the recipient's own),
+// and the write is then judged by the fence, as before.
+func TestNotify_ARecipientWithNoAccountIsStillDeduplicated(t *testing.T) {
+	store := &accountlessRefusingStore{}
+	svc := &notificationService{
+		resources: store, logger: noopLogger{}, accounts: memberships{of: map[string][]string{}},
+		fence: armedFence(t, config.AccountModeSingle),
+	}
+	if _, err := svc.Notify(asAgent("agent-sender", "acct-mara"), NotificationInput{
+		Recipient: "agent-nobody", Title: "Your statement is ready", DedupeKey: "statement-7",
+	}); err != nil {
+		t.Fatalf("a notification for a recipient with no account failed: %v", err)
+	}
+	if len(store.created) != 1 {
+		t.Fatalf("created %d notification(s), want one", len(store.created))
+	}
+}

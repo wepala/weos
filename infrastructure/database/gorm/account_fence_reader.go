@@ -61,21 +61,152 @@ func (r *AccountFenceReader) AccountsWithMembers(ctx context.Context) ([]string,
 
 const ownerlessResource = "(account_id = '' OR account_id IS NULL) AND deleted_at IS NULL"
 
-func (r *AccountFenceReader) CountOwnerless(ctx context.Context) (int, error) {
-	var n int64
-	err := r.db.WithContext(ctx).Model(&models.Resource{}).Where(ownerlessResource).Count(&n).Error
-	return int(n), err
+// The records the account fence counts as having no account (finding
+// wm-zmp5op) are exactly the ones a sole-account adoption gives one:
+//
+//   - a live canonical record that names no account, and
+//   - a live record that names one while a row of it in a projection table —
+//     the table of a stored resource type, the set the adoption fills — names
+//     none. The read fence filters those rows, so arming over one would hide
+//     the record from its person.
+//
+// A table that is no type's projection (the search index, the instance's own
+// settings, the identity tables) is never adopted, so it is never counted: one
+// old row there would hold the fence unarmed forever while the adoption
+// reported nothing left.
+
+// projectionTables returns the projection tables of the stored resource
+// types, in name order: the tables the read fence filters and an adoption
+// fills, leaving out the canonical one. It reads them from the store, as
+// ResourceRepository.ownerProjectionTables does without a projection manager,
+// so a read-only planner sees the same set. Each id there is a resource's,
+// which is text on every dialect.
+func (r *AccountFenceReader) projectionTables(ctx context.Context) ([]string, error) {
+	db := r.db.WithContext(ctx)
+	var slugs []string
+	if err := db.Table("resource_types").Where("deleted_at IS NULL").
+		Distinct("slug").Order("slug").Pluck("slug", &slugs).Error; err != nil {
+		return nil, fmt.Errorf("list the resource types: %w", err)
+	}
+	seen := map[string]bool{}
+	var tables []string
+	for _, slug := range slugs {
+		table := slugToTableName(slug)
+		if seen[table] || isCanonicalTable(table) {
+			continue
+		}
+		seen[table] = true
+		if !db.Migrator().HasTable(table) || !columnExists(ctx, r.db, nil, table, "account_id") {
+			continue
+		}
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	return tables, nil
 }
 
+// ownerlessRows selects, from one projection table, the rows with no account
+// whose live record names one, joined to that record.
+func (r *AccountFenceReader) ownerlessRows(ctx context.Context, table string) *gorm.DB {
+	db := r.db.WithContext(ctx)
+	q := db.Statement.Quote(table)
+	return db.Table(table).
+		Joins("JOIN resources ON resources.id = " + q + ".id").
+		Where("(" + q + ".account_id = '' OR " + q + ".account_id IS NULL)").
+		Where("resources.account_id <> '' AND resources.account_id IS NOT NULL AND resources.deleted_at IS NULL")
+}
+
+// HasOwnerless reports whether any record counts as having no account, by
+// one existence probe per table rather than a count: the fence's start asks
+// it on every boot, and needs only the answer.
+func (r *AccountFenceReader) HasOwnerless(ctx context.Context) (bool, error) {
+	var ids []string
+	if err := r.db.WithContext(ctx).Model(&models.Resource{}).Where(ownerlessResource).
+		Limit(1).Pluck("id", &ids).Error; err != nil {
+		return false, fmt.Errorf("probe for the records with no account: %w", err)
+	}
+	if len(ids) > 0 {
+		return true, nil
+	}
+	tables, err := r.projectionTables(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, table := range tables {
+		var hit []string
+		if err := r.ownerlessRows(ctx, table).Limit(1).Pluck("resources.id", &hit).Error; err != nil {
+			return false, fmt.Errorf("probe for the rows with no account in %s: %w", table, err)
+		}
+		if len(hit) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CountOwnerless counts the resources with no account, each once: the
+// canonical records that name none, and the owned records with a projection
+// row that names none. It is the length of FindOwnerless with no limit.
+func (r *AccountFenceReader) CountOwnerless(ctx context.Context) (int, error) {
+	var n int64
+	if err := r.db.WithContext(ctx).Model(&models.Resource{}).Where(ownerlessResource).Count(&n).Error; err != nil {
+		return 0, err
+	}
+	gaps, err := r.findRowGaps(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return int(n) + len(gaps), nil
+}
+
+// findRowGaps lists the owned records with a projection row that names no
+// account, each once, with the record's owner in RecordAccountID.
+func (r *AccountFenceReader) findRowGaps(ctx context.Context) ([]repositories.OwnerlessResource, error) {
+	tables, err := r.projectionTables(ctx)
+	if err != nil {
+		return nil, err
+	}
+	listed := map[string]bool{}
+	var out []repositories.OwnerlessResource
+	for _, table := range tables {
+		var found []repositories.OwnerlessResource
+		if err := r.ownerlessRows(ctx, table).Select(ownerColumns).Scan(&found).Error; err != nil {
+			return nil, fmt.Errorf("find the rows with no account in %s: %w", table, err)
+		}
+		for _, f := range found {
+			if !listed[f.ID] {
+				listed[f.ID] = true
+				out = append(out, f)
+			}
+		}
+	}
+	return out, nil
+}
+
+// FindOwnerless lists the resources CountOwnerless counts, in type and then id
+// order: the canonical records that name no account, and the owned records
+// with a projection row that names none, which carry their record's owner in
+// RecordAccountID. An adoption gives the first an account and fills the
+// second's rows from its record.
 func (r *AccountFenceReader) FindOwnerless(ctx context.Context, limit int) ([]repositories.OwnerlessResource, error) {
 	var rows []repositories.OwnerlessResource
-	q := r.db.WithContext(ctx).Model(&models.Resource{}).
-		Select("id", "type_slug", "created_at").Where(ownerlessResource).Order("type_slug").Order("id")
-	if limit > 0 {
-		q = q.Limit(limit)
-	}
-	if err := q.Scan(&rows).Error; err != nil {
+	if err := r.db.WithContext(ctx).Model(&models.Resource{}).
+		Select("id", "type_slug", "created_at").Where(ownerlessResource).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("find the resources with no account: %w", err)
+	}
+	gaps, err := r.findRowGaps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows = append(rows, gaps...)
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].TypeSlug != rows[j].TypeSlug {
+			return rows[i].TypeSlug < rows[j].TypeSlug
+		}
+		return rows[i].ID < rows[j].ID
+	})
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
 	}
 	return rows, nil
 }

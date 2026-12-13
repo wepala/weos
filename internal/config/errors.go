@@ -24,6 +24,15 @@ var (
 	// ErrInvalidAccountMode is returned when AccountMode has an invalid value.
 	ErrInvalidAccountMode = errors.New("invalid ACCOUNT_MODE, must be one of: off, single, shared")
 
+	// ErrInvalidAccountVisibility is returned when AccountVisibility has an
+	// invalid value.
+	ErrInvalidAccountVisibility = errors.New("invalid ACCOUNT_VISIBILITY, must be one of: member, account")
+
+	// ErrInstanceAdminAccountRequired is returned when ACCOUNT_MODE=shared
+	// runs with sign-in on and INSTANCE_ADMIN_ACCOUNT unset (wm-fhaf6h).
+	ErrInstanceAdminAccountRequired = errors.New("ACCOUNT_MODE=shared with sign-in needs INSTANCE_ADMIN_ACCOUNT: " +
+		"set it to the id of the account whose owners and admins run the instance")
+
 	// ErrInvalidLogLevel is returned when LogLevel has an invalid value.
 	ErrInvalidLogLevel = errors.New("invalid log level, must be one of: debug, info, warn, error")
 )

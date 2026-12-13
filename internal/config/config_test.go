@@ -564,3 +564,60 @@ func TestValidate_RefusesAnAccountModeNobodyDefined(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalidAccountMode", err)
 	}
 }
+
+func TestLoadFromEnvironment_AccountVisibility(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"", AccountVisibilityMember},
+		{"member", AccountVisibilityMember},
+		{" Account ", AccountVisibilityAccount},
+	} {
+		t.Setenv("ACCOUNT_VISIBILITY", tc.env)
+		cfg := Default()
+		cfg.LoadFromEnvironment()
+		if err := cfg.ValidateAccountMode(); err != nil {
+			t.Fatalf("ACCOUNT_VISIBILITY=%q: %v", tc.env, err)
+		}
+		if got := cfg.EffectiveAccountVisibility(); got != tc.want {
+			t.Errorf("ACCOUNT_VISIBILITY=%q: visibility = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestValidateAccountMode_RefusesAnAccountVisibilityNobodyDefined(t *testing.T) {
+	cfg := Default()
+	cfg.AccountVisibility = "household"
+	if err := cfg.ValidateAccountMode(); !errors.Is(err, ErrInvalidAccountVisibility) {
+		t.Fatalf("err = %v, want ErrInvalidAccountVisibility", err)
+	}
+}
+
+// wm-fhaf6h. Only shared mode with a sign-in needs INSTANCE_ADMIN_ACCOUNT.
+func TestValidateSharedInstanceAdmin(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, admin string
+		signIn            bool
+		refused           bool
+	}{
+		{"shared, sign-in, unset", AccountModeShared, "", true, true},
+		{"shared, sign-in, spaces", AccountModeShared, "  ", true, true},
+		{"shared, sign-in, set", AccountModeShared, "ops-account", true, false},
+		{"shared, no sign-in, unset", AccountModeShared, "", false, false},
+		{"single, sign-in, unset", AccountModeSingle, "", true, false},
+		{"off, sign-in, unset", AccountModeOff, "", true, false},
+		{"empty mode, sign-in, unset", "", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.AccountMode = tc.mode
+			cfg.InstanceAdminAccountID = tc.admin
+			cfg.PasswordAuthEnabled = tc.signIn
+			err := cfg.ValidateSharedInstanceAdmin()
+			if tc.refused && !errors.Is(err, ErrInstanceAdminAccountRequired) {
+				t.Fatalf("err = %v, want ErrInstanceAdminAccountRequired", err)
+			}
+			if !tc.refused && err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}

@@ -52,8 +52,14 @@ func (r *adoptionReader) FindOwnerless(_ context.Context, limit int) ([]reposito
 	defer r.repo.mu.Unlock()
 	var out []repositories.OwnerlessResource
 	for id, row := range r.repo.rows {
-		if row.accountID == "" {
+		switch {
+		case row.accountID == "":
 			out = append(out, repositories.OwnerlessResource{ID: id, TypeSlug: row.typeSlug, CreatedAt: row.createdAt})
+		case !row.typeRowMissing && row.typeRowOwner == "":
+			// An owned record whose projection row missed its owner, as the
+			// gorm reader lists it (finding wm-zmp5op).
+			out = append(out, repositories.OwnerlessResource{ID: id, TypeSlug: row.typeSlug,
+				CreatedAt: row.createdAt, RecordAccountID: row.accountID})
 		}
 	}
 	for _, id := range r.ghosts {
@@ -427,5 +433,41 @@ func TestAdoptSoleAccount_ACanceledRunsFinalCountIsBounded(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the final count of a canceled adoption never returned")
+	}
+}
+
+// Finding wm-zmp5op: the fence counts an owned record whose projection row
+// names no account, whichever account owns it, and the adoption listed only
+// the rows of the account it adopts into and of the instance. A row of
+// another account then held the fence unarmed on every boot while the run
+// reported it as skipped. The run fills it from its own record, so the
+// fence arms; it changes no record's owner and stores no event.
+func TestAdoptSoleAccount_FillsAProjectionRowOfAnotherAccountSoTheFenceArms(t *testing.T) {
+	const other, gap = "urn:account:other", "urn:task:2"
+	h := adoptionHarness(t, nil, []string{"urn:account:owner", other}, adoptionIDs...)
+	h.repo.mu.Lock()
+	h.repo.rows[gap].accountID = other
+	h.repo.rows[gap].typeRowOwner = ""
+	h.repo.mu.Unlock()
+	stored := h.events(t, gap)
+
+	report, err := h.svc.AdoptSoleAccount(context.Background(), AdoptSoleAccountCommand{AccountID: "urn:account:owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Assigned != 2 || report.Filled != 1 || report.Skipped != 0 || report.Left != 0 {
+		t.Fatalf("report = %+v, want the 2 ownerless records assigned, the other account's row filled, none left", report)
+	}
+	if got := h.repo.recordOwner(gap); got != other {
+		t.Fatalf("the other account's record is owned by %q after the run, want %q", got, other)
+	}
+	if got := h.repo.typeRowOwner(gap); got != other {
+		t.Fatalf("the other account's projection row is owned by %q after the run, want %q", got, other)
+	}
+	if after := h.events(t, gap); after != stored {
+		t.Fatalf("the fill appended %d event(s) to a record that already had its owner", after-stored)
+	}
+	if !h.svc.fence.Armed() {
+		t.Fatal("the fence is not armed after a run that left nothing")
 	}
 }

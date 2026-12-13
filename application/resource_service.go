@@ -9,6 +9,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/identity"
 	"github.com/wepala/weos/v3/pkg/jsonld"
 
@@ -279,26 +280,44 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("cannot create resource of abstract type %q: use a concrete subtype instead", cmd.TypeSlug)
 	}
 
-	behavior := s.behaviorFor(ctx, rt)
-
-	data, err := behavior.BeforeCreate(ctx, cmd.Data, rt)
-	if err != nil {
-		return nil, fmt.Errorf("behavior BeforeCreate rejected: %w", err)
-	}
-
-	if err := validateAgainstSchema(rt.Schema(), data); err != nil {
-		return nil, fmt.Errorf("schema validation failed: %w", err)
-	}
-
 	var createdBy, accountID string
 	if ident := auth.AgentFromCtx(ctx); ident != nil {
 		createdBy = ident.AgentID
 		accountID = ident.ActiveAccountID
 	}
 	// A write that names no account is stamped or refused by the instance's
-	// ACCOUNT_MODE, and an instance-scoped record is the instance's own.
+	// ACCOUNT_MODE, and an instance-scoped record is the instance's own. It is
+	// decided BEFORE the type's behaviors run: a write the fence refuses is
+	// refused as a write with no account, never as whatever a behavior's own
+	// rule happened to say first, and no behavior acts on it.
 	if accountID, err = s.fence.WriteAccount(ctx, cmd.TypeSlug, accountID); err != nil {
 		return nil, err
+	}
+	// A record a person creates under the instance's account is a change to
+	// the instance's records, so it takes the rule an update or a delete of
+	// one does: only the instance's owner or admin (Copilot review
+	// 6318165484). A preset's fixtures (WithInstanceWrite) and the system are
+	// the instance writing for itself, and are not asked.
+	if accountID == InstanceAccountID && !isInstanceWrite(ctx) && s.fence.Mode() != config.AccountModeOff {
+		if ident := auth.AgentFromCtx(ctx); ident != nil {
+			if err := s.checkInstanceRecordAccess(ctx, ident, "create"); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// The type's behaviors act in the account the record is stored under.
+	// The caller's own context is left as it is.
+	hookCtx := s.behaviorContext(ctx, accountID)
+	behavior := s.behaviorFor(hookCtx, rt)
+
+	data, err := behavior.BeforeCreate(hookCtx, cmd.Data, rt)
+	if err != nil {
+		return nil, fmt.Errorf("behavior BeforeCreate rejected: %w", err)
+	}
+
+	if err := validateAgainstSchema(rt.Schema(), data); err != nil {
+		return nil, fmt.Errorf("schema validation failed: %w", err)
 	}
 	// A write made FOR the instance (WithInstanceWrite: a preset's fixtures)
 	// is the instance's, not the person's who happened to install the preset.
@@ -345,7 +364,7 @@ func (s *resourceService) Create(
 		return nil, fmt.Errorf("failed to record resource published event: %w", err)
 	}
 
-	if err := behavior.BeforeCreateCommit(ctx, entity); err != nil {
+	if err := behavior.BeforeCreateCommit(hookCtx, entity); err != nil {
 		return nil, fmt.Errorf("behavior BeforeCreateCommit rejected: %w", err)
 	}
 
@@ -358,7 +377,7 @@ func (s *resourceService) Create(
 	}
 
 	// Inside a WriteBatch chunk this runs once the chunk has committed.
-	s.afterCommit(ctx, func(ctx context.Context) {
+	s.afterCommit(hookCtx, func(ctx context.Context) {
 		if err := behavior.AfterCreate(ctx, entity); err != nil {
 			s.logger.Error(ctx, "behavior AfterCreate failed", "id", entity.GetID(), "error", err)
 		}
@@ -367,8 +386,31 @@ func (s *resourceService) Create(
 	return entity, nil
 }
 
+// behaviorContext is ctx for the behaviors of a create stored under
+// accountID. It differs from ctx in one case only: the fence is armed and
+// ACCOUNT_MODE=single stored the create of a signed-in caller who acts in no
+// account under the instance's one account. The hooks then act as that caller
+// in that account, on a copy of the identity: under the accountless identity
+// every read a hook makes is refused with ErrNoActiveAccount, so a hook that
+// keeps an invariant (one default pantry) silently fails to (Copilot review
+// 6318969683). Unarmed, and with ACCOUNT_MODE=off, nothing changes; a record
+// of the instance's own is not an account a person acts in.
+func (s *resourceService) behaviorContext(ctx context.Context, accountID string) context.Context {
+	ident := auth.AgentFromCtx(ctx)
+	if ident == nil || ident.ActiveAccountID != "" || accountID == "" ||
+		accountID == InstanceAccountID || !s.fence.Armed() {
+		return ctx
+	}
+	clone := *ident
+	clone.AccountIDs = append(append([]string(nil), ident.AccountIDs...), accountID)
+	clone.ActiveAccountID = accountID
+	return auth.ContextWithAgent(ctx, &clone)
+}
+
+// buildVisibilityScope is the read scope of a listing: ScopeFromContext, which
+// the repository applies inside the account fence once it is armed.
 func (s *resourceService) buildVisibilityScope(ctx context.Context) *repositories.VisibilityScope {
-	return visibilityScopeFromContext(ctx)
+	return ScopeFromContext(ctx)
 }
 
 // visibilityScopeFromContext is the read scope of the caller on ctx: nil for a
@@ -409,7 +451,9 @@ func (s *resourceService) FilterAccessibleResourceIDs(
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	scope := s.buildVisibilityScope(ctx)
+	// The graph filter keeps the per-agent rule of the identity alone; its
+	// account fence is story wm-lj4hjr.4's (one graph store per account).
+	scope := visibilityScopeFromContext(ctx)
 	if scope == nil {
 		out := make([]string, len(ids))
 		copy(out, ids)
@@ -471,6 +515,70 @@ func (s *resourceService) checkInstanceAccess(
 	if identity == nil {
 		return nil // system context (CLI/MCP) — allow
 	}
+	if entity.AccountID() == InstanceAccountID && s.fence.Mode() != config.AccountModeOff {
+		return s.checkInstanceRecordAccess(ctx, identity, action)
+	}
+	if !s.fence.Armed() {
+		return s.checkMemberAccess(ctx, identity, entity, action)
+	}
+	// The read fence. The repository already answers a record outside the
+	// caller's account as not found; this is the same rule for a record handed
+	// in some other way.
+	if entity.AccountID() != identity.ActiveAccountID {
+		return fmt.Errorf("resource %q: %w", entity.GetID(), repositories.ErrNotFound)
+	}
+	if action == "read" && s.fence.SharedInAccount(entity.TypeSlug()) {
+		return nil
+	}
+	err := s.checkMemberAccess(ctx, identity, entity, action)
+	if action == "read" && errors.Is(err, entities.ErrAccessDenied) {
+		// A record the caller may not read is not confirmed to exist.
+		return fmt.Errorf("resource %q: %w", entity.GetID(), repositories.ErrNotFound)
+	}
+	return err
+}
+
+// checkInstanceRecordAccess decides access to a record the instance owns
+// (InstanceAccountID): every caller reads it; only the instance's owner or
+// admin changes it (system context, which never reaches here, always may).
+//
+// The instance's owner or admin is an owner or admin of the instance's admin
+// account (INSTANCE_ADMIN_ACCOUNT), acting in it. An instance that names no
+// admin account has only the account a person acts in to go by, so an owner or
+// admin of that account changes it — on a single-account instance exactly its
+// owner. A plain member never does. Before finding wm-f00lq0 the record's empty
+// creator let anyone with write permission on the type change it.
+func (s *resourceService) checkInstanceRecordAccess(
+	ctx context.Context, identity *auth.Identity, action string,
+) error {
+	if action == "read" {
+		return nil
+	}
+	account := s.fence.InstanceAdminAccount()
+	if account == "" {
+		account = identity.ActiveAccountID
+	} else if identity.ActiveAccountID != account {
+		return entities.ErrAccessDenied
+	}
+	if account == "" || s.accountRepo == nil {
+		return entities.ErrAccessDenied
+	}
+	role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
+	if err != nil {
+		return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
+	}
+	if role != "owner" && role != "admin" {
+		return entities.ErrAccessDenied
+	}
+	return nil
+}
+
+// checkMemberAccess is the per-member rule: an owner or admin of the record's
+// account, its creator, a holder of a grant, or anyone for a record with no
+// creator.
+func (s *resourceService) checkMemberAccess(
+	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
+) error {
 	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
 	// A notification is its recipient's alone and is never reached this way:
 	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
@@ -489,8 +597,12 @@ func (s *resourceService) checkInstanceAccess(
 	if has, _ := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action); has {
 		return nil
 	}
-	// Backward compatibility: pre-migration resources with no owner
-	if entity.CreatedBy() == "" {
+	// Backward compatibility: pre-migration resources with no owner. Once
+	// the fence is armed a creatorless record is its account's, not every
+	// caller's, and a read of a type that is not shared in the account keeps
+	// the per-member rule — as a listing of it does (Copilot review
+	// 6318165484). Who changes such a record is unchanged.
+	if entity.CreatedBy() == "" && (action != "read" || !s.fence.Armed()) {
 		return nil
 	}
 	return entities.ErrAccessDenied

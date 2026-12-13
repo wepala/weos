@@ -37,7 +37,9 @@ import (
 //     account, acting in it, gets through (apimw.RequireInstanceAdmin).
 //   - Sign-in on, unset: everything gets through, as before, and one warning
 //     says that any signed-in account can change the resource types. mini-me
-//     and Little Apollo run this way until they name an account.
+//     and Little Apollo run this way until they name an account. Not with
+//     ACCOUNT_MODE=shared: buildServer refuses to start there before this
+//     runs (config.ValidateSharedInstanceAdmin, wm-fhaf6h).
 //   - No sign-in (local development): everything gets through, as before.
 //     SoftAuth answers every caller as the seeded dev user, so a check here
 //     would guard nothing; a named account is ignored, and the boot says so.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/domain/entities"
+	"github.com/wepala/weos/v3/domain/repositories"
 
 	"github.com/labstack/echo/v4"
 )
@@ -61,8 +62,14 @@ func (h *ResourcePermissionHandler) Grant(c echo.Context) error {
 	}
 
 	if err := h.permService.Grant(c.Request().Context(), cmd); err != nil {
-		if errors.Is(err, entities.ErrAccessDenied) {
-			return respondForbidden(c)
+		if handled, rerr := respondPermissionLookup(c, err); handled {
+			return rerr
+		}
+		if errors.Is(err, entities.ErrGranteeOutsideAccount) {
+			// The caller's to fix, so not a 500 (wm-mki1xt).
+			return respondErrorCode(c, http.StatusUnprocessableEntity,
+				"This person is not a member of the record's account, so a grant would give them nothing. "+
+					"Add them to the account first.", "grantee_not_in_account")
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -80,8 +87,8 @@ func (h *ResourcePermissionHandler) Revoke(c echo.Context) error {
 	}
 
 	if err := h.permService.Revoke(c.Request().Context(), cmd); err != nil {
-		if errors.Is(err, entities.ErrAccessDenied) {
-			return respondForbidden(c)
+		if handled, rerr := respondPermissionLookup(c, err); handled {
+			return rerr
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -94,8 +101,8 @@ func (h *ResourcePermissionHandler) List(c echo.Context) error {
 
 	perms, err := h.permService.ListForResource(c.Request().Context(), resourceID)
 	if err != nil {
-		if errors.Is(err, entities.ErrAccessDenied) {
-			return respondForbidden(c)
+		if handled, rerr := respondPermissionLookup(c, err); handled {
+			return rerr
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
@@ -112,4 +119,21 @@ func (h *ResourcePermissionHandler) List(c echo.Context) error {
 	}
 
 	return respond(c, http.StatusOK, items)
+}
+
+// respondPermissionLookup answers the refusals every permission route shares:
+// a caller who may not manage the record's permissions (403), a record the
+// read fence hides or that does not exist (404), and a caller that acts in no
+// account once the fence is armed (409 account_required). It reports false
+// for any other error, which the route answers itself.
+func respondPermissionLookup(c echo.Context, err error) (bool, error) {
+	switch {
+	case errors.Is(err, entities.ErrAccessDenied):
+		return true, respondForbidden(c)
+	case errors.Is(err, repositories.ErrNotFound):
+		return true, respondError(c, http.StatusNotFound, "resource not found")
+	case errors.Is(err, repositories.ErrNoActiveAccount):
+		return true, respondNoActiveAccount(c)
+	}
+	return false, nil
 }

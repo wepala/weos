@@ -581,7 +581,7 @@ func (s *AccountAdoptionService) adoptOne(
 	} else if behind {
 		return readModelBehind, assignNote{reason: reason}, false, nil
 	}
-	if granted, err = s.grantRead(ctx, r.ID, plan.AgentID, to); err != nil {
+	if granted, err = s.grantRead(ctx, r.ID, plan.AgentID, from, to); err != nil {
 		return 0, assignNote{}, false, err
 	}
 	if err := entity.AdoptAccount(from, to); err != nil {
@@ -611,12 +611,21 @@ func (s *AccountAdoptionService) adoptOne(
 	return outcome, note, granted, err
 }
 
-// grantRead gives agent a read grant on the resource id, through the
-// permission service as the agent itself, an owner or admin of account. An
+// grantRead gives agent a read grant on the resource id, which the run moves
+// from the account from into account, through the permission service. An
 // agent that already holds read keeps its grant as it is, and one that holds
 // a grant without read keeps its actions and gains read. It reports whether
 // it wrote a grant.
-func (s *AccountAdoptionService) grantRead(ctx context.Context, id, agent, account string) (bool, error) {
+//
+// The core service takes the adoption's own grant, which reads the record as
+// the run does and checks the run's preconditions: the public Grant, as the
+// agent in account, cannot see a record still in from once the account fence
+// is armed (Copilot review 6317066829). Another service implementation gets
+// the public calls, as before.
+func (s *AccountAdoptionService) grantRead(ctx context.Context, id, agent, from, account string) (bool, error) {
+	if g, ok := s.permissions.(adoptionGranter); ok {
+		return g.grantReadForAdoption(ctx, id, agent, from, account)
+	}
 	actx := auth.ContextWithAgent(ctx, &auth.Identity{
 		AgentID: agent, AccountIDs: []string{account}, ActiveAccountID: account,
 	})
@@ -681,7 +690,7 @@ func (s *AccountAdoptionService) moveRows(
 	}
 	// A move whose run stopped before its grant would otherwise never get
 	// one: the resource is no longer in the source account.
-	granted, err := s.grantRead(ctx, r.ID, plan.AgentID, to)
+	granted, err := s.grantRead(ctx, r.ID, plan.AgentID, from, to)
 	if err != nil {
 		return 0, assignNote{}, false, err
 	}

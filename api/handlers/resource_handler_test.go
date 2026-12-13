@@ -509,3 +509,46 @@ func TestResourceHandler_Create_AWriteWithNoAccountAnswers409(t *testing.T) {
 		t.Errorf("the message is not one a person can act on: %q", body.Error)
 	}
 }
+
+// A change to a record of another account answers as a change to a record
+// that does not exist (story wm-lj4hjr.2): the account fence says not found,
+// and the handler must not turn that into a server fault.
+func TestResourceHandler_Update_ARecordOutsideTheFenceAnswers404(t *testing.T) {
+	svc := &stubResourceSvc{updateErr: fmt.Errorf("resource %q: %w", "urn:note:other", repositories.ErrNotFound)}
+	h := newHandler(t, svc)
+
+	c, rec := newPutRequest(t, `{"name":"x"}`)
+	if err := h.Update(c); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Finding wm-2592fr: once the fence is armed, a read by a person acting in no
+// account is refused with ErrNoActiveAccount. That is the caller's to fix, so
+// it answers 409 account_required, never a 500 or an empty page.
+func TestResourceHandler_AReadWithNoActiveAccountAnswers409(t *testing.T) {
+	refusal := fmt.Errorf("read tasks: %w", repositories.ErrNoActiveAccount)
+	svc := &stubResourceSvc{flatErr: refusal, byIDErr: refusal}
+	h := newHandler(t, svc)
+
+	c, rec := newGetRequest(t, "application/json")
+	if err := h.Get(c); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("code = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if body.Code != "account_required" || !strings.Contains(body.Error, "account") {
+		t.Errorf("body = %+v, want code account_required and a sentence about the account", body)
+	}
+}
