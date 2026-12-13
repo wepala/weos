@@ -169,10 +169,11 @@ type AccountFenceState interface {
 // fence does: until an instance's old history is adopted, reads follow the
 // per-member rule they always did, and an MCP call is answered the way the
 // web app's reads are. A nil fence, or ACCOUNT_MODE=off, refuses nothing.
-// Armed, with single, a caller with no identity is the stdio server on an
-// instance that holds no account yet — every account there is nobody's — and
-// it runs as before; a person who belongs to no account is refused. With
-// shared, every caller that resolves no account is refused.
+// Armed, with single, a stdio caller with no identity is the stdio server on
+// an instance that holds no account yet — every account there is nobody's —
+// and it runs as before; a person who belongs to no account is refused, and
+// so is an HTTP call with nobody signed in. With shared, every caller that
+// resolves no account is refused.
 func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 	return func(next gomcp.MethodHandler) gomcp.MethodHandler {
 		return func(ctx context.Context, method string, req gomcp.Request) (gomcp.Result, error) {
@@ -185,11 +186,14 @@ func AccountGuard(fence AccountFenceState) gomcp.Middleware {
 			if identity := auth.AgentFromCtx(ctx); identity != nil {
 				return refusal(noAccountForPerson(identity)), nil
 			}
-			if fence.Mode() == config.AccountModeSingle {
-				return next(ctx, method, req)
-			}
+			// Nobody signed in over HTTP is refused in either mode: the
+			// single-mode pass below is the stdio server's, and an HTTP call
+			// passed with no identity would run as the system.
 			if overHTTP(req) {
 				return refusal(MsgNoSignInForConnection), nil
+			}
+			if fence.Mode() == config.AccountModeSingle {
+				return next(ctx, method, req)
 			}
 			return refusal(MsgNoAccountForConnection), nil
 		}

@@ -395,6 +395,12 @@ func TestAccountGuard_TheAdviceFitsTheCaller(t *testing.T) {
 			guardedOverHTTP(t, shared, personIn("mara", "acct-mara", "acct-studio")), MsgChooseAccountForPerson},
 		{"in-app, a person in one account working in none",
 			guarded(t, shared, personIn("mara", "acct-mara")), MsgChooseAccountForPerson},
+		// The single-mode pass for a caller with no identity is the stdio
+		// server's on an instance with no account yet. An HTTP call with
+		// nobody signed in is not that server: passed, it would run as the
+		// system and read every account the armed fence holds.
+		{"single, HTTP, nobody signed in",
+			guardedOverHTTP(t, config.AccountModeSingle, context.Background()), MsgNoSignInForConnection},
 		{"single, HTTP, a person in two accounts",
 			guardedOverHTTP(t, config.AccountModeSingle, personIn("mara", "acct-mara", "acct-studio")),
 			MsgChooseAccountForPerson},
