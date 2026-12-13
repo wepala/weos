@@ -39,6 +39,13 @@ type PresetResourceType struct {
 	Context     json.RawMessage
 	Schema      json.RawMessage
 	Fixtures    []json.RawMessage // optional seed data created on install
+	// AccountScope says who owns the type's records. Empty, the default, is an
+	// account: every record names the account it was written for.
+	// AccountScopeInstance declares the type instance-scoped: its records are
+	// the instance's own configuration and belong to no person, so outside
+	// ACCOUNT_MODE=off they are stored under InstanceAccountID whoever writes
+	// them, and a write of one with no account is never refused.
+	AccountScope string
 }
 
 // PresetSidebarConfig holds default sidebar settings applied when a preset is installed.
@@ -358,6 +365,22 @@ func (r *PresetRegistry) List() []PresetDefinition {
 		return result[i].Name < result[j].Name
 	})
 	return result
+}
+
+// InstanceScopedTypes returns the slugs of the resource types the registered
+// presets declare instance-scoped (PresetResourceType.AccountScope).
+func (r *PresetRegistry) InstanceScopedTypes() map[string]bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	scoped := make(map[string]bool)
+	for _, def := range r.presets {
+		for _, t := range def.Types {
+			if t.AccountScope == AccountScopeInstance {
+				scoped[t.Slug] = true
+			}
+		}
+	}
+	return scoped
 }
 
 // ConsolidationEligible returns the union of resource type slugs the

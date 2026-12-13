@@ -76,6 +76,17 @@ func respondErrorCode(c echo.Context, status int, msg, code string) error {
 	return c.JSON(status, ErrorEnvelope{Error: msg, Code: code, Messages: msgs})
 }
 
+// respondNoAccount answers a write the account fence refused because it
+// names no account (entities.ErrNoAccount): the caller's session has no active
+// account on an instance that may hold more than one. That is the caller's to
+// fix, so it is a 409 with a stable code and a sentence a person can act on.
+// The fence's own wording — which rail wrote, and of what type — stays in the
+// log line the fence wrote.
+func respondNoAccount(c echo.Context) error {
+	return respondErrorCode(c, http.StatusConflict,
+		"Choose or create an account before you save this.", "account_required")
+}
+
 // respondForbidden is a shorthand for 403 Forbidden responses.
 func respondForbidden(c echo.Context) error {
 	return respondError(c, http.StatusForbidden, "access denied")

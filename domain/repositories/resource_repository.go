@@ -99,6 +99,23 @@ type OwnerlessResourceFinder interface {
 	FindOwnerlessByCreator(ctx context.Context, createdBy string) ([]OwnerlessResource, error)
 }
 
+// ProjectionGapFinder is implemented by a ResourceRepository that can list,
+// across every creator, the resources an account owns whose projection rows
+// did not take the owner. It backs the sole-account adoption's retry: an
+// assignment whose event and record landed while a projection row did not is
+// no longer ownerless by its record, so a selection by record alone never
+// finds it again. Like OwnerlessResourceFinder it is an interface of its own;
+// a caller type-asserts for it.
+type ProjectionGapFinder interface {
+	// FindOwnedWithOwnerlessRows returns every live resource, of every type,
+	// whose canonical record names accountID while one of its projection rows
+	// (its own type's or an ancestor's) exists with no owner, with the
+	// record's owner in RecordAccountID, ordered by type and then by
+	// identifier. A row that does not exist, or that another account owns, is
+	// not listed: a fill writes neither.
+	FindOwnedWithOwnerlessRows(ctx context.Context, accountID string) ([]OwnerlessResource, error)
+}
+
 // ProjectionOwnerReader is implemented by a ResourceRepository that can read
 // the owner of a resource's projection rows. The canonical record and the
 // projection rows are written one after the other, not in one transaction, so

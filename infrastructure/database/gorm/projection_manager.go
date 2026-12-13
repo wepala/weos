@@ -20,12 +20,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"strings"
 	"sync"
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
+	"github.com/wepala/weos/v3/internal/config"
 	"github.com/wepala/weos/v3/pkg/jsonld"
 	"github.com/wepala/weos/v3/pkg/utils"
 
@@ -89,6 +91,13 @@ type projectionManager struct {
 	// clears a slug's entries. Optional — nil means link refs are only set by
 	// RegisterLink and will be wiped on schema re-parse.
 	linkSource repositories.LinkSource
+	// accountMode is the instance's ACCOUNT_MODE. Empty and "off" build no
+	// account index; see ensureAccountIndex.
+	accountMode string
+	// indexBuilds counts the account index builds still running in the
+	// background (PostgreSQL only); indexBuildMu lets one run at a time.
+	indexBuilds  sync.WaitGroup
+	indexBuildMu sync.Mutex
 }
 
 type ProjectionManagerResult struct {
@@ -101,12 +110,14 @@ func ProvideProjectionManager(params struct {
 	DB         *gorm.DB
 	Logger     entities.Logger
 	LinkSource repositories.LinkSource `optional:"true"`
+	Config     config.Config           `optional:"true"`
 }) ProjectionManagerResult {
 	return ProjectionManagerResult{
 		ProjectionManager: &projectionManager{
-			db:         params.DB,
-			logger:     params.Logger,
-			linkSource: params.LinkSource,
+			db:          params.DB,
+			logger:      params.Logger,
+			linkSource:  params.LinkSource,
+			accountMode: params.Config.EffectiveAccountMode(),
 		},
 	}
 }
@@ -135,6 +146,10 @@ func (pm *projectionManager) EnsureTable(
 
 	if err := pm.addMissingColumns(ctx, tableName, columns); err != nil {
 		return fmt.Errorf("failed to add columns to %q: %w", tableName, err)
+	}
+
+	if err := pm.ensureAccountIndex(ctx, tableName); err != nil {
+		return fmt.Errorf("failed to index account_id on %q: %w", tableName, err)
 	}
 
 	colSet := make(map[string]bool, len(columns)+len(standardColumnNames))
@@ -867,6 +882,19 @@ func (pm *projectionManager) addMissingColumns(ctx context.Context, tableName st
 			"table", tableName, "column", col.Name)
 	}
 	return nil
+}
+
+// accountIndexName names the account_id index of a projection table. Postgres
+// truncates an identifier at 63 bytes, and two long table names truncated to
+// the same prefix would collide, so a long name is cut and given a checksum.
+func accountIndexName(tableName string) string {
+	const prefix, suffix, limit = "idx_", "_account_id", 63
+	if len(prefix)+len(tableName)+len(suffix) <= limit {
+		return prefix + tableName + suffix
+	}
+	sum := fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(tableName)))
+	keep := limit - len(prefix) - len(suffix) - len(sum) - 1
+	return prefix + tableName[:keep] + "_" + sum + suffix
 }
 
 // slugToTableName converts a resource type slug to a SQL table name.

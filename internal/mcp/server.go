@@ -234,10 +234,29 @@ func newServerWithGates(
 	return server, gates, nil
 }
 
+// RunOption adjusts a stdio session.
+type RunOption func(*runOptions)
+
+type runOptions struct {
+	account string
+}
+
+// WithAccount names the account every record the stdio session writes belongs
+// to. The transport has no signed-in person, so without it a write names no
+// account and is judged by the instance's ACCOUNT_MODE.
+func WithAccount(accountID string) RunOption {
+	return func(o *runOptions) { o.account = accountID }
+}
+
 // Run starts the MCP server on stdio, registering only the tool groups listed in enabledServices.
 // If enabledServices is nil or empty, all tool groups are registered.
-func Run(enabledServices []string) error {
+func Run(enabledServices []string, opts ...RunOption) error {
 	cfg := loadConfig()
+	var options runOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	var accountFence *application.AccountFence
 
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
@@ -257,6 +276,7 @@ func Run(enabledServices []string) error {
 		fx.Populate(&episodicRecall),
 		fx.Populate(&featureAdmin),
 		fx.Populate(&featureClient),
+		fx.Populate(&accountFence),
 	)
 
 	startCtx, startCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
@@ -323,6 +343,18 @@ func Run(enabledServices []string) error {
 	// Mark the session so per-account knowledge-graph mode serves the local graph
 	// (the stdio exception) instead of failing closed on an unresolved account.
 	ctx = application.WithLocalTransport(ctx)
+	// The session's account is resolved once, here, so every tool — core's
+	// and a downstream binary's — writes for it. The session keeps no
+	// identity: its reads stay the system's.
+	sessionAccount, err := accountFence.SessionAccount(ctx, options.account)
+	if err != nil {
+		return fmt.Errorf("the MCP session's account: %w", err)
+	}
+	if sessionAccount != "" {
+		ctx = application.WithWriteRail(application.SystemForAccount(ctx, sessionAccount, ""), "the stdio MCP server")
+	} else {
+		ctx = application.WithWriteRail(ctx, "the stdio MCP server")
+	}
 
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !isCleanShutdown(ctx, err) {
 		return err

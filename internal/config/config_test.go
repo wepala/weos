@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -531,5 +532,35 @@ func TestLoadFromEnvironment_OxigraphAccountStoreMaxOpen(t *testing.T) {
 					c.env, cfg.Oxigraph.AccountStoreMaxOpenIgnored, c.ignored)
 			}
 		})
+	}
+}
+
+func TestLoadFromEnvironment_AccountMode(t *testing.T) {
+	cases := []struct {
+		env, want string
+	}{
+		{"", AccountModeOff},
+		{"single", AccountModeSingle},
+		{" Shared ", AccountModeShared},
+		{"off", AccountModeOff},
+	}
+	for _, tc := range cases {
+		t.Setenv("ACCOUNT_MODE", tc.env)
+		cfg := Default()
+		cfg.LoadFromEnvironment()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("ACCOUNT_MODE=%q: %v", tc.env, err)
+		}
+		if got := cfg.EffectiveAccountMode(); got != tc.want {
+			t.Errorf("ACCOUNT_MODE=%q: mode = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestValidate_RefusesAnAccountModeNobodyDefined(t *testing.T) {
+	cfg := Default()
+	cfg.AccountMode = "everyone"
+	if err := cfg.Validate(); !errors.Is(err, ErrInvalidAccountMode) {
+		t.Fatalf("err = %v, want ErrInvalidAccountMode", err)
 	}
 }

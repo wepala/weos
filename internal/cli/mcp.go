@@ -42,7 +42,13 @@ Examples:
   weos mcp                                   # every group except the opt-in ones (default)
   weos mcp --services website,page           # only website and page tools
   weos mcp --services website --services page # same, repeated flag syntax
-  MCP_SERVICES=organization weos mcp         # env var override`,
+  MCP_SERVICES=organization weos mcp         # env var override
+  weos mcp --account <account id>            # every record this session writes belongs to that account
+
+The account. This transport has no signed-in person, so a record it writes
+names no account unless one is given. With ACCOUNT_MODE=single the session
+writes for the instance's one account. With ACCOUNT_MODE=shared a write is
+refused unless --account (or MCP_ACCOUNT) names the account.`,
 		strings.Join(mcpserver.ValidServiceNames(), ", ")),
 	// This command is a long-running stdio server, not an interactive CLI. On a
 	// runtime error, printing the full usage/help text would be noise on the
@@ -53,9 +59,11 @@ Examples:
 
 func init() {
 	mcpCmd.Flags().StringSlice("services", nil, "comma-separated list of tool groups to enable (default: all)")
+	mcpCmd.Flags().String("account", "", "the account every record this session writes belongs to (required to write when ACCOUNT_MODE=shared; refused when ACCOUNT_MODE=off)")
 	mcpViper.SetEnvPrefix("MCP")
 	mcpViper.AutomaticEnv()
 	_ = mcpViper.BindPFlag("services", mcpCmd.Flags().Lookup("services"))
+	_ = mcpViper.BindPFlag("account", mcpCmd.Flags().Lookup("account"))
 	rootCmd.AddCommand(mcpCmd)
 }
 
@@ -66,5 +74,5 @@ func runMCP(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	return mcpserver.Run(services)
+	return mcpserver.Run(services, mcpserver.WithAccount(strings.TrimSpace(mcpViper.GetString("account"))))
 }

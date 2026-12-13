@@ -79,6 +79,9 @@ func (h *ResourceHandler) Create(c echo.Context) error {
 		if errors.Is(err, application.ErrValidation) {
 			return respondError(c, http.StatusBadRequest, err.Error())
 		}
+		if errors.Is(err, entities.ErrNoAccount) {
+			return respondNoAccount(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return respondWithResource(c, http.StatusCreated, entity)

@@ -247,18 +247,27 @@ type OwnerBackfillParams struct {
 	EventStore domain.EventStore
 	Dispatcher *domain.EventDispatcher
 	Logger     entities.Logger
+	// FenceReader and Fence back the sole-account adoption (AdoptSoleAccount).
+	FenceReader repositories.AccountFenceReader `optional:"true"`
+	Fence       *AccountFence                   `optional:"true"`
 }
 
 // OwnerBackfillService gives ownerless resources their owning account.
 type OwnerBackfillService struct {
-	repo       repositories.ResourceRepository
-	finder     repositories.OwnerlessResourceFinder
-	projOwners repositories.ProjectionOwnerReader
-	projFiller repositories.ProjectionOwnerFiller
-	accounts   authrepos.AccountRepository
-	eventStore domain.EventStore
-	dispatcher *domain.EventDispatcher
-	logger     entities.Logger
+	fenceReader repositories.AccountFenceReader
+	fence       *AccountFence
+	repo        repositories.ResourceRepository
+	finder      repositories.OwnerlessResourceFinder
+	projOwners  repositories.ProjectionOwnerReader
+	projFiller  repositories.ProjectionOwnerFiller
+	gapFinder   repositories.ProjectionGapFinder
+	accounts    authrepos.AccountRepository
+	eventStore  domain.EventStore
+	dispatcher  *domain.EventDispatcher
+	logger      entities.Logger
+	// adoptionProgressEvery is how many assignments a sole-account adoption
+	// makes between two progress lines; zero means adoptionProgressInterval.
+	adoptionProgressEvery int
 }
 
 // ProvideOwnerBackfillService wires the service from the container.
@@ -266,15 +275,20 @@ func ProvideOwnerBackfillService(p OwnerBackfillParams) *OwnerBackfillService {
 	finder, _ := p.Repo.(repositories.OwnerlessResourceFinder)
 	projOwners, _ := p.Repo.(repositories.ProjectionOwnerReader)
 	projFiller, _ := p.Repo.(repositories.ProjectionOwnerFiller)
+	gapFinder, _ := p.Repo.(repositories.ProjectionGapFinder)
 	return &OwnerBackfillService{
 		repo:       p.Repo,
 		finder:     finder,
 		projOwners: projOwners,
 		projFiller: projFiller,
+		gapFinder:  gapFinder,
 		accounts:   p.Accounts,
 		eventStore: p.EventStore,
 		dispatcher: p.Dispatcher,
 		logger:     p.Logger,
+
+		fenceReader: p.FenceReader,
+		fence:       p.Fence,
 	}
 }
 
@@ -291,6 +305,16 @@ func NewOwnerBackfillPlanner(
 	finder repositories.OwnerlessResourceFinder, accounts authrepos.AccountRepository,
 ) *OwnerBackfillService {
 	return &OwnerBackfillService{finder: finder, accounts: accounts}
+}
+
+// NewSoleAccountPlanner returns a service that can preview a sole-account
+// adoption and never write one, over a read-only connection, for the same
+// reason as NewOwnerBackfillPlanner. gaps, which may be nil, lets the preview
+// count the records whose projection rows a run would fill.
+func NewSoleAccountPlanner(
+	reader repositories.AccountFenceReader, gaps repositories.ProjectionGapFinder,
+) *OwnerBackfillService {
+	return &OwnerBackfillService{fenceReader: reader, gapFinder: gaps}
 }
 
 // AssignOwner gives every resource with no owning account that cmd.CreatedBy
@@ -627,12 +651,19 @@ var errProjectionRowDidNotTakeOwner = errors.New("the resource's record has the 
 func (s *OwnerBackfillService) assignOne(
 	ctx context.Context, r AssignOwnerResource, accountID, createdBy string,
 ) (assignOutcome, assignNote, error) {
-	id := r.ID
+	return s.assignWhere(ctx, r.ID, accountID, func(e *entities.Resource) bool { return e.CreatedBy() == createdBy })
+}
+
+// assignWhere is assignOne for any selection: selected says whether the
+// resource, read again, is still one the run means to assign.
+func (s *OwnerBackfillService) assignWhere(
+	ctx context.Context, id, accountID string, selected func(*entities.Resource) bool,
+) (assignOutcome, assignNote, error) {
 	entity, err := s.repo.FindByID(ctx, id)
 	if err != nil {
 		return 0, assignNote{}, err
 	}
-	if entity.AccountID() != "" || entity.CreatedBy() != createdBy {
+	if entity.AccountID() != "" || !selected(entity) {
 		return gainedOwner, assignNote{}, nil
 	}
 	recordSeq := entity.GetSequenceNo()
@@ -684,11 +715,20 @@ func (s *OwnerBackfillService) assignOne(
 func (s *OwnerBackfillService) fillProjectionRows(
 	ctx context.Context, r AssignOwnerResource, accountID, createdBy string,
 ) (assignOutcome, assignNote, error) {
+	return s.fillWhere(ctx, AssignOwnerResource{ID: r.ID, TypeSlug: r.TypeSlug}, accountID,
+		func(e *entities.Resource) bool { return e.CreatedBy() == createdBy })
+}
+
+// fillWhere is fillProjectionRows for a record selected selects, whoever
+// created it: the sole-account adoption's retry selects by account alone.
+func (s *OwnerBackfillService) fillWhere(
+	ctx context.Context, r AssignOwnerResource, accountID string, selects func(*entities.Resource) bool,
+) (assignOutcome, assignNote, error) {
 	entity, err := s.repo.FindByID(ctx, r.ID)
 	if err != nil {
 		return 0, assignNote{}, err
 	}
-	if entity.AccountID() != accountID || entity.CreatedBy() != createdBy {
+	if entity.AccountID() != accountID || !selects(entity) {
 		return gainedOwner, assignNote{}, nil
 	}
 	if reason, behind, err := s.readModelBehind(ctx, r.ID, entity.GetSequenceNo()); err != nil {

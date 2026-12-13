@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -60,6 +61,9 @@ func (h *OrganizationHandler) Create(c echo.Context) error {
 		application.CreateResourceCommand{TypeSlug: "organization", Data: data},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrNoAccount) {
+			return respondNoAccount(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return respond(c, http.StatusCreated, toOrganizationResponse(entity))

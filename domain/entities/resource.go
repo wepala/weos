@@ -28,6 +28,13 @@ import (
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 )
 
+// InstanceAccountID is the owner of a record that belongs to the instance and
+// to no person: instance configuration, and the reference data a preset seeds.
+// It is not a KSUID, so it can never collide with a real account id. Such a
+// record is the reference data of every account: a reader in any account may
+// resolve a reference to it.
+const InstanceAccountID = "instance"
+
 // Resource represents a JSON-LD resource instance of a ResourceType.
 // Ontology source: rdfs:Resource
 type Resource struct {

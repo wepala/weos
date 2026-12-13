@@ -423,3 +423,46 @@ func TestOwnerProjectionTables_LeaveOutTheCanonicalTable(t *testing.T) {
 		t.Errorf("the fill rewrote the canonical record (updated_at %v, was %v)", after.UpdatedAt, before.UpdatedAt)
 	}
 }
+
+// Copilot 4898122390: the sole-account adoption's retry selects, across every
+// creator, the records an account owns whose projection rows have no owner.
+// A row that does not exist is not listed (a fill does not write it), and
+// neither is a record owned by another account or with no owner at all. The
+// read-only connection a preview opens finds the same rows.
+func TestFindOwnedWithOwnerlessRows_ListsTheAccountsRecordsWhoseRowsHaveNoOwner(t *testing.T) {
+	t.Parallel()
+	f := seedOwnerFixture(t)
+	for _, rt := range []models.ResourceType{
+		{ID: "rt-instrument", Name: "Instrument", Slug: "instrument",
+			Context: `{"@vocab":"https://schema.org/","weos:abstract":true}`},
+		{ID: "rt-loan", Name: "Loan", Slug: "loan",
+			Context: `{"@vocab":"https://schema.org/","rdfs:subClassOf":"instrument"}`},
+	} {
+		if err := f.repo.db.Create(&rt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// f.othersAncestor was created by another agent: the selection is by
+	// account alone. f.ancestorRowMissing has no row to fill.
+	want := []string{f.ancestorRowOwnerless + "@acct-1/", f.othersAncestor + "@acct-1/", f.ownTypeRowOwnerless + "@acct-1/"}
+	finders := []struct {
+		name   string
+		finder repositories.ProjectionGapFinder
+	}{
+		{"with a projection manager", f.repo},
+		{"without one", ProvideOwnerlessResourceFinder(f.repo.db).(repositories.ProjectionGapFinder)},
+	}
+	for _, tc := range finders {
+		got, err := tc.finder.FindOwnedWithOwnerlessRows(t.Context(), "acct-1")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(ids(got), want) {
+			t.Errorf("%s: listed %v, want %v", tc.name, ids(got), want)
+		}
+		none, err := tc.finder.FindOwnedWithOwnerlessRows(t.Context(), "acct-nobody")
+		if err != nil || len(none) != 0 {
+			t.Errorf("%s: an account with no records listed %v (err %v)", tc.name, ids(none), err)
+		}
+	}
+}

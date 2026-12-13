@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,6 +103,13 @@ type ErasureResult struct {
 	MembersLost int
 	Resources   int
 	Events      int
+	// UnscopedTables lists the projection tables the erasure could not delete
+	// from, because they carry neither an account_id nor an id column. An
+	// erasure that lists one is incomplete: rows of the account may still be
+	// in those tables, and repositories.UnaddressedTableRemedy says what an
+	// operator does next. A table with an id column is never listed: the
+	// erasure deletes from it by resource id.
+	UnscopedTables []string
 }
 
 // AccountErasureService removes an account and everything of its from the
@@ -398,6 +407,11 @@ func (s *AccountErasureService) Erase(ctx context.Context, cmd EraseAccountComma
 		}
 		report.Events += again.Events
 		report.Resources += again.Resources
+		for _, table := range again.SkippedTables {
+			if !slices.Contains(report.SkippedTables, table) {
+				report.SkippedTables = append(report.SkippedTables, table)
+			}
+		}
 	}
 
 	s.revokeGroupings(ctx, cmd.AccountID, report.Groupings)
@@ -405,11 +419,17 @@ func (s *AccountErasureService) Erase(ctx context.Context, cmd EraseAccountComma
 	s.logger.Info(ctx, "account erasure: finished",
 		"account_id", cmd.AccountID, "members", report.Members,
 		"resources", report.Resources, "events", report.Events, "deleted_agents", len(report.DeletedAgents))
+	if len(report.SkippedTables) > 0 {
+		s.logger.Error(ctx, "account erasure: INCOMPLETE — tables with neither an account_id nor an id column "+
+			"were not deleted from; "+repositories.UnaddressedTableRemedy,
+			"account_id", cmd.AccountID, "tables", strings.Join(report.SkippedTables, ","))
+	}
 	return &ErasureResult{
-		AccountID:   cmd.AccountID,
-		MembersLost: report.Members,
-		Resources:   report.Resources,
-		Events:      report.Events,
+		AccountID:      cmd.AccountID,
+		MembersLost:    report.Members,
+		Resources:      report.Resources,
+		Events:         report.Events,
+		UnscopedTables: report.SkippedTables,
 	}, nil
 }
 

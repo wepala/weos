@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -201,6 +202,13 @@ type accountFacts struct {
 	// another account that names a deleted person by agent id or by email.
 	invites      []string
 	resourceURNs []string
+	// historyResources is every resource the account's own resource events
+	// name (Resource.* events whose payload names the account) that is not
+	// in resourceURNs: one whose canonical row is gone, or still names the
+	// account it was adopted from. Its events are deleted with the account's,
+	// so its rows in a table that cannot name an account are deleted by id
+	// with resourceURNs'. A resource whose history moved it out is left out.
+	historyResources []string
 	// aggregates is every aggregate whose events go: the account, its
 	// resources, the aggregates that named it in a payload, and the auth
 	// aggregates of the deleted agents. Events are deleted by this set and
@@ -262,6 +270,25 @@ func (p *AccountPurger) gather(tx *gorm.DB, accountID string) (*accountFacts, er
 			continue
 		}
 		aggregates[id] = true
+	}
+	// The resources among them. Only a Resource.* event counts: an auth
+	// aggregate that names the account — a surviving member's — is no
+	// resource, and its row in a table shared by name must never be deleted
+	// by id.
+	var namedResources []string
+	if err := tx.Table("events").Where(payloadAccountClause(tx), accountID).
+		Where("event_type LIKE ?", "Resource.%").
+		Distinct().Pluck("aggregate_id", &namedResources).Error; err != nil {
+		return nil, fmt.Errorf("account erasure: enumerate resource events naming %q: %w", accountID, err)
+	}
+	own := make(map[string]bool, len(facts.resourceURNs))
+	for _, urn := range facts.resourceURNs {
+		own[urn] = true
+	}
+	for _, id := range namedResources {
+		if !movedOut[id] && !own[id] {
+			facts.historyResources = append(facts.historyResources, id)
+		}
 	}
 
 	// Every session scoped to the account goes, a surviving member's included
@@ -407,28 +434,64 @@ func purgeResourceIndexes(tx *gorm.DB, facts *accountFacts, _ *repositories.Purg
 // installed type is visited rather than only the types the account used, so
 // a row a projector wrote under a type the account never named directly is
 // still found.
-func (p *AccountPurger) purgeProjections(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeReport) error {
+//
+// A row is the account's when its account_id says so, or when its id is the
+// id of one of the account's resources. The second rule is what erases from a
+// table that cannot name an account: one with no account_id column (a system
+// table a type's projection shares by name, or an old table never
+// reconciled), and one whose account_id was added later and holds no value in
+// the rows written before it. It runs only on such a table. The ids are the
+// account's resources by their canonical row and by their events
+// (accountFacts.historyResources), since the events go in this purge too.
+func (p *AccountPurger) purgeProjections(tx *gorm.DB, facts *accountFacts, report *repositories.PurgeReport) error {
 	var slugs []string
 	if err := tx.Unscoped().Model(&models.ResourceType{}).Pluck("slug", &slugs).Error; err != nil {
 		return fmt.Errorf("account erasure: list resource types: %w", err)
 	}
 	ctx := tx.Statement.Context
+	byIDs := append(append([]string{}, facts.resourceURNs...), facts.historyResources...)
+	done := map[string]bool{}
 	for _, slug := range slugs {
 		table := p.projMgr.TableName(slug)
-		if !tx.Migrator().HasTable(table) {
+		if done[table] || !tx.Migrator().HasTable(table) {
 			continue
 		}
-		if !columnExists(ctx, tx, p.logger, table, "account_id") {
-			// Not an account-scoped table (a system table a type's projection
-			// shares by name, or one never reconciled), so there is nothing to
-			// delete by account. Record the skip so the purge's coverage can be
-			// audited after the fact.
-			p.logger.Info(ctx, "account erasure: skipping projection table with no account_id column",
+		done[table] = true
+		hasAccount := columnExists(ctx, tx, p.logger, table, "account_id")
+		hasID := columnExists(ctx, tx, p.logger, table, "id")
+		if !hasAccount && !hasID {
+			// Neither rule can find a row here. The table is not silently
+			// passed over: the report names it, and the caller reports the
+			// erasure as incomplete.
+			p.logger.Error(ctx, "account erasure: a projection table has neither an account_id nor an id column, "+
+				"so the account's rows in it could not be found; "+repositories.UnaddressedTableRemedy,
 				"table", table, "slug", slug)
+			if !slices.Contains(report.SkippedTables, table) {
+				report.SkippedTables = append(report.SkippedTables, table)
+			}
 			continue
 		}
-		if err := tx.Table(table).Where("account_id = ?", facts.accountID).Delete(map[string]any{}).Error; err != nil {
-			return fmt.Errorf("account erasure: delete from %s: %w", table, err)
+		byID := hasID
+		if hasAccount {
+			if err := tx.Table(table).Where("account_id = ?", facts.accountID).Delete(map[string]any{}).Error; err != nil {
+				return fmt.Errorf("account erasure: delete from %s: %w", table, err)
+			}
+			if hasID {
+				var unfilled []string
+				if err := tx.Table(table).Select("id").Where("account_id IS NULL OR account_id = ''").
+					Limit(1).Scan(&unfilled).Error; err != nil {
+					return fmt.Errorf("account erasure: look for rows with no account in %s: %w", table, err)
+				}
+				byID = len(unfilled) > 0
+			}
+		}
+		if !byID {
+			continue
+		}
+		if err := forEachChunk(byIDs, func(chunk []string) error {
+			return tx.Table(table).Where("id IN ?", chunk).Delete(map[string]any{}).Error
+		}); err != nil {
+			return fmt.Errorf("account erasure: delete from %s by resource: %w", table, err)
 		}
 	}
 	return nil
