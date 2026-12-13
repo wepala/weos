@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
@@ -64,9 +65,10 @@ func ProvideResourcePermissionService(params struct {
 // refused too.
 //
 // Off mode, and a fence not yet armed, keep the behavior from before: reads
-// there still follow the rules that consult grants across accounts. It also
-// keeps adopt-account working, which grants its agent read on a record still
-// in the member-less source account just before it moves the record.
+// there still follow the rules that consult grants across accounts. An
+// account adoption, which grants its agent read on a record still in the
+// member-less source account, does not come through here: it takes
+// grantReadForAdoption.
 func (s *resourcePermissionService) granteeInAccount(
 	ctx context.Context, resource *entities.Resource, grantee string,
 ) error {
@@ -177,4 +179,69 @@ func (s *resourcePermissionService) ListForResource(
 		return nil, err
 	}
 	return s.permRepo.FindByResource(ctx, resourceID)
+}
+
+// adoptionGranter is the grant an account adoption gives its agent on each
+// resource it moves (AccountAdoptionService.grantRead). It is unexported, and
+// only an adoption calls it, so the public Grant keeps every check it has.
+type adoptionGranter interface {
+	grantReadForAdoption(ctx context.Context, id, agent, from, to string) (bool, error)
+}
+
+var _ adoptionGranter = (*resourcePermissionService)(nil)
+
+// grantReadForAdoption gives agent read on the resource id, which an account
+// adoption is moving from the member-less account from into to, and reports
+// whether it wrote a grant. A grant agent already holds with read is left as
+// it is; one without read keeps its actions and gains read.
+//
+// The public Grant cannot do this once the account fence is armed (Copilot
+// review 6317066829): it reads the record as the agent, in to, and the fence
+// answers not found for a record still in from; and its membership check
+// refuses a grantee outside the record's account, which from (no members) always
+// is. So this reads the record with ctx as the run gives it (the system's),
+// and checks what the run's own preconditions say instead: the record is in
+// from or in to, and agent is an owner or an admin of to — the account the
+// record is moving into, where the grant takes effect.
+func (s *resourcePermissionService) grantReadForAdoption(
+	ctx context.Context, id, agent, from, to string,
+) (bool, error) {
+	resource, err := s.resourceRepo.FindByID(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("resource not found: %w", err)
+	}
+	if account := resource.AccountID(); account != from && account != to {
+		return false, fmt.Errorf("%w: resource %s is in account %s, not in %s or %s",
+			entities.ErrAccessDenied, id, account, from, to)
+	}
+	role, err := s.accountRepo.FindMemberRole(ctx, to, agent)
+	if err != nil {
+		return false, fmt.Errorf("read the membership of %s in account %s: %w", agent, to, err)
+	}
+	if role != "owner" && role != "admin" {
+		return false, fmt.Errorf("%w: %s is not an owner or an admin of account %s",
+			entities.ErrAccessDenied, agent, to)
+	}
+	held, err := s.permRepo.FindByResource(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("read the grants on the resource: %w", err)
+	}
+	actions := []string{"read"}
+	for _, p := range held {
+		if p.AgentID != agent {
+			continue
+		}
+		if slices.Contains(p.Actions, "read") {
+			return false, nil
+		}
+		actions = append(slices.Clone(p.Actions), "read")
+	}
+	if err := s.permRepo.Grant(ctx, &entities.ResourcePermission{
+		ResourceID: id, AgentID: agent, Actions: actions, GrantedBy: agent,
+	}); err != nil {
+		return false, fmt.Errorf("grant %s read on the resource: %w", agent, err)
+	}
+	s.logger.Info(ctx, "permission granted by an account adoption",
+		"resource", id, "agent", agent, "actions", actions, "from", from, "to", to)
+	return true, nil
 }

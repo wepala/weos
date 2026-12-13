@@ -62,6 +62,7 @@ type assignOwnerEnv struct {
 	types      application.ResourceTypeService
 	search     application.LexicalSearch
 	workers    *application.Manager
+	fence      *application.AccountFence
 
 	// The backfill's own dependencies, so a test can build the service over
 	// a wrapped event store.
@@ -89,7 +90,15 @@ func newAssignOwnerEnvWithWorkers(t *testing.T) *assignOwnerEnv {
 
 func newAssignOwnerEnvWith(t *testing.T, runWorkers bool) *assignOwnerEnv {
 	t.Helper()
+	return newAssignOwnerEnvMode(t, runWorkers, "")
+}
+
+// newAssignOwnerEnvMode boots the env under the ACCOUNT_MODE given ("" is
+// the default, off).
+func newAssignOwnerEnvMode(t *testing.T, runWorkers bool, accountMode string) *assignOwnerEnv {
+	t.Helper()
 	env := &assignOwnerEnv{cfg: config.Default()}
+	env.cfg.AccountMode = accountMode
 	if runWorkers {
 		env.cfg.Worker.RunInProcess = true
 		env.cfg.Oxigraph = config.OxigraphConfig{}
@@ -116,7 +125,7 @@ func newAssignOwnerEnvWith(t *testing.T, runWorkers bool) *assignOwnerEnv {
 		fx.Populate(&authService, &env.types, &env.resources, &env.backfill, &env.adoption, &env.erasure),
 		fx.Populate(&env.db, &env.projMgr, &env.eventStore),
 		fx.Populate(&env.resourceRepo, &env.accountRepo, &env.dispatcher, &env.logger),
-		fx.Populate(&env.search, &env.workers),
+		fx.Populate(&env.search, &env.workers, &env.fence),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
 	defer cancel()
