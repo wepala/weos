@@ -107,6 +107,15 @@ func TestListWithFilters_AMemberWorkingInAnotherAccountIsToldSo(t *testing.T) {
 	if !errors.Is(err, entities.ErrAccountNotWorkedIn) {
 		t.Fatalf("want ErrAccountNotWorkedIn, got %v", err)
 	}
+	// No signed-in route changes the account a person works in (bead
+	// wm-5dkrq3), so the refusal must not tell her to work in the other one
+	// (finding wm-qhlyz3). It says what she can do: leave the account out.
+	if strings.Contains(err.Error(), "work in acct-mara to read") {
+		t.Errorf("the refusal tells her to do what the app cannot do: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "leave the account out") {
+		t.Errorf("the refusal does not say what she can do: %q", err.Error())
+	}
 }
 
 func TestListWithFilters_AStdioSessionNamingAnotherAccountIsRefused(t *testing.T) {

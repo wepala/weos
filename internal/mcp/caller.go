@@ -71,9 +71,11 @@ const msgCallEnded = "The request that carried this call ended before the call r
 // msgSignInAgain refuses a tool call that arrived with nobody signed in on a
 // session a signed-in person opened. Answering it as nobody would run it with
 // no account — as the system, with ACCOUNT_MODE=off — and answering it as the
-// opener would let any request that holds the session id act as her.
+// opener would let any request that holds the session id act as her. The
+// next call is bound to its own request, so the advice is to call again, not
+// to connect again (finding wm-qhlyz3).
 const msgSignInAgain = "This call carries no signed-in person, but its session was opened by one, " +
-	"so the twin will not answer it as nobody. Sign in again, then connect again."
+	"so the twin will not answer it as nobody. Sign in again, then call again."
 
 // withRequestCaller records the identity on r for the duration of next.
 func withRequestCaller(next http.Handler) http.Handler {
@@ -123,7 +125,9 @@ func requestCaller(next gomcp.MethodHandler) gomcp.MethodHandler {
 
 // MsgNoAccountForConnection refuses a tool call on a stdio connection that
 // names no account — the server started with no --account on an instance that
-// fences by account — rather than answering for every account it holds.
+// fences by account — rather than answering for every account it holds. A
+// stdio server's account is fixed when it starts, so here, and only here, the
+// advice is to connect again.
 const MsgNoAccountForConnection = "This connection names no account, so the twin cannot tell " +
 	"which account to answer for. Connect again naming one: start the server with " +
 	"--account <account id> (or MCP_ACCOUNT), or connect as a person signed in to an account."
@@ -131,22 +135,28 @@ const MsgNoAccountForConnection = "This connection names no account, so the twin
 // MsgNoSignInForConnection refuses a tool call that arrived over HTTP with
 // nobody signed in, on an instance that fences by account. Over HTTP the
 // account is the signed-in person's, so the advice is to sign in, not the
-// stdio server's flags.
+// stdio server's flags. Each call is bound to the request that carries it, so
+// the next call after signing in is answered; nothing has to reconnect.
 const MsgNoSignInForConnection = "This connection carries no signed-in person, so the twin cannot " +
-	"tell which account to answer for. Sign in to your account, then connect again."
+	"tell which account to answer for. Sign in to your account, then call again."
 
 // MsgChooseAccountForPerson refuses a tool call of a signed-in person who
 // belongs to one or more accounts and works in none of them, on an instance
-// that fences by account. She is already a member, so the advice is to choose
-// the account to work in.
+// that fences by account. She is already a member. No control in the app
+// changes the account a session works in (bead wm-5dkrq3), but a new sign-in
+// starts her in one of her accounts, so that is the advice (finding
+// wm-qhlyz3).
 const MsgChooseAccountForPerson = "You are not working in any of your accounts, so the twin cannot " +
-	"tell which account to answer for. Choose the account to work in in the app, then connect again."
+	"tell which account to answer for. Sign out and sign in again: a new sign-in starts you in one " +
+	"of your accounts. Then call again."
 
 // MsgNoAccountForPerson refuses a tool call of a signed-in person who belongs
-// to no account on an instance that fences by account.
+// to no account on an instance that fences by account. A session names the
+// account it works in when it is made, so once she is added a new sign-in is
+// what starts her in it.
 const MsgNoAccountForPerson = "You belong to no account on this instance, so the twin cannot " +
 	"tell which account to answer for. Ask the owner of an account to add you to it, then " +
-	"connect again."
+	"sign out and sign in again."
 
 // AccountFenceState is what the account guard reads of the instance's
 // account fence, on every call: the ACCOUNT_MODE, and whether the instance's
@@ -162,8 +172,8 @@ type AccountFenceState interface {
 // answers such a caller with the instance's own records alone, or — for a
 // caller with no identity — with every account's, so a tool that reads with
 // no scope of its own would answer for the whole instance. The refusal names
-// the missing account, so an assistant tells the person to connect again
-// rather than reporting an outage.
+// the missing account, so an assistant tells the person what to do rather
+// than reporting an outage.
 //
 // The guard acts only while fence.Armed(), read on every call, as the read
 // fence does: until an instance's old history is adopted, reads follow the

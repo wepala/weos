@@ -423,6 +423,33 @@ func TestAccountGuard_TheAdviceFitsTheCaller(t *testing.T) {
 	}
 }
 
+// A refusal gives advice a person can follow today (finding wm-qhlyz3). No
+// control in the app changes the account a person works in (bead wm-5dkrq3),
+// so no refusal says to choose one there. A call over HTTP is bound to its
+// own request, so a change is picked up on the next call and no refusal of
+// one says to connect again. A stdio server's account is fixed when it starts,
+// so its refusal still does.
+func TestRefusals_GiveAdviceAPersonCanFollowToday(t *testing.T) {
+	for name, msg := range map[string]string{
+		"msgSignInAgain": msgSignInAgain, "MsgNoSignInForConnection": MsgNoSignInForConnection,
+		"MsgNoAccountForPerson": MsgNoAccountForPerson, "MsgChooseAccountForPerson": MsgChooseAccountForPerson,
+	} {
+		if strings.Contains(strings.ToLower(msg), "connect again") {
+			t.Errorf("%s tells a caller bound per request to connect again: %q", name, msg)
+		}
+		if strings.Contains(strings.ToLower(msg), "in the app") {
+			t.Errorf("%s sends the person to a control the app does not have: %q", name, msg)
+		}
+	}
+	if !strings.Contains(MsgNoAccountForConnection, "Connect again") {
+		t.Errorf("the stdio refusal no longer says to connect again: %q", MsgNoAccountForConnection)
+	}
+	if !strings.Contains(strings.ToLower(MsgChooseAccountForPerson), "sign in again") {
+		t.Errorf("the refusal of a member working in no account does not say to sign in again: %q",
+			MsgChooseAccountForPerson)
+	}
+}
+
 func TestAccountGuard_AnUnarmedInstanceRefusesNothing(t *testing.T) {
 	for _, mode := range []string{config.AccountModeShared, config.AccountModeSingle} {
 		f := &fence{mode: mode}

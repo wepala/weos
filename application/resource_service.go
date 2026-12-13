@@ -780,8 +780,11 @@ func (s *resourceService) refuseNamedAccount(ctx context.Context, working, named
 		refusal.Reason = fmt.Sprintf("you are not a member of account %s, so its records are not yours to read", named)
 		return refusal
 	}
-	refusal.Reason = fmt.Sprintf("you are working in account %s, not %s; work in %s to read its records",
-		working, named, named)
+	// No signed-in route changes the account a person works in (bead
+	// wm-5dkrq3), so the refusal does not tell her to work in the named one;
+	// it says what she can do (finding wm-qhlyz3).
+	refusal.Reason = fmt.Sprintf("you are working in account %s, not %s; a listing reads only the account "+
+		"you are working in, so leave the account out to read %s's records", working, named, working)
 	return refusal
 }
 
