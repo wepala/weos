@@ -246,14 +246,21 @@ func (s *openErrSanitizingStore) IsEmpty(ctx context.Context) (bool, error) {
 
 // resolveAccountID returns the account id storeFor should route to. Single-tenant
 // mode ignores the account (empty id -> the one store). Per-account mode reads
-// the caller's active account, applying the local-transport exception and the
-// remote fail-closed rule.
+// the caller's active account, else the account work with no actor was named
+// for, applying the local-transport exception and the remote fail-closed rule.
 func (s *knowledgeGraphService) resolveAccountID(ctx context.Context) (string, error) {
 	if !s.stores.PerAccount() {
 		return "", nil
 	}
 	if id := auth.AgentFromCtx(ctx); id != nil && id.ActiveAccountID != "" {
 		return id.ActiveAccountID, nil
+	}
+	// Work named for an account with no actor (SystemForAccount: the stdio
+	// server started with --account, a job run for one account) reads that
+	// account's store, so a stdio session answers from the account it was
+	// opened for rather than the reserved local graph (story wm-lj4hjr.4).
+	if account := writeAccountFrom(ctx); account != "" && auth.AgentFromCtx(ctx) == nil {
+		return account, nil
 	}
 	if isLocalTransport(ctx) {
 		return LocalAccountID, nil
