@@ -216,3 +216,26 @@ func TestManagePermissions_AnInstanceRecordFollowsTheInstanceAdminAccount(t *tes
 		}
 	}
 }
+
+// A membership that cannot be read refuses every route with that failure —
+// not a 403 that hides it, and never a caller let through.
+func TestManagePermissions_AMembershipReadThatFailsRefusesWithTheFailure(t *testing.T) {
+	failure := errors.New("database is closed")
+	for name, fence := range fenceStates(t) {
+		t.Run(name, func(t *testing.T) {
+			grants := &managedGrants{}
+			jos := ownedResource(t, "urn:note:jo", "note", "jo", "acct-mara")
+			svc := managingService(fence, jos, grants)
+			svc.accountRepo = exactMembers{roles: permissionMembers, err: failure}
+			for route, err := range manageAll(svc, as("mara", "acct-mara"), jos.GetID(), "mara") {
+				if !errors.Is(err, failure) || errors.Is(err, entities.ErrAccessDenied) {
+					t.Errorf("%s: a membership read that failed = %v; want that failure", route, err)
+				}
+			}
+			if len(grants.granted) != 0 || len(grants.revoked) != 0 || grants.listed != 0 {
+				t.Fatalf("a caller reached the grants when the membership could not be read: granted %+v, revoked %v, listed %d",
+					grants.granted, grants.revoked, grants.listed)
+			}
+		})
+	}
+}

@@ -117,7 +117,12 @@ func (s *resourcePermissionService) canManagePermissions(
 		return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
 	}
 	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
-		role, _ := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
+		role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
+		if err != nil {
+			// A membership that cannot be read refuses: it is a fault to
+			// surface (a 500 at the route), never a role to guess.
+			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
+		}
 		if role == "admin" || role == "owner" {
 			return nil
 		}
