@@ -8,6 +8,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authrepos "github.com/akeemphilbert/pericarp/pkg/auth/domain/repositories"
@@ -89,6 +90,21 @@ func (s *resourcePermissionService) granteeInAccount(
 		entities.ErrGranteeOutsideAccount, grantee, account, resource.GetID())
 }
 
+// canManagePermissions decides who grants, revokes and lists the permissions
+// on resource: the system; for a record the instance owns (outside
+// ACCOUNT_MODE=off), the instance's owner or admin, as for a change to it
+// (checkInstanceAdmin); an owner or admin of the RECORD's account, as
+// checkMemberAccess decides it; and the record's creator.
+//
+// The role is read in the record's account, never in the caller's own: every
+// person owns their personal account, so a role read there let anyone who knew
+// a record's id grant themselves read on it (wm-9hth6j). A notification is its
+// recipient's alone, so an owner or admin of its account does not manage it.
+// A record with no account has no account to hold a role in: its creator
+// manages it. One with no creator either is managed by the system only; a
+// grant on it gives nothing, because a record with no account exists only
+// while the fence is unarmed, where every caller already has every action on
+// a record with no creator.
 func (s *resourcePermissionService) canManagePermissions(
 	ctx context.Context, resource *entities.Resource,
 ) error {
@@ -96,13 +112,17 @@ func (s *resourcePermissionService) canManagePermissions(
 	if identity == nil {
 		return nil // system context
 	}
-	// Admin/owner can manage any resource's permissions
-	role, _ := s.accountRepo.FindMemberRole(ctx, identity.ActiveAccountID, identity.AgentID)
-	if role == "admin" || role == "owner" {
-		return nil
+	account := resource.AccountID()
+	if account == InstanceAccountID && s.fence.Mode() != config.AccountModeOff {
+		return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
 	}
-	// Only the creator can grant/revoke permissions
-	if resource.CreatedBy() == identity.AgentID {
+	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
+		role, _ := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
+		if role == "admin" || role == "owner" {
+			return nil
+		}
+	}
+	if resource.CreatedBy() != "" && resource.CreatedBy() == identity.AgentID {
 		return nil
 	}
 	return entities.ErrAccessDenied

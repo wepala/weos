@@ -575,16 +575,27 @@ func (s *resourceService) checkInstanceRecordAccess(
 	if action == "read" {
 		return nil
 	}
-	account := s.fence.InstanceAdminAccount()
+	return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
+}
+
+// checkInstanceAdmin reports whether identity is the instance's owner or admin
+// (checkInstanceRecordAccess): an owner or admin of INSTANCE_ADMIN_ACCOUNT,
+// acting in it, or — on an instance that names none — of the account it acts
+// in. It is the rule for a change to a record the instance owns, and for the
+// permissions on one (resourcePermissionService.canManagePermissions).
+func checkInstanceAdmin(
+	ctx context.Context, fence *AccountFence, accounts authrepos.AccountRepository, identity *auth.Identity,
+) error {
+	account := fence.InstanceAdminAccount()
 	if account == "" {
 		account = identity.ActiveAccountID
 	} else if identity.ActiveAccountID != account {
 		return entities.ErrAccessDenied
 	}
-	if account == "" || s.accountRepo == nil {
+	if account == "" || accounts == nil {
 		return entities.ErrAccessDenied
 	}
-	role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
+	role, err := accounts.FindMemberRole(ctx, account, identity.AgentID)
 	if err != nil {
 		return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
 	}
