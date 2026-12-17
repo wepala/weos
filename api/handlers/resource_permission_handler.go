@@ -16,10 +16,25 @@ import (
 
 type ResourcePermissionHandler struct {
 	permService application.ResourcePermissionService
+	logger      entities.Logger
 }
 
-func NewResourcePermissionHandler(svc application.ResourcePermissionService) *ResourcePermissionHandler {
-	return &ResourcePermissionHandler{permService: svc}
+func NewResourcePermissionHandler(
+	svc application.ResourcePermissionService, logger entities.Logger,
+) *ResourcePermissionHandler {
+	return &ResourcePermissionHandler{permService: svc, logger: logger}
+}
+
+// respondServerFailure answers an error no other case claimed: a 500 with a
+// generic sentence, the cause logged. The cause can name a person, an account
+// and the database's own text (a membership read that failed), none of which
+// belongs in a response.
+func (h *ResourcePermissionHandler) respondServerFailure(c echo.Context, msg string, err error) error {
+	if h.logger != nil {
+		h.logger.Error(c.Request().Context(), "permission route: "+msg,
+			"resource", c.Param("id"), "error", err)
+	}
+	return respondError(c, http.StatusInternalServerError, msg)
 }
 
 type grantRequest struct {
@@ -71,7 +86,7 @@ func (h *ResourcePermissionHandler) Grant(c echo.Context) error {
 				"This person is not a member of the record's account, so a grant would give them nothing. "+
 					"Add them to the account first.", "grantee_not_in_account")
 		}
-		return respondError(c, http.StatusInternalServerError, err.Error())
+		return h.respondServerFailure(c, "could not grant the permission", err)
 	}
 
 	return respond(c, http.StatusCreated, map[string]string{"status": "granted"})
@@ -90,7 +105,7 @@ func (h *ResourcePermissionHandler) Revoke(c echo.Context) error {
 		if handled, rerr := respondPermissionLookup(c, err); handled {
 			return rerr
 		}
-		return respondError(c, http.StatusInternalServerError, err.Error())
+		return h.respondServerFailure(c, "could not revoke the permission", err)
 	}
 
 	return c.NoContent(http.StatusNoContent)
@@ -104,7 +119,7 @@ func (h *ResourcePermissionHandler) List(c echo.Context) error {
 		if handled, rerr := respondPermissionLookup(c, err); handled {
 			return rerr
 		}
-		return respondError(c, http.StatusInternalServerError, err.Error())
+		return h.respondServerFailure(c, "could not list the permissions", err)
 	}
 
 	items := make([]permissionResponse, 0, len(perms))

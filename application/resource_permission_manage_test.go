@@ -54,11 +54,18 @@ func (m *managedGrants) FindByResource(context.Context, string) ([]*entities.Res
 	return nil, nil
 }
 
+// managingMembers adds an admin to each account: ana of acct-mara, ben of
+// acct-dana.
+var managingMembers = map[string]string{
+	"acct-mara|mara": "owner", "acct-mara|jo": "member", "acct-mara|ana": "admin",
+	"acct-dana|dana": "owner", "acct-dana|ben": "admin",
+}
+
 func managingService(fence *AccountFence, record *entities.Resource, grants *managedGrants) *resourcePermissionService {
 	return &resourcePermissionService{
 		permRepo:     grants,
 		resourceRepo: oneRecord{record: record},
-		accountRepo:  exactMembers{roles: permissionMembers},
+		accountRepo:  exactMembers{roles: managingMembers},
 		fence:        fence,
 		logger:       &errorLog{},
 	}
@@ -97,10 +104,12 @@ func TestManagePermissions_AnOwnerOfAnotherAccountIsRefused(t *testing.T) {
 			grants := &managedGrants{}
 			note := ownedResource(t, "urn:note:mara", "note", "mara", "acct-mara")
 			svc := managingService(fence, note, grants)
-			for route, err := range manageAll(svc, as("dana", "acct-dana"), note.GetID(), "dana") {
-				if !errors.Is(err, entities.ErrAccessDenied) {
-					t.Errorf("%s: dana, owner of acct-dana only, on a record of acct-mara = %v; want ErrAccessDenied",
-						route, err)
+			for _, who := range []string{"dana", "ben"} {
+				for route, err := range manageAll(svc, as(who, "acct-dana"), note.GetID(), who) {
+					if !errors.Is(err, entities.ErrAccessDenied) {
+						t.Errorf("%s: %s, owner or admin of acct-dana only, on a record of acct-mara = %v; want ErrAccessDenied",
+							route, who, err)
+					}
 				}
 			}
 			if len(grants.granted) != 0 || len(grants.revoked) != 0 || grants.listed != 0 {
@@ -119,6 +128,7 @@ func TestManagePermissions_TheRecordsOwnerCreatorAndSystemManage(t *testing.T) {
 			jos := ownedResource(t, "urn:note:jo", "note", "jo", "acct-mara")
 			for who, ctx := range map[string]context.Context{
 				"mara, owner of the record's account": as("mara", "acct-mara"),
+				"ana, admin of the record's account":  as("ana", "acct-mara"),
 				"jo, its creator":                     as("jo", "acct-mara"),
 				"the system":                          context.Background(),
 			} {
@@ -198,27 +208,70 @@ func TestManagePermissions_ARecordWithNoAccount(t *testing.T) {
 
 // A record of the instance's own account is managed by the instance's owner
 // or admin, as a change to it is (checkInstanceRecordAccess): an owner or
-// admin of INSTANCE_ADMIN_ACCOUNT, acting in it.
+// admin of INSTANCE_ADMIN_ACCOUNT, acting in it. The fence is on but not
+// armed, so the grantee check lets the grant through and this rule decides.
 func TestManagePermissions_AnInstanceRecordFollowsTheInstanceAdminAccount(t *testing.T) {
 	fence := NewAccountFence(config.AccountModeShared, nil, &errorLog{}, nil)
 	fence.instanceAdmin = "acct-mara"
 	setting := ownedResource(t, "urn:settings:site", "settings", "", InstanceAccountID)
 	svc := managingService(fence, setting, &managedGrants{})
-	if err := svc.Revoke(as("mara", "acct-mara"), RevokePermissionCommand{ResourceID: setting.GetID(), AgentID: "jo"}); err != nil {
-		t.Errorf("mara, owner of the instance's admin account, revoking on an instance record = %v; want it allowed", err)
+	for who, ctx := range map[string]context.Context{
+		"mara, owner of the instance's admin account": as("mara", "acct-mara"),
+		"ana, admin of the instance's admin account":  as("ana", "acct-mara"),
+	} {
+		for route, err := range manageAll(svc, ctx, setting.GetID(), "jo") {
+			if err != nil {
+				t.Errorf("%s: %s on an instance record = %v; want it allowed", route, who, err)
+			}
+		}
 	}
 	for who, ctx := range map[string]context.Context{
 		"dana, owner of another account": as("dana", "acct-dana"),
+		"ben, admin of another account":  as("ben", "acct-dana"),
 		"jo, a member of the admin one":  as("jo", "acct-mara"),
 	} {
-		if err := svc.Revoke(ctx, RevokePermissionCommand{ResourceID: setting.GetID(), AgentID: "jo"}); !errors.Is(err, entities.ErrAccessDenied) {
-			t.Errorf("%s revoking on an instance record = %v; want ErrAccessDenied", who, err)
+		for route, err := range manageAll(svc, ctx, setting.GetID(), "jo") {
+			if !errors.Is(err, entities.ErrAccessDenied) {
+				t.Errorf("%s: %s on an instance record = %v; want ErrAccessDenied", route, who, err)
+			}
 		}
 	}
 }
 
-// A membership that cannot be read refuses every route with that failure —
-// not a 403 that hides it, and never a caller let through.
+// In ACCOUNT_MODE=off a record of the instance's account takes the member
+// rule, as in checkInstanceAccess: the instance's account has no members and
+// the record no creator, so no person manages its permissions — an owner of
+// any account included — and the system does.
+func TestManagePermissions_AnInstanceRecordInModeOff(t *testing.T) {
+	for name, fence := range map[string]*AccountFence{
+		"off":      armedFence(t, config.AccountModeOff),
+		"no fence": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setting := ownedResource(t, "urn:settings:site", "settings", "", InstanceAccountID)
+			svc := managingService(fence, setting, &managedGrants{})
+			for who, ctx := range map[string]context.Context{
+				"mara, owner of acct-mara": as("mara", "acct-mara"),
+				"ana, admin of acct-mara":  as("ana", "acct-mara"),
+			} {
+				for route, err := range manageAll(svc, ctx, setting.GetID(), "jo") {
+					if !errors.Is(err, entities.ErrAccessDenied) {
+						t.Errorf("%s: %s on an instance record = %v; want ErrAccessDenied", route, who, err)
+					}
+				}
+			}
+			for route, err := range manageAll(svc, context.Background(), setting.GetID(), "jo") {
+				if err != nil {
+					t.Errorf("%s: the system on an instance record = %v; want it allowed", route, err)
+				}
+			}
+		})
+	}
+}
+
+// A membership that cannot be read refuses a caller who is not the creator,
+// on every route, with that failure — not a 403 that hides it, and never a
+// caller let through. The creator needs no membership, so she still manages.
 func TestManagePermissions_AMembershipReadThatFailsRefusesWithTheFailure(t *testing.T) {
 	failure := errors.New("database is closed")
 	for name, fence := range fenceStates(t) {
@@ -235,6 +288,21 @@ func TestManagePermissions_AMembershipReadThatFailsRefusesWithTheFailure(t *test
 			if len(grants.granted) != 0 || len(grants.revoked) != 0 || grants.listed != 0 {
 				t.Fatalf("a caller reached the grants when the membership could not be read: granted %+v, revoked %v, listed %d",
 					grants.granted, grants.revoked, grants.listed)
+			}
+			// The creator is checked before the role, so she is let through.
+			// Once the fence is armed a grant also reads the GRANTEE's
+			// membership (granteeInAccount), so there the grant fails with
+			// that read's failure — still never as a refusal of the creator.
+			for route, err := range manageAll(svc, as("jo", "acct-mara"), jos.GetID(), "mara") {
+				if route == "grant" && fence.Armed() {
+					if !errors.Is(err, failure) || errors.Is(err, entities.ErrAccessDenied) {
+						t.Errorf("grant: jo, the creator, armed, when the grantee's membership read fails = %v; want that failure", err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("%s: jo, the creator, when the membership read fails = %v; want it allowed", route, err)
+				}
 			}
 		})
 	}

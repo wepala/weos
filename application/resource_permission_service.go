@@ -100,6 +100,8 @@ func (s *resourcePermissionService) granteeInAccount(
 // person owns their personal account, so a role read there let anyone who knew
 // a record's id grant themselves read on it (wm-9hth6j). A notification is its
 // recipient's alone, so an owner or admin of its account does not manage it.
+// The creator is checked before the role, so a membership read that fails
+// refuses only a caller who is not the creator.
 // A record with no account has no account to hold a role in: its creator
 // manages it. One with no creator either is managed by the system only; a
 // grant on it gives nothing, because a record with no account exists only
@@ -116,6 +118,11 @@ func (s *resourcePermissionService) canManagePermissions(
 	if account == InstanceAccountID && s.fence.Mode() != config.AccountModeOff {
 		return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
 	}
+	// The creator first: it needs no query, and a membership read that fails
+	// does not refuse the person who made the record.
+	if resource.CreatedBy() != "" && resource.CreatedBy() == identity.AgentID {
+		return nil
+	}
 	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
 		role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
 		if err != nil {
@@ -126,9 +133,6 @@ func (s *resourcePermissionService) canManagePermissions(
 		if role == "admin" || role == "owner" {
 			return nil
 		}
-	}
-	if resource.CreatedBy() != "" && resource.CreatedBy() == identity.AgentID {
-		return nil
 	}
 	return entities.ErrAccessDenied
 }
