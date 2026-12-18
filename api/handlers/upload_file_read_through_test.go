@@ -953,3 +953,167 @@ func TestServeUploadedFiles_ACacheFailureIsLoggedWhenTheSecondReadFails(t *testi
 		})
 	}
 }
+
+// slowClient is a response writer whose body writes wait until release is
+// closed: a client that reads its download slowly, or not at all. writing is
+// closed at the first body write. A deadline set on it ends a write still
+// waiting the way a connection's write deadline does.
+type slowClient struct {
+	*httptest.ResponseRecorder
+	writing, release chan struct{}
+	once             sync.Once
+	mu               sync.Mutex
+	deadlines        []time.Time
+}
+
+func newSlowClient() *slowClient {
+	return &slowClient{
+		ResponseRecorder: httptest.NewRecorder(),
+		writing:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+}
+
+func (s *slowClient) Write(p []byte) (int, error) {
+	s.once.Do(func() { close(s.writing) })
+	s.mu.Lock()
+	var deadline time.Time
+	if n := len(s.deadlines); n > 0 {
+		deadline = s.deadlines[n-1]
+	}
+	s.mu.Unlock()
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case <-s.release:
+		return s.ResponseRecorder.Write(p)
+	case <-expired:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+// SetWriteDeadline records d, as http.ResponseController sets it on a
+// connection.
+func (s *slowClient) SetWriteDeadline(d time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deadlines = append(s.deadlines, d)
+	return nil
+}
+
+func (s *slowClient) deadlinesSet() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Time(nil), s.deadlines...)
+}
+
+// sendSlowly sends req to route through client in the background, and
+// returns once the route has begun to write the body. done is closed when the
+// route returns.
+func sendSlowly(t *testing.T, route *echo.Echo, client *slowClient, target string) (done chan struct{}) {
+	t.Helper()
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		route.ServeHTTP(client, httptest.NewRequest(http.MethodGet, target, nil))
+	}()
+	select {
+	case <-client.writing:
+	case <-done:
+		t.Fatalf("the read finished without writing a body: %d %q", client.Code, client.Body.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read wrote no body within 10s")
+	}
+	return done
+}
+
+// A read from the store holds its slot to bound the staging disk its spool
+// takes. Once the spool is moved into the cache it takes none, so the slot is
+// free while the file is sent: a slow download cannot keep every other read
+// from the store waiting, as the server has no write timeout. The cached
+// file's download is not cut off either.
+func TestServeUploadedFiles_ASlowDownloadOfACachedReadDoesNotHoldItsSlot(t *testing.T) {
+	restore := handlers.LimitStoreReads(1)
+	defer restore()
+	const otherKey = "accounts/acctA/uploads/idT-acme-checking-2026-04.pdf"
+	dir := t.TempDir()
+	logger := &levelLogger{}
+	store := &fakeStore{objects: map[string]string{statementKey: statement, otherKey: statement}}
+	route := readThroughRoute(dir, store, logger, 100*time.Millisecond, "acctA")
+	slow := newSlowClient()
+
+	done := sendSlowly(t, route, slow, "/api/uploads/files/"+statementKey)
+	next := readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+otherKey, nil))
+	close(slow.release)
+	<-done
+
+	if next.Code != http.StatusOK || next.Body.String() != statement {
+		t.Fatalf("a read while another is still being sent = %d %q, want 200 with the file",
+			next.Code, next.Body.String())
+	}
+	if slow.Code != http.StatusOK || slow.Body.String() != statement {
+		t.Errorf("the slow download = %d %q, want 200 with the file", slow.Code, slow.Body.String())
+	}
+	if got := slow.deadlinesSet(); len(got) != 0 {
+		t.Errorf("the download of a cached file got write deadlines %v, want none", got)
+	}
+	if got := store.opens(); len(got) != 2 {
+		t.Errorf("store reads = %v, want one for each file", got)
+	}
+	if warns := logger.at("WARN"); len(warns) != 0 {
+		t.Errorf("WARN lines = %q, want none", warns)
+	}
+}
+
+// A spool that is not kept is served once and holds its disk until the
+// response is sent, so it keeps its slot until then: the bound on the disk
+// the spools take holds. The response gets a write deadline, so a client that
+// does not read cannot hold the slot for good, and the deadline is taken off
+// again so a kept-alive connection does not carry it into its next request.
+func TestServeUploadedFiles_AServeOnceSpoolHoldsItsSlotOnlyUntilItsWriteDeadline(t *testing.T) {
+	const otherKey = "accounts/acctA/uploads/idT-acme-checking-2026-04.pdf"
+	cases := map[string]struct {
+		deadline    time.Duration
+		readTimeout time.Duration
+		want        int
+	}{
+		"held while it is sent":      {deadline: time.Hour, readTimeout: 100 * time.Millisecond, want: http.StatusServiceUnavailable},
+		"given back at the deadline": {deadline: 50 * time.Millisecond, readTimeout: 5 * time.Second, want: http.StatusOK},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			restoreReads := handlers.LimitStoreReads(1)
+			defer restoreReads()
+			restoreWrites := handlers.LimitServeOnceWrites(tc.deadline)
+			defer restoreWrites()
+			// The cache volume is full, so every read is served once from a
+			// temporary file.
+			restoreSpools := handlers.FailCacheSpoolWrites(errors.New("no space left on device"))
+			defer restoreSpools()
+			t.Setenv("TMPDIR", t.TempDir())
+			dir := t.TempDir()
+			store := &fakeStore{objects: map[string]string{statementKey: statement, otherKey: statement}}
+			route := readThroughRoute(dir, store, &levelLogger{}, tc.readTimeout, "acctA")
+			slow := newSlowClient()
+
+			done := sendSlowly(t, route, slow, "/api/uploads/files/"+statementKey)
+			next := readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+otherKey, nil))
+			close(slow.release)
+			<-done
+
+			if next.Code != tc.want {
+				t.Fatalf("a read while a serve-once spool is sent = %d %q, want %d",
+					next.Code, next.Body.String(), tc.want)
+			}
+			got := slow.deadlinesSet()
+			if len(got) != 2 || got[0].IsZero() || !got[1].IsZero() {
+				t.Errorf("write deadlines = %v, want one set and then taken off", got)
+			}
+			assertNothingCached(t, dir, statementKey)
+		})
+	}
+}

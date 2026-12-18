@@ -57,11 +57,16 @@ import (
 // non-positive value leaves it unbounded. Flat files never read through: they
 // predate the bucket keys.
 //
-// At most maxStoreReads reads from the store run at once, each holding its
-// slot until its spool is discarded, so the spools on the upload disk and in
-// the temporary directory never hold more than maxStoreReads whole objects. A
-// read that waits for a slot waits within readTimeout; one still waiting then
-// gets a 503.
+// At most maxStoreReads reads from the store run at once, so the spools on
+// the upload disk and in the temporary directory never hold more than
+// maxStoreReads whole objects. A read holds its slot only while its spool is
+// staging space: a spool moved into the cache frees the slot before the file
+// is sent, so a slow download of a cached file never keeps another read from
+// the store waiting. A spool that is not kept is served once and holds its
+// disk until the response is done, so it keeps its slot until then, and that
+// response gets a write deadline (serveOnceDeadline) so a client that reads
+// slowly or not at all cannot hold the slot for good. A read that waits for a
+// slot waits within readTimeout; one still waiting then gets a 503.
 //
 // routePrefix is the full path the route is mounted at, ending in a slash. It
 // is stripped from the request path, so it must match the registration.
@@ -139,11 +144,12 @@ var wrapCacheSpool = func(f spoolFile) spoolFile { return f }
 // spool is a whole copy of a store object on local disk, or a copy in
 // progress. keep, called once the copy is whole, moves it into the account's
 // uploads folder with the object's modification time, so the next read is
-// served locally; a spool that cannot be kept does nothing. discard closes the
-// spool and removes it unless keep moved it.
+// served locally, and reports whether it did; a spool that cannot be kept
+// does nothing and reports false. discard closes the spool and removes it
+// unless keep moved it.
 type spool struct {
 	file    spoolFile
-	keep    func(modTime time.Time)
+	keep    func(modTime time.Time) bool
 	discard func()
 }
 
@@ -163,8 +169,11 @@ func (e *storeReadError) Unwrap() error { return e.err }
 //
 // readTimeout, when positive, bounds waiting for one of slots, opening and
 // copying the object. The copy is whole before anything is served, so serving
-// the spool is not bounded by it. The slot is held until the spool is
-// discarded: a spool that is not kept holds its disk until then.
+// the spool is not bounded by it. A spool moved into the cache gives its slot
+// back before the file is sent: it is the cached file now, not staging space.
+// A spool that is not kept holds its disk until it is discarded, after the
+// response, so it keeps its slot until then and the response is sent within
+// serveOnceDeadline.
 func serveFromStore(
 	c echo.Context, localPath string, store services.FileReader, slots chan struct{}, name string,
 	readTimeout time.Duration, logger entities.Logger,
@@ -175,10 +184,18 @@ func serveFromStore(
 		ctx, cancel = context.WithTimeout(ctx, readTimeout)
 		defer cancel()
 	}
+	held := false
+	release := func() {
+		if held {
+			held = false
+			<-slots
+		}
+	}
 	select {
 	case slots <- struct{}{}:
+		held = true
 		// Deferred before the spool's discard, so it runs after it.
-		defer func() { <-slots }()
+		defer release()
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.Canceled) {
 			logger.Debug(ctx, "the caller canceled a read of an uploaded file while it waited for the store",
@@ -204,13 +221,73 @@ func serveFromStore(
 		return respondError(c, http.StatusInternalServerError, "could not read the file")
 	}
 	defer sp.discard()
-	if _, err := sp.file.Seek(0, io.SeekStart); err != nil {
+	// After the copy the spool's offset is its size.
+	size, err := sp.file.Seek(0, io.SeekCurrent)
+	if err == nil {
+		_, err = sp.file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
 		logger.Warn(ctx, "could not rewind the spooled upload", "name", name, "error", err)
 		return respondError(c, http.StatusInternalServerError, "could not read the file")
 	}
-	sp.keep(object.ModTime)
+	if sp.keep(object.ModTime) {
+		// The spool is the cached file now and takes no staging space, so the
+		// slot goes to the next read before this one is sent. The send can
+		// take as long as the client does; the server has no write timeout.
+		release()
+	} else {
+		// The spool holds its disk until it is discarded, after the
+		// response, so the slot stays held to keep that disk bounded, and
+		// the response gets a deadline so the slot is not held for good.
+		defer limitServeOnceWrite(c, name, size, logger)()
+	}
 	serveUpload(c, path.Base(name), object.ModTime, sp.file)
 	return nil
+}
+
+// serveOnceMinTime and serveOnceMinRate set the write deadline of a response
+// served from a spool that is not kept: serveOnceMinTime, plus the time the
+// file takes to send at serveOnceMinRate bytes a second. A client slower than
+// that is cut off, and can ask again. Variables so a test can change them.
+var (
+	serveOnceMinTime       = 30 * time.Second
+	serveOnceMinRate int64 = 64 << 10
+)
+
+// serveOnceDeadline is how long a response served from a spool that is not
+// kept, of size bytes, may take to send.
+func serveOnceDeadline(size int64) time.Duration {
+	d := serveOnceMinTime
+	if serveOnceMinRate > 0 && size > 0 {
+		d += time.Duration(size/serveOnceMinRate) * time.Second
+	}
+	return d
+}
+
+// limitServeOnceWrite puts the write deadline of serveOnceDeadline(size) on
+// the response, and returns the function that takes it off again, which the
+// caller runs once the response is sent. The deadline is on the connection,
+// so a kept-alive connection would carry it into its next request if it were
+// left on.
+func limitServeOnceWrite(c echo.Context, name string, size int64, logger entities.Logger) (lift func()) {
+	ctx := c.Request().Context()
+	rc := http.NewResponseController(c.Response())
+	err := rc.SetWriteDeadline(time.Now().Add(serveOnceDeadline(size)))
+	switch {
+	case errors.Is(err, http.ErrNotSupported):
+		// Only a writer that is not a connection, such as a test recorder,
+		// takes no deadline; no client is waiting on it.
+		logger.Debug(ctx, "the response takes no write deadline; serving an upload once without one", "name", name)
+		return func() {}
+	case err != nil:
+		logger.Warn(ctx, "could not bound the write of an upload served once", "name", name, "error", err)
+		return func() {}
+	}
+	return func() {
+		// The response is done. A connection that cannot take the deadline off
+		// is one the send already broke, and the server closes it.
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 }
 
 // fetchFromStore copies the object at key into a spool. It tries a cache
@@ -342,7 +419,7 @@ func openTempSpool() (*spool, error) {
 	unlinked := os.Remove(tmp.Name()) == nil
 	return &spool{
 		file: tmp,
-		keep: func(time.Time) {},
+		keep: func(time.Time) bool { return false },
 		discard: func() {
 			// The response is already written from tmp. A failed close or
 			// remove leaves at most one temporary file for the OS to reap; it
@@ -404,7 +481,7 @@ func openCacheSpool(
 	}
 	f := wrapCacheSpool(file)
 	kept := false
-	keep := func(modTime time.Time) {
+	keep := func(modTime time.Time) bool {
 		err := f.Sync()
 		if err == nil && !modTime.IsZero() {
 			// The first serve reports the store's modification time. The
@@ -424,9 +501,10 @@ func openCacheSpool(
 			// why. An erasure of the account during the copy also lands here.
 			logger.Warn(ctx, "could not cache an upload read from the store; the next read goes to the store again",
 				"key", key, "error", err)
-			return
+			return false
 		}
 		kept = true
+		return true
 	}
 	discard := func() {
 		// The response is already written from the spool. A failed close or
