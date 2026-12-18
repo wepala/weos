@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -772,5 +773,183 @@ func TestServeUploadedFiles_ASpoolInProgressIsInsideTheAccountFolder(t *testing.
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".read-through")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a read-through folder exists outside every account folder (stat error %v)", err)
+	}
+}
+
+// Each read from the store spools a whole object before it serves a byte, so
+// reads that run at once must be bounded, or a burst of them fills the upload
+// disk. A read past the bound waits for a slot within the read timeout, and
+// is refused with a 503 when none comes free: it never reaches the store.
+func TestServeUploadedFiles_ReadsFromTheStoreAreBounded(t *testing.T) {
+	restore := handlers.LimitStoreReads(1)
+	defer restore()
+	const otherKey = "accounts/acctA/uploads/idT-acme-checking-2026-04.pdf"
+	dir := t.TempDir()
+	logger := &levelLogger{}
+	store := &fakeStore{objects: map[string]string{statementKey: statement, otherKey: statement}}
+	copying, release := make(chan struct{}), make(chan struct{})
+	// Only the first copy is held. A sync.Once would hold every later copy
+	// too, until the first finished.
+	var reads atomic.Int32
+	store.duringRead = func() {
+		if reads.Add(1) == 1 {
+			close(copying)
+			<-release
+		}
+	}
+	route := readThroughRoute(dir, store, logger, 100*time.Millisecond, "acctA")
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+statementKey, nil))
+	}()
+	<-copying
+	busy := readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+otherKey, nil))
+	close(release)
+	held := <-done
+
+	if busy.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a read past the bound = %d %q, want %d", busy.Code, busy.Body.String(), http.StatusServiceUnavailable)
+	}
+	if busy.Header().Get("Retry-After") == "" {
+		t.Error("the 503 carries no Retry-After")
+	}
+	if got := store.opens(); len(got) != 1 || got[0] != statementKey {
+		t.Errorf("store reads = %v, want only the read that held the slot", got)
+	}
+	if held.Code != http.StatusOK || held.Body.String() != statement {
+		t.Errorf("the read that held the slot = %d %q, want 200 with the file", held.Code, held.Body.String())
+	}
+	if warns := logger.at("WARN"); len(warns) != 1 || !strings.Contains(warns[0], "too many reads") {
+		t.Errorf("WARN lines = %q, want one saying a read was refused", warns)
+	}
+	// The slot is free again once the first read is done.
+	if again := readThroughRequest(t, route,
+		httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+otherKey, nil)); again.Code != http.StatusOK {
+		t.Errorf("a read after the slot came free = %d, want 200", again.Code)
+	}
+}
+
+// A symlink inside the upload directory is not refused by the root it is
+// opened through. When the account's folder, its read-through folder or its
+// uploads folder is one, a spool or a cached file written through it lands
+// where an erasure of the account does not look. The read is served from a
+// temporary file instead, and nothing is written through the link.
+func TestServeUploadedFiles_NothingIsCachedThroughALinkedAccountFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need a privilege on Windows")
+	}
+	cases := map[string]string{
+		"the account folder":      filepath.Join("accounts", "acctA"),
+		"the read-through folder": filepath.Join("accounts", "acctA", ".read-through"),
+		"the uploads folder":      filepath.Join("accounts", "acctA", "uploads"),
+	}
+	for name, linked := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			dir := t.TempDir()
+			elsewhere := filepath.Join(dir, "elsewhere")
+			if err := os.MkdirAll(elsewhere, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, linked)
+			if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			// Relative, so the link stays inside the root and the root follows it.
+			target, err := filepath.Rel(filepath.Dir(link), elsewhere)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			logger := &levelLogger{}
+			store := &fakeStore{objects: map[string]string{statementKey: statement}}
+			var duringCopy []string
+			store.duringRead = func() { duringCopy = filesUnder(t, elsewhere) }
+
+			rec := readThroughLogged(t, dir, store, logger, "acctA", "/api/uploads/files/"+statementKey)
+
+			if rec.Code != http.StatusOK || rec.Body.String() != statement {
+				t.Fatalf("read = %d %q, want 200 with the file", rec.Code, rec.Body.String())
+			}
+			if len(duringCopy) != 0 {
+				t.Errorf("the link's target held %v during the copy, want nothing", duringCopy)
+			}
+			if after := filesUnder(t, elsewhere); len(after) != 0 {
+				t.Errorf("the link's target holds %v after the read, want nothing", after)
+			}
+			if warns := logger.at("WARN"); len(warns) != 1 || !strings.Contains(warns[0], "could not cache") {
+				t.Errorf("WARN lines = %q, want one saying the upload could not be cached", warns)
+			}
+		})
+	}
+}
+
+// filesUnder lists every file that is not a folder under dir.
+func filesUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			files = append(files, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Errorf("list %s: %v", dir, err)
+	}
+	return files
+}
+
+// When the cache disk fails mid-copy, the object is read again into a
+// temporary file. When that second read fails too, the disk's failure is still
+// logged: otherwise a missing object leaves no line at all, and a store fault
+// reads as if the bucket were the only problem.
+func TestServeUploadedFiles_ACacheFailureIsLoggedWhenTheSecondReadFails(t *testing.T) {
+	cases := map[string]struct {
+		secondRead func(*fakeStore)
+		status     int
+		warns      int
+	}{
+		"the object is gone": {
+			secondRead: func(f *fakeStore) { delete(f.objects, statementKey) },
+			status:     http.StatusNotFound,
+			warns:      1,
+		},
+		"the store fails": {
+			secondRead: func(f *fakeStore) { f.fail = errors.New("connection reset by peer") },
+			status:     http.StatusBadGateway,
+			warns:      2,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			restore := handlers.FailCacheSpoolWrites(errors.New("no space left on device"))
+			defer restore()
+			dir := t.TempDir()
+			logger := &levelLogger{}
+			store := &fakeStore{objects: map[string]string{statementKey: statement}}
+			store.duringRead = func() {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				tc.secondRead(store)
+			}
+
+			rec := readThroughLogged(t, dir, store, logger, "acctA", "/api/uploads/files/"+statementKey)
+
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d (body %q)", rec.Code, tc.status, rec.Body.String())
+			}
+			warns := logger.at("WARN")
+			if len(warns) != tc.warns || !strings.Contains(warns[0], "could not cache") {
+				t.Errorf("WARN lines = %q, want %d, the first saying the upload could not be cached", warns, tc.warns)
+			}
+			assertNothingCached(t, dir, statementKey)
+		})
 	}
 }

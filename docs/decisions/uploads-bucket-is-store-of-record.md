@@ -83,6 +83,14 @@ which is the job the bucket was configured to do.
   minute by default). A read still running then answers `502` and logs a WARN, instead of
   holding the request open while the bucket stalls or its client retries. Serving a local copy
   is not bounded by it.
+- At most eight reads from the bucket run at once. Each spools a whole object before it serves
+  a byte and holds its slot until its spool is discarded, so the spools never hold more than
+  eight objects. A read that waits for a slot waits within `STORAGE_READ_THROUGH_TIMEOUT`; one
+  still waiting then answers `503` with `Retry-After` and logs a WARN.
+- The account's folder, its `.read-through` folder and its `uploads` folder must each be a
+  folder, not a symlink. A symlink to another place inside the upload directory would carry a
+  spool or a cached file where erasing the account does not look, so the read is served once
+  from a temporary file instead and nothing is cached.
 - Every start empties each account's `.read-through` folder: a spool there belongs to a read
   a previous process did not finish, and nothing short of the account's erasure removes it.
 - Flat files from before account folders never read through. They were never written under a

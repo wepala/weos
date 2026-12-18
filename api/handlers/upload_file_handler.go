@@ -57,12 +57,19 @@ import (
 // non-positive value leaves it unbounded. Flat files never read through: they
 // predate the bucket keys.
 //
+// At most maxStoreReads reads from the store run at once, each holding its
+// slot until its spool is discarded, so the spools on the upload disk and in
+// the temporary directory never hold more than maxStoreReads whole objects. A
+// read that waits for a slot waits within readTimeout; one still waiting then
+// gets a 503.
+//
 // routePrefix is the full path the route is mounted at, ending in a slash. It
 // is stripped from the request path, so it must match the registration.
 func ServeUploadedFiles(
 	routePrefix, localPath string, store services.FileReader, readTimeout time.Duration, logger entities.Logger,
 ) echo.HandlerFunc {
 	flatRoot := http.Dir(localPath)
+	slots := make(chan struct{}, maxStoreReads)
 	return func(c echo.Context) error {
 		ctx := c.Request().Context()
 		name, ok := servableUploadName(routePrefix, c.Request().URL.Path, activeAccountID(c))
@@ -72,7 +79,7 @@ func ServeUploadedFiles(
 
 		file, err := openUpload(localPath, flatRoot, name)
 		if errors.Is(err, fs.ErrNotExist) && store != nil && path.Dir(name) != "/" {
-			return serveFromStore(c, localPath, store, name, readTimeout, logger)
+			return serveFromStore(c, localPath, store, slots, name, readTimeout, logger)
 		}
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
@@ -109,6 +116,12 @@ func serveUpload(c echo.Context, name string, modTime time.Time, content io.Read
 	header.Set("Cache-Control", "private, no-store")
 	http.ServeContent(c.Response(), c.Request(), name, modTime, content)
 }
+
+// maxStoreReads is how many reads from the store one read route runs at once.
+// Each spools a whole object, up to the largest upload, before it serves a
+// byte, so this bounds the disk the spools can take. A variable so a test can
+// lower it.
+var maxStoreReads = 8
 
 // spoolFile is the file a read from the store is copied into before it is
 // served.
@@ -148,11 +161,12 @@ func (e *storeReadError) Unwrap() error { return e.err }
 // account folder, so the next read is served locally; when the directory
 // cannot take it the spool is an anonymous temporary file, served once.
 //
-// readTimeout, when positive, bounds opening and copying the object. The
-// copy is whole before anything is served, so serving the spool is not
-// bounded by it.
+// readTimeout, when positive, bounds waiting for one of slots, opening and
+// copying the object. The copy is whole before anything is served, so serving
+// the spool is not bounded by it. The slot is held until the spool is
+// discarded: a spool that is not kept holds its disk until then.
 func serveFromStore(
-	c echo.Context, localPath string, store services.FileReader, name string,
+	c echo.Context, localPath string, store services.FileReader, slots chan struct{}, name string,
 	readTimeout time.Duration, logger entities.Logger,
 ) error {
 	ctx := c.Request().Context()
@@ -160,6 +174,21 @@ func serveFromStore(
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, readTimeout)
 		defer cancel()
+	}
+	select {
+	case slots <- struct{}{}:
+		// Deferred before the spool's discard, so it runs after it.
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			logger.Debug(ctx, "the caller canceled a read of an uploaded file while it waited for the store",
+				"name", name)
+		} else {
+			logger.Warn(ctx, "too many reads of uploaded files from the store at once; refused one",
+				"name", name, "limit", cap(slots))
+		}
+		c.Response().Header().Set("Retry-After", "5")
+		return respondError(c, http.StatusServiceUnavailable, "file storage busy")
 	}
 	key := strings.TrimPrefix(name, "/")
 	object, sp, err := fetchFromStore(ctx, localPath, store, key, logger)
@@ -212,15 +241,19 @@ func fetchFromStore(
 		if errors.As(err, new(*storeReadError)) {
 			return nil, nil, err
 		}
-		// The local disk failed, not the store. The object is spent, so it is
-		// read again, into a spool the cache's disk does not hold. err stays
-		// the disk's failure, for the log line below.
-		var reopenErr error
-		if object, reopenErr = openObject(ctx, store, key); reopenErr != nil {
-			return nil, nil, reopenErr
+	}
+	// Logged before the object is read again: when that read fails too, its
+	// error is the one returned, and the disk's failure would be lost.
+	logger.Warn(ctx, "could not cache an upload read from the store; serving it once from a temporary file",
+		"key", key, "error", err)
+	if cache != nil {
+		// The local disk failed during the copy, not the store. The object is
+		// spent, so it is read again, into a spool the cache's disk does not
+		// hold.
+		if object, err = openObject(ctx, store, key); err != nil {
+			return nil, nil, err
 		}
 	}
-	logger.Warn(ctx, "could not cache an upload read from the store; serving it once", "key", key, "error", err)
 	defer closeObject(object)
 	tmp, err := openTempSpool()
 	if err != nil {
@@ -325,10 +358,13 @@ func openTempSpool() (*spool, error) {
 // openCacheSpool creates a spool in the read-through folder of the account
 // that owns key, accounts/<account>/.read-through. Every path is opened
 // through a root at localPath, so a symlink planted in the upload directory
-// cannot carry the write outside it. The spool sits inside the account's
-// folder, so an erasure of the account removes it too, even one left by a read
-// a crash cut short; and outside its uploads folder, so the read route never
-// serves it.
+// cannot carry the write outside it. The account's folder, its read-through
+// folder and its uploads folder must each be a folder, not a symlink, so none
+// can carry the write to a place inside the upload directory that an erasure
+// of the account does not remove. The spool sits inside the account's folder,
+// so an erasure of the account removes it too, even one left by a read a crash
+// cut short; and outside its uploads folder, so the read route never serves
+// it.
 //
 // The account folders the spool is created in and renamed into are made
 // here, before the copy, and never again by keep. An erasure of the account
@@ -353,6 +389,9 @@ func openCacheSpool(
 	err = root.MkdirAll(spoolDir, 0o750)
 	if err == nil {
 		err = root.MkdirAll(path.Dir(key), 0o750)
+	}
+	if err == nil {
+		err = refuseLinkedFolders(root, path.Dir(spoolDir), spoolDir, path.Dir(key))
 	}
 	if err == nil {
 		file, err = root.OpenFile(spoolName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -401,6 +440,25 @@ func openCacheSpool(
 		_ = root.Close()
 	}
 	return &spool{file: f, keep: keep, discard: discard}, nil
+}
+
+// refuseLinkedFolders fails unless every folder in names, under root, is a
+// folder of its own and not a symlink. The root keeps a symlink from leading
+// out of the upload directory, but not from leading to another place inside
+// it. An erasure removes the account's folder and does not follow a symlink
+// in it, so a spool or a cached file written through one would outlive the
+// erasure. The caller spools to a temporary file instead.
+func refuseLinkedFolders(root *os.Root, names ...string) error {
+	for _, name := range names {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a folder of its own (mode %s)", name, info.Mode())
+		}
+	}
+	return nil
 }
 
 // SweepReadThroughSpools removes every spool in the accounts' read-through

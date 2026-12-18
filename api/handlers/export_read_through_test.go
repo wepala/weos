@@ -17,3 +17,12 @@ type failingWrites struct {
 }
 
 func (f failingWrites) Write([]byte) (int, error) { return 0, f.err }
+
+// LimitStoreReads makes every read route built until restore runs allow n
+// reads from the store at once. Not for a parallel test: it replaces a
+// package variable.
+func LimitStoreReads(n int) (restore func()) {
+	previous := maxStoreReads
+	maxStoreReads = n
+	return func() { maxStoreReads = previous }
+}

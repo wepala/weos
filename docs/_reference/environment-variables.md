@@ -105,7 +105,7 @@ See the [Feature Flags reference]({% link _reference/feature-flags.md %}).
 | `STORAGE_S3_BUCKET` | string | | AWS S3 bucket that is the store of record for uploads. The instance's identity needs `s3:PutObject`, `s3:DeleteObject` and `s3:GetObject` on the bucket's objects and `s3:ListBucket` on the bucket. `s3:GetObject` is what reads a file back when the local copy is gone. Without `s3:ListBucket`, S3 answers a read of a missing key with `403 AccessDenied` instead of `NoSuchKey`, so the read route answers `502`, not `404`; core does not read `AccessDenied` as a missing file, because that would hide a real permission fault. A denied read logs a WARN naming both permissions |
 | `STORAGE_S3_REGION` | string | `us-east-1` | Region of `STORAGE_S3_BUCKET` |
 | `STORAGE_MAX_UPLOAD_BYTES` | int | `52428800` (50 MB) | Largest upload accepted, in bytes |
-| `STORAGE_READ_THROUGH_TIMEOUT` | duration | `1m` | Longest a read of an upload from the bucket may take when the local copy is gone: opening the object and copying all of it. A read still running then answers `502` and logs a WARN. Serving a local copy is not bounded by it. A value that is not a positive Go duration (`90s`, `2m`) is ignored |
+| `STORAGE_READ_THROUGH_TIMEOUT` | duration | `1m` | Longest a read of an upload from the bucket may take when the local copy is gone: opening the object and copying all of it. A read still running then answers `502` and logs a WARN. Serving a local copy is not bounded by it. At most eight reads from the bucket run at once; a read that waits for a slot past this timeout answers `503` A value that is not a positive Go duration (`90s`, `2m`) is ignored |
 
 ## Analytics (Optional)
 
