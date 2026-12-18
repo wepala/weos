@@ -137,6 +137,9 @@ func TestValidateUploadKey(t *testing.T) {
 		{"no filename", "accounts/acct_1/uploads/id-", true},
 		{"a dot before the first hyphen", "accounts/acct_1/uploads/manifest.v2-a.json", true},
 		{"the read-through folder", "accounts/acct_1/.read-through/2Abc", true},
+		{"an ID that starts with a hyphen", "accounts/acct_1/uploads/-abc-photo.jpg", false},
+		{"an ID that is one hyphen", "accounts/acct_1/uploads/--photo.jpg", false},
+		{"only a hyphen and a name", "accounts/acct_1/uploads/-photo.jpg", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,5 +148,21 @@ func TestValidateUploadKey(t *testing.T) {
 				t.Errorf("ValidateUploadKey(%q) error = %v, wantErr %v", tt.key, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// Every ID the write path accepts builds a key the read path accepts, so a
+// file written under a caller-supplied ID can be read back from the bucket.
+func TestValidateUploadKey_AcceptsEveryKeyTheWritePathBuilds(t *testing.T) {
+	for _, id := range []string{"2Abc", "fixed-id-123", "-abc", "-", "--", "a-", "_x", "-a-b-"} {
+		for _, original := range []string{"photo.jpg", "-draft.pdf", "My Photo.jpg", ".."} {
+			if err := storage.ValidateID(id); err != nil {
+				t.Fatalf("ValidateID(%q) = %v, want the write path to accept it", id, err)
+			}
+			key := storage.ObjectKey("acct_1", id, storage.SanitizeFilename(original))
+			if err := storage.ValidateUploadKey(key); err != nil {
+				t.Errorf("ValidateUploadKey(%q) = %v, want the key the write path built for ID %q accepted", key, err, id)
+			}
+		}
 	}
 }

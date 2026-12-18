@@ -89,18 +89,23 @@ func ValidateUploadKey(key string) error {
 }
 
 // isStoredName reports whether name has the shape of ObjectKey's last
-// segment, <id>-<safeName>: a nonempty ID (letters, digits, underscores and
-// hyphens, the characters ValidateID allows), a hyphen, and a nonempty
-// sanitized filename. An ID may hold hyphens itself, so the split is not
-// unique; it is enough that one split exists. The first hyphen gives the
-// shortest ID, and an ID never holds a dot, so when the text before the first
-// hyphen has a dot no later hyphen can do better.
+// segment, <id>-<safeName>: an ID ValidateID accepts, a hyphen, and a
+// nonempty sanitized filename. An ID may hold hyphens itself, even as its
+// first character, so the separator is a hyphen after the first character,
+// and the split is not unique; it is enough that one split exists. The first
+// such hyphen gives the shortest ID and the longest filename, so when that
+// split fails no later one can do better: a longer ID holds every character
+// the shorter one did.
 func isStoredName(name string) bool {
 	if !storedNameChars.MatchString(name) {
 		return false
 	}
-	id, safeName, ok := strings.Cut(name, "-")
-	return ok && id != "" && safeName != "" && !strings.Contains(id, ".")
+	sep := strings.IndexByte(name[1:], '-')
+	if sep < 0 {
+		return false
+	}
+	id, safeName := name[:sep+1], name[sep+2:]
+	return safeName != "" && ValidateID(id) == nil
 }
 
 // ReadThroughFolder is the name of the folder, directly under an account's
