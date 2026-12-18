@@ -50,6 +50,36 @@ type newAccountSignalService struct {
 	// this email" while one of them wrote the first credential for it would
 	// create a second person. Optional; without it neither method holds anything.
 	lock repositories.SignInLock
+	// cell and cells, on a cell (CELL_ID), record every account this process
+	// creates on this cell (decision 2B). Empty: nothing is recorded.
+	cell  string
+	cells repositories.AccountCells
+}
+
+// recordNewAccountsOnCell has the authentication service record every account
+// it creates on this cell (CELL_ID). With no partition it changes nothing.
+func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition AccountPartition,
+	cells repositories.AccountCells) authapp.AuthenticationService {
+	if s, ok := svc.(*newAccountSignalService); ok && partition != nil && partition.Cell() != "" {
+		s.cell, s.cells = partition.Cell(), cells
+	}
+	return svc
+}
+
+// recordNewAccount records an account this process has just created on its
+// cell. It is written after the person and the account are created, not in
+// their transaction — pericarp creates them — so a failure here is returned:
+// the sign-in fails, and the account is never left serving with no cell (a
+// cell refuses an account no cell holds, loudly). A retry of the sign-in finds
+// the account and records it then.
+func (s *newAccountSignalService) recordNewAccount(ctx context.Context, account *entities.Account) error {
+	if s.cells == nil || s.cell == "" || account == nil || account.GetID() == "" {
+		return nil
+	}
+	if _, err := s.cells.Record(ctx, account.GetID(), s.cell); err != nil {
+		return fmt.Errorf("record the new account on this cell: %w", err)
+	}
+	return nil
 }
 
 // FindOrCreateAgent holds the sign-in lock for the identity and its email,
@@ -76,11 +106,22 @@ func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInf
 			ctx = withSignInKeysHeld(ctx, keys)
 		}
 	}
-	if flag := NewAccountFlagFromContext(ctx); flag != nil {
+	flag := NewAccountFlagFromContext(ctx)
+	isNew := false
+	if flag != nil || s.cells != nil {
 		existing, _ := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
-		*flag = existing == nil
+		isNew = existing == nil
+		if flag != nil {
+			*flag = isNew
+		}
 	}
-	return s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
+	agent, cred, account, err := s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
+	if err == nil && isNew {
+		if recErr := s.recordNewAccount(ctx, account); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
 }
 
 // RegisterPassword holds the sign-in lock for the password identity and its
@@ -103,5 +144,11 @@ func (s *newAccountSignalService) RegisterPassword(ctx context.Context, email, d
 		}
 		defer release()
 	}
-	return s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
+	agent, cred, account, err := s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
+	if err == nil {
+		if recErr := s.recordNewAccount(ctx, account); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
 }

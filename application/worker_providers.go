@@ -198,8 +198,10 @@ func ProvideWorkerManager(p workerManagerParams) (*Manager, error) {
 	// per-account store that degraded to nop leaves Oxigraph.Active() true but
 	// contributes no "oxigraph" group, and scheduling a rebuild for an
 	// unregistered subscriber logs a misleading "unknown subscriber" error.
-	if p.Config.Oxigraph.Active() && p.Config.Oxigraph.Rebuild && hasSubscriberGroup(p.Groups, "oxigraph") {
-		rebuild = append(rebuild, "oxigraph")
+	// On a cell the group is "oxigraph@<cell>" (OxigraphGroupName).
+	graphGroup := OxigraphGroupName(p.Config.CellID)
+	if p.Config.Oxigraph.Active() && p.Config.Oxigraph.Rebuild && hasSubscriberGroup(p.Groups, graphGroup) {
+		rebuild = append(rebuild, graphGroup)
 	}
 	return NewManager(ManagerParams{
 		EventStore:  p.EventStore,

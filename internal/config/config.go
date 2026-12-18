@@ -156,6 +156,16 @@ type Config struct {
 	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
 	AccountVisibility string
 
+	// CellID (CELL_ID) names the cell this process is, on an instance whose
+	// accounts are partitioned across processes (cells) that share one
+	// database. Empty — every product's default — means no partition: the
+	// process serves, projects and works for every account, as before. Set,
+	// the process serves, projects and works only for the accounts the
+	// account -> cell record (account_cells) names on it, refuses a request
+	// for any other with 421, and names its knowledge-graph subscriber
+	// "oxigraph@<CellID>" so every cell keeps its own place in the history.
+	CellID string
+
 	// JobInstanceID (WEOS_INSTANCE_ID) names this instance to the background
 	// job leases (application.JobRunner): a process that starts again takes
 	// back the leases its own instance left running. Empty means the host name
@@ -1131,6 +1141,9 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
 		c.AccountVisibility = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CELL_ID")); v != "" {
+		c.CellID = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WEOS_INSTANCE_ID")); v != "" {
 		c.JobInstanceID = v

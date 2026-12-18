@@ -192,6 +192,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	var refreshRepo weosoauth.RefreshTokenRepository
 	var nativeSessions *handlers.NativeSessionIssuer
 	var accountFence *application.AccountFence
+	var partition application.AccountPartition
 
 	registry := presets.NewDefaultRegistry()
 
@@ -234,6 +235,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		fx.Populate(&notificationService),
 		fx.Populate(&erasureService, &erasureLocks, &memberQuery, &memberDirectory, &resourceRepo),
 		fx.Populate(&accountFence),
+		fx.Populate(&partition),
 	}
 	fxOpts = append(fxOpts, extra...)
 	app := fx.New(fxOpts...)
@@ -272,6 +274,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 
 	e := echo.New()
 	e.HideBanner = true
+
+	// A cell (CELL_ID) refuses, 421, an authenticated request for an account
+	// it does not hold, before any route runs (docs: shared-instance cells).
+	if partition != nil && partition.Cell() != "" {
+		e.Use(apimw.CellGuard(partition, sessionManager, jwtService, logger))
+	}
 
 	e.Use(apimw.Static(apimw.StaticConfig{
 		Filesystem: web.StaticFS(),

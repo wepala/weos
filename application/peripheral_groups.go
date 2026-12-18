@@ -44,6 +44,10 @@ type OxigraphGroupParams struct {
 	Stores     repositories.KnowledgeGraphStores
 	TypeRepo   repositories.ResourceTypeRepository
 	Logger     entities.Logger
+	// Partition, on a cell (CELL_ID), names the group "oxigraph@<cell>" and
+	// keeps the projector to the cell's own accounts (decision 3B). Absent,
+	// or with no CELL_ID, the group is "oxigraph" and projects every account.
+	Partition AccountPartition `optional:"true"`
 }
 
 // ProvideOxigraphGroup contributes the "oxigraph" subscriber group when the
@@ -57,9 +61,13 @@ func ProvideOxigraphGroup(p OxigraphGroupParams) []SubscriberGroup {
 			"knowledge graph: store inactive, oxigraph subscriber not registered")
 		return nil
 	}
-	proj := newOxigraphProjector(p.EventStore, p.Stores, p.TypeRepo, p.Logger)
+	cell := ""
+	if p.Partition != nil {
+		cell = p.Partition.Cell()
+	}
+	proj := newOxigraphProjector(p.EventStore, partitionStores(p.Stores, p.Partition), p.TypeRepo, p.Logger)
 	return []SubscriberGroup{{
-		Name:    "oxigraph",
+		Name:    OxigraphGroupName(cell),
 		Handler: proj.handle,
 		// `worker checkpoint reset oxigraph --truncate` (and OXIGRAPH_REBUILD)
 		// clear the graph(s) so the replay rebuilds from empty. In per-account

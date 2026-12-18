@@ -104,11 +104,14 @@ type JobRun struct {
 type JobRunner struct {
 	leases   repositories.JobLeaseRepository
 	accounts repositories.AccountFenceReader
-	logger   entities.Logger
-	holder   string
-	instance string
-	bootedAt time.Time
-	ttl      time.Duration
+	// partition, when set, keeps ForEachAccount to this cell's accounts
+	// (CELL_ID): jobs and bank pulls on a cell touch only its own accounts.
+	partition AccountPartition
+	logger    entities.Logger
+	holder    string
+	instance  string
+	bootedAt  time.Time
+	ttl       time.Duration
 
 	reclaimOnce sync.Once
 	reclaimed   []repositories.JobLease
@@ -288,6 +291,10 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 	accounts, err := r.accounts.AccountsWithMembers(ctx)
 	if err != nil {
 		return run, fmt.Errorf("%s: list the accounts: %w", job, err)
+	}
+	accounts, err = r.onThisCell(ctx, accounts)
+	if err != nil {
+		return run, fmt.Errorf("%s: read which accounts are on this cell: %w", job, err)
 	}
 	for _, account := range accounts {
 		if err := ctx.Err(); err != nil {
@@ -501,3 +508,28 @@ func runGuarded(ctx context.Context, fn func(ctx context.Context) error) (err er
 }
 
 var errJobPanicked = errors.New("the job panicked")
+
+// WithPartition keeps ForEachAccount to the accounts the partition holds.
+func (r *JobRunner) WithPartition(p AccountPartition) *JobRunner {
+	r.partition = p
+	return r
+}
+
+// onThisCell keeps the accounts this cell holds; every account when the
+// instance is not partitioned.
+func (r *JobRunner) onThisCell(ctx context.Context, accounts []string) ([]string, error) {
+	if r.partition == nil || r.partition.Cell() == "" {
+		return accounts, nil
+	}
+	kept := accounts[:0:0]
+	for _, account := range accounts {
+		holds, err := r.partition.Holds(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		if holds {
+			kept = append(kept, account)
+		}
+	}
+	return kept, nil
+}

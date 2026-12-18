@@ -1,0 +1,176 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+package application
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+)
+
+// memCells is an in-memory account -> cell record.
+type memCells struct {
+	mu    sync.Mutex
+	cells map[string]string
+	reads int
+}
+
+func newMemCells(rows map[string]string) *memCells {
+	m := &memCells{cells: map[string]string{}}
+	for k, v := range rows {
+		m.cells[k] = v
+	}
+	return m
+}
+
+func (m *memCells) CellOf(_ context.Context, account string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reads++
+	c, ok := m.cells[account]
+	return c, ok, nil
+}
+
+func (m *memCells) Record(_ context.Context, account, cell string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.cells[account]; ok {
+		return false, nil
+	}
+	m.cells[account] = cell
+	return true, nil
+}
+
+func (m *memCells) Move(_ context.Context, account, cell string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	from := m.cells[account]
+	m.cells[account] = cell
+	return from, nil
+}
+
+func (m *memCells) RecordUnrecorded(ctx context.Context, ids []string, cell string) (int, error) {
+	n := 0
+	for _, id := range ids {
+		if ok, _ := m.Record(ctx, id, cell); ok {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *memCells) AccountsOn(_ context.Context, cell string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for a, c := range m.cells {
+		if c == cell {
+			out = append(out, a)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func TestAnInstanceWithNoCellHoldsEveryAccount(t *testing.T) {
+	p := allAccounts{}
+	if p.Cell() != "" {
+		t.Fatalf("cell = %q, want none", p.Cell())
+	}
+	if ok, _ := p.Holds(context.Background(), "acct-anything"); !ok {
+		t.Fatal("an unpartitioned instance must hold every account")
+	}
+}
+
+func TestACellHoldsOnlyTheAccountsTheRecordNamesOnIt(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd", "acct-tomas": "q8z3m5vw"})
+	p := NewRecordedCellPartition("n4h7k2qd", cells, 0)
+	cases := map[string]bool{
+		"acct-maya":    true,
+		"acct-tomas":   false, // on the other cell
+		"acct-nobody":  false, // on no cell: refused, never served
+		"":             true,  // a request with no account is left to authentication
+		LocalAccountID: true,
+	}
+	for account, want := range cases {
+		got, err := p.Holds(context.Background(), account)
+		if err != nil || got != want {
+			t.Errorf("Holds(%q) = %v, %v; want %v", account, got, err, want)
+		}
+	}
+}
+
+func TestACellSeesAMoveOnceItsCacheLapses(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd"})
+	p := NewRecordedCellPartition("n4h7k2qd", cells, time.Minute).(*recordedCell)
+	at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return at }
+	if ok, _ := p.Holds(context.Background(), "acct-maya"); !ok {
+		t.Fatal("the cell must hold the account before the move")
+	}
+	_, _ = cells.Move(context.Background(), "acct-maya", "q8z3m5vw")
+	at = at.Add(2 * time.Minute)
+	if ok, _ := p.Holds(context.Background(), "acct-maya"); ok {
+		t.Fatal("the old cell still holds the account after its cache lapsed")
+	}
+}
+
+func TestTheGraphSubscriberIsNamedForItsCell(t *testing.T) {
+	if got := OxigraphGroupName(""); got != "oxigraph" {
+		t.Errorf("unpartitioned group = %q, want oxigraph", got)
+	}
+	if got := OxigraphGroupName("q8z3m5vw"); got != "oxigraph@q8z3m5vw" {
+		t.Errorf("cell group = %q, want oxigraph@q8z3m5vw", got)
+	}
+}
+
+func TestBackgroundWorkOnACellRunsOnlyForItsOwnAccounts(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-a": "n4h7k2qd", "acct-b": "q8z3m5vw", "acct-c": "n4h7k2qd"})
+	for _, tc := range []struct {
+		cell string
+		want []string
+	}{{"n4h7k2qd", []string{"acct-a", "acct-c"}}, {"q8z3m5vw", []string{"acct-b"}}} {
+		runner := NewJobRunner(newMemLeases(), &fenceReader{accounts: []string{"acct-a", "acct-b", "acct-c"}},
+			&errorLog{}, "p-"+tc.cell, tc.cell, time.Minute).
+			WithPartition(NewRecordedCellPartition(tc.cell, cells, 0))
+		var seen []string
+		if _, err := runner.ForEachAccount(context.Background(), "pull", JobOptions{},
+			func(_ context.Context, account string) error {
+				seen = append(seen, account)
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(seen)
+		if len(seen) != len(tc.want) || (len(seen) > 0 && seen[0] != tc.want[0]) || seen[len(seen)-1] != tc.want[len(tc.want)-1] {
+			t.Errorf("cell %s ran for %v, want %v", tc.cell, seen, tc.want)
+		}
+	}
+}
+
+func TestAnUnpartitionedRunnerRunsForEveryAccount(t *testing.T) {
+	runner := NewJobRunner(newMemLeases(), &fenceReader{accounts: []string{"acct-a", "acct-b"}},
+		&errorLog{}, "p1", "host:8080", time.Minute).WithPartition(allAccounts{})
+	n := 0
+	if _, err := runner.ForEachAccount(context.Background(), "pull", JobOptions{},
+		func(context.Context, string) error { n++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("ran for %d accounts, want 2", n)
+	}
+}

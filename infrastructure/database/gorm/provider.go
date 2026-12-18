@@ -119,6 +119,7 @@ func ProvideGormDB(params struct {
 		&weosmodels.FeatureGrant{},
 		&weosmodels.AccountErasure{},
 		&weosmodels.JobLease{},
+		&weosmodels.AccountCell{},
 		&oauth.OAuthClient{},
 		&oauth.OAuthAuthorizationCode{},
 		&oauth.OAuthRefreshToken{},
