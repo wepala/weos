@@ -60,18 +60,31 @@ which is the job the bucket was configured to do.
   decoded, cleaned path before it calls `Open`. Both the refusal and a key the bucket holds no
   object under wrap `services.ErrFileNotFound`, which the route answers `404`, the same body
   as any missing file. Any other error is a `502` "file storage unavailable".
-- The route copies the whole object into a spool under `STORAGE_LOCAL_PATH/.read-through`,
-  checks its size, and only then writes headers, so a cut-short read is a `502`, never a short
-  `200`. The spool is synced, then renamed into the account folder, so the next read is
+- The route copies the whole object into a spool in the account's read-through folder,
+  `STORAGE_LOCAL_PATH/accounts/<account>/.read-through`, checks its size, and only then writes
+  headers, so a cut-short read is a `502`, never a short `200`. The spool sits inside the
+  account's folder, so erasing the account removes it too, even one a crash left behind; it sits
+  outside the `uploads` folder, so the route never serves it, and the local backend's
+  `CountAccountFiles` skips it. The spool is synced, given the bucket object's modification
+  time (so a client resuming with `If-Range` across the first, bucket-served read and a later,
+  cached one gets its range), then renamed into the account folder, so the next read is
   local. The account folder is created before the copy, never after it. Erasure deletes the
   bucket object first and the local folder second, so an erasure that runs while a copy is
   in progress (the bucket had already begun sending) removes the folder, and the rename into
   it then fails: the file does not come back behind the erasure. Creating the folder after
   the copy would bring it back for an erasure at any point during the copy. When the cache
   cannot be written the read is still served, from the spool or a temporary file, and the
-  failure is logged at WARN.
-- Every start empties `.read-through`: a spool there belongs to a read a previous process
-  did not finish, and nothing else removes it.
+  failure is logged at WARN. A local disk that fails during the copy (the cache volume runs
+  out of space) is not a bucket fault: the object is read again into the temporary file. The
+  temporary file's name is removed as soon as it is created, so a process that stops mid-copy
+  leaves nothing in the system temporary directory. When no local spool can take the file the
+  answer is a `500`, not the bucket's `502`.
+- Opening and copying the bucket object is bounded by `STORAGE_READ_THROUGH_TIMEOUT` (one
+  minute by default). A read still running then answers `502` and logs a WARN, instead of
+  holding the request open while the bucket stalls or its client retries. Serving a local copy
+  is not bounded by it.
+- Every start empties each account's `.read-through` folder: a spool there belongs to a read
+  a previous process did not finish, and nothing short of the account's erasure removes it.
 - Flat files from before account folders never read through. They were never written under a
   bucket key the route can name.
 - A composite whose primary cannot read (the local backend first) answers `Open` with
@@ -106,9 +119,15 @@ file.
 - The cache is never evicted. A file for an account that has left the instance stays until
   the account is erased on that instance or the disk is replaced.
 - A missing file in the caller's own account now costs one bucket round trip before its `404`.
-- The first serve of a file reports the bucket's last-modified time; later, local serves
-  report the cache file's. Responses carry `Cache-Control: private, no-store`, so nothing
+- Every serve of a file reports the bucket's last-modified time: the cached copy is given
+  it before it is kept. Responses carry `Cache-Control: private, no-store`, so nothing
   caches on it.
+- Erasure removes the local folder on the instance that runs it. An account served from more
+  than one upload disk, at once or one after the other, keeps whatever another disk holds:
+  the uploads it received there and the files it read through there. This predates the read
+  route reading the bucket — an upload always left a copy on the disk that received it — and
+  is not something the route can see, because it cannot know which other disks will serve the
+  account. Reaching every disk is the erasure's job, and is tracked separately.
 - The erasure window is not zero: an erasure that deletes both the bucket object and the
   local folder after the bucket has begun answering the read but before the folder is
   created — inside the bucket's time to first byte — can still leave one cached file.

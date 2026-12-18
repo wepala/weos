@@ -7,12 +7,12 @@ import (
 	"testing"
 )
 
-// A read-through spool a crashed process left behind is removed when the
-// server starts, and nothing else in the upload folder is touched. Finding
-// wm-0ym608 (a).
+// A read-through spool a crashed process left behind in an account's
+// read-through folder is removed when the server starts, and nothing else in
+// the upload folder is touched. Finding wm-0ym608 (a).
 func TestServe_StartSweepsLeftoverReadThroughSpools(t *testing.T) {
 	cfg := erasureTestConfig(t)
-	leftover := filepath.Join(cfg.Storage.LocalPath, ".read-through", "2AbcHalfWritten")
+	leftover := filepath.Join(cfg.Storage.LocalPath, "accounts", "acct_1", ".read-through", "2AbcHalfWritten")
 	kept := filepath.Join(cfg.Storage.LocalPath, "accounts", "acct_1", "uploads", "id-statement.pdf")
 	for _, file := range []string{leftover, kept} {
 		if err := os.MkdirAll(filepath.Dir(file), 0o750); err != nil {

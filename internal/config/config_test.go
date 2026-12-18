@@ -647,3 +647,29 @@ func TestLoadFromEnv_JobLeaseSettings(t *testing.T) {
 		t.Fatalf("ttl %v, ignored %q from JOB_LEASE_TTL=2ns; want 0, recorded", c.JobLeaseTTL, c.JobLeaseTTLIgnored)
 	}
 }
+
+func TestLoadFromEnvironment_StorageReadThroughTimeout(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", DefaultStorageReadThroughTimeout},
+		{"90s", 90 * time.Second},
+		{" 2m ", 2 * time.Minute},
+		{"0", DefaultStorageReadThroughTimeout},
+		{"-5s", DefaultStorageReadThroughTimeout},
+		{"soon", DefaultStorageReadThroughTimeout},
+		{"30", DefaultStorageReadThroughTimeout}, // a bare number names no unit
+	}
+	for _, c := range cases {
+		t.Run(c.value, func(t *testing.T) {
+			t.Setenv("STORAGE_READ_THROUGH_TIMEOUT", c.value)
+			cfg := Default()
+			cfg.LoadFromEnvironment()
+			if cfg.Storage.ReadThroughTimeout != c.want {
+				t.Errorf("STORAGE_READ_THROUGH_TIMEOUT=%q: ReadThroughTimeout = %s, want %s",
+					c.value, cfg.Storage.ReadThroughTimeout, c.want)
+			}
+		})
+	}
+}

@@ -579,7 +579,21 @@ type StorageConfig struct {
 	// MaxUploadBytes is the maximum allowed upload size in bytes.
 	// Default: 50 MB (52428800)
 	MaxUploadBytes int64
+
+	// ReadThroughTimeout bounds a read of an upload from the bucket when the
+	// local copy is gone: opening the object and copying all of it. A read
+	// that has not finished by then answers 502, instead of holding the
+	// request open while the bucket stalls or its client retries. Reads of a
+	// local copy are not bounded by it. A value that is not a positive Go
+	// duration is ignored.
+	// Default: 1m (DefaultStorageReadThroughTimeout)
+	ReadThroughTimeout time.Duration
 }
+
+// DefaultStorageReadThroughTimeout is StorageConfig.ReadThroughTimeout's
+// default. It leaves a largest upload (50 MB by default) time to arrive from a
+// bucket at under 1 MB/s.
+const DefaultStorageReadThroughTimeout = time.Minute
 
 // OAuthEnabled returns true when at least one OAuth provider is fully
 // configured. The auth registry is gated on this so a binary without
@@ -837,9 +851,10 @@ func Default() Config {
 			DynamicRegistration: false,
 		},
 		Storage: StorageConfig{
-			LocalPath:      "./uploads",
-			S3Region:       "us-east-1",
-			MaxUploadBytes: 50 << 20, // 50 MB
+			LocalPath:          "./uploads",
+			S3Region:           "us-east-1",
+			MaxUploadBytes:     50 << 20, // 50 MB
+			ReadThroughTimeout: DefaultStorageReadThroughTimeout,
 		},
 		Worker: WorkerConfig{
 			RunInProcess:              false,
@@ -1103,6 +1118,11 @@ func (c *Config) LoadFromEnvironment() {
 	if v := os.Getenv("STORAGE_MAX_UPLOAD_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			c.Storage.MaxUploadBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("STORAGE_READ_THROUGH_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.Storage.ReadThroughTimeout = d
 		}
 	}
 

@@ -32,6 +32,10 @@ type fakeStore struct {
 	fail    error // every Open answers this
 	short   bool  // a read promises the object's size and sends half
 	readErr error // every Read of an opened object answers this
+	// stall makes Open, or every Read of an opened object, wait until the
+	// read's context ends and answer its error: a bucket that stops
+	// answering.
+	stallOpen, stallRead bool
 	// duringRead runs once, at the first Read of an opened object: while the
 	// route is copying it.
 	duringRead func()
@@ -39,17 +43,23 @@ type fakeStore struct {
 }
 
 // hookedReader runs hook once, before its first Read, and answers err from
-// every Read when err is set.
+// every Read when err is set. With stall set, every Read waits until stall is
+// done and answers its error.
 type hookedReader struct {
 	io.Reader
-	hook func()
-	err  error
-	once sync.Once
+	hook  func()
+	err   error
+	stall context.Context
+	once  sync.Once
 }
 
 func (r *hookedReader) Read(p []byte) (int, error) {
 	if r.hook != nil {
 		r.once.Do(r.hook)
+	}
+	if r.stall != nil {
+		<-r.stall.Done()
+		return 0, r.stall.Err()
 	}
 	if r.err != nil {
 		return 0, r.err
@@ -87,10 +97,14 @@ func (l *levelLogger) at(level string) []string {
 	return out
 }
 
-func (f *fakeStore) Open(_ context.Context, key string) (*services.StoredFile, error) {
+func (f *fakeStore) Open(ctx context.Context, key string) (*services.StoredFile, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.opened = append(f.opened, key)
+	if f.stallOpen {
+		<-ctx.Done()
+		return nil, fmt.Errorf("open object: %w", ctx.Err())
+	}
 	if f.fail != nil {
 		return nil, f.fail
 	}
@@ -102,12 +116,19 @@ func (f *fakeStore) Open(_ context.Context, key string) (*services.StoredFile, e
 	if f.short {
 		sent = body[:len(body)/2]
 	}
+	reader := &hookedReader{Reader: strings.NewReader(sent), hook: f.duringRead, err: f.readErr}
+	if f.stallRead {
+		reader.stall = ctx
+	}
 	return &services.StoredFile{
-		ReadCloser: io.NopCloser(&hookedReader{Reader: strings.NewReader(sent), hook: f.duringRead, err: f.readErr}),
+		ReadCloser: io.NopCloser(reader),
 		Size:       int64(len(body)),
-		ModTime:    time.Date(2026, 3, 31, 12, 0, 0, 0, time.UTC),
+		ModTime:    storedModTime,
 	}, nil
 }
+
+// storedModTime is when the fake store says it last wrote every object.
+var storedModTime = time.Date(2026, 3, 31, 12, 0, 0, 0, time.UTC)
 
 func (f *fakeStore) opens() []string {
 	f.mu.Lock()
@@ -134,9 +155,18 @@ func readThroughLogged(
 	t *testing.T, dir string, store services.FileReader, logger entities.Logger, accountID, target string,
 ) *httptest.ResponseRecorder {
 	t.Helper()
+	return readThroughRequest(t, readThroughRoute(dir, store, logger, 0, accountID),
+		httptest.NewRequest(http.MethodGet, target, nil))
+}
+
+// readThroughRoute is a read route backed by store, with readTimeout bounding
+// its reads from the store, that treats every caller as acting in accountID.
+func readThroughRoute(
+	dir string, store services.FileReader, logger entities.Logger, readTimeout time.Duration, accountID string,
+) *echo.Echo {
 	e := echo.New()
 	const route = "/api/uploads/files/"
-	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, store, logger),
+	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, store, readTimeout, logger),
 		func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c echo.Context) error {
 				ctx := auth.ContextWithAgent(c.Request().Context(), &auth.Identity{
@@ -148,9 +178,29 @@ func readThroughLogged(
 				return next(c)
 			}
 		})
+	return e
+}
+
+// readThroughRequest sends req to route and returns the response.
+func readThroughRequest(t *testing.T, route *echo.Echo, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+	route.ServeHTTP(rec, req)
 	return rec
+}
+
+// spoolsLeft lists what the read-through folders of acctA and the upload
+// directory's root hold: a read that finished leaves nothing in either.
+func spoolsLeft(dir string) []os.DirEntry {
+	var left []os.DirEntry
+	for _, folder := range []string{
+		filepath.Join(dir, "accounts", "acctA", ".read-through"),
+		filepath.Join(dir, ".read-through"),
+	} {
+		entries, _ := os.ReadDir(folder)
+		left = append(left, entries...)
+	}
+	return left
 }
 
 // assertNothingCached fails when the upload directory holds the file at key
@@ -160,9 +210,8 @@ func assertNothingCached(t *testing.T, dir, key string) {
 	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(key))); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the upload directory holds %s after a failed read (stat error %v)", key, err)
 	}
-	spools, _ := os.ReadDir(filepath.Join(dir, ".read-through"))
-	if len(spools) != 0 {
-		t.Errorf("a spool was left behind: %v", spools)
+	if left := spoolsLeft(dir); len(left) != 0 {
+		t.Errorf("a spool was left behind: %v", left)
 	}
 }
 
@@ -206,9 +255,8 @@ func TestServeUploadedFiles_AReadThroughRefillsTheLocalCache(t *testing.T) {
 	if got := store.opens(); len(got) != 1 {
 		t.Errorf("the store was read %d times, want once: the second read is the cache's", len(got))
 	}
-	spools, _ := os.ReadDir(filepath.Join(dir, ".read-through"))
-	if len(spools) != 0 {
-		t.Errorf("a spool was left behind: %v", spools)
+	if left := spoolsLeft(dir); len(left) != 0 {
+		t.Errorf("a spool was left behind: %v", left)
 	}
 }
 
@@ -323,22 +371,9 @@ func TestServeUploadedFiles_AFlatNameIsNeverReadThrough(t *testing.T) {
 func TestServeUploadedFiles_ARangeIsServedFromAReadThrough(t *testing.T) {
 	dir := t.TempDir()
 	store := &fakeStore{objects: map[string]string{statementKey: statement}}
-	e := echo.New()
-	const route = "/api/uploads/files/"
-	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, store, nopLogger{}),
-		func(next echo.HandlerFunc) echo.HandlerFunc {
-			return func(c echo.Context) error {
-				ctx := auth.ContextWithAgent(c.Request().Context(), &auth.Identity{
-					AgentID: "agent-acctA", AccountIDs: []string{"acctA"}, ActiveAccountID: "acctA",
-				})
-				c.SetRequest(c.Request().WithContext(ctx))
-				return next(c)
-			}
-		})
-	req := httptest.NewRequest(http.MethodGet, route+statementKey, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+statementKey, nil)
 	req.Header.Set("Range", "bytes=0-7")
-	rec := httptest.NewRecorder()
-	e.ServeHTTP(rec, req)
+	rec := readThroughRequest(t, readThroughRoute(dir, store, nopLogger{}, 0, "acctA"), req)
 
 	if rec.Code != http.StatusPartialContent || rec.Body.String() != statement[:8] {
 		t.Errorf("range read = %d %q, want %d %q", rec.Code, rec.Body.String(), http.StatusPartialContent, statement[:8])
@@ -428,9 +463,8 @@ func TestServeUploadedFiles_ACacheWriteThatFailsIsLogged(t *testing.T) {
 	if warns := logger.at("WARN"); len(warns) != 1 || !strings.Contains(warns[0], "could not cache") {
 		t.Errorf("WARN lines = %q, want one saying the upload could not be cached", warns)
 	}
-	spools, _ := os.ReadDir(filepath.Join(dir, ".read-through"))
-	if len(spools) != 0 {
-		t.Errorf("a spool was left behind: %v", spools)
+	if left := spoolsLeft(dir); len(left) != 0 {
+		t.Errorf("a spool was left behind: %v", left)
 	}
 }
 
@@ -481,17 +515,21 @@ func TestServeUploadedFiles_AStoreFaultIsStillAWarning(t *testing.T) {
 	}
 }
 
-// A crash mid-copy leaves a spool in the read-through folder that no request
-// will ever remove. The start sweeps them, and leaves every account's files
-// alone. Finding wm-0ym608 (a).
+// A crash mid-copy leaves a spool in an account's read-through folder that no
+// request will ever remove. The start sweeps them, in every account, and
+// leaves every account's files alone. Finding wm-0ym608 (a).
 func TestSweepReadThroughSpools_RemovesWhatACrashLeftAndNothingElse(t *testing.T) {
 	dir := stageUploadDir(t)
-	spools := filepath.Join(dir, ".read-through")
-	if err := os.MkdirAll(filepath.Join(spools, "nested"), 0o750); err != nil {
-		t.Fatal(err)
+	leftovers := map[string]string{
+		"acctA": "2Abc",
+		"acctB": "nested/2Def",
 	}
-	for _, name := range []string{"2Abc", "nested/2Def"} {
-		if err := os.WriteFile(filepath.Join(spools, filepath.FromSlash(name)), []byte("half a statement"), 0o600); err != nil {
+	for account, name := range leftovers {
+		spool := filepath.Join(dir, "accounts", account, ".read-through", filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(spool), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(spool, []byte("half a statement"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -499,8 +537,11 @@ func TestSweepReadThroughSpools_RemovesWhatACrashLeftAndNothingElse(t *testing.T
 
 	handlers.SweepReadThroughSpools(context.Background(), dir, logger)
 
-	if entries, err := os.ReadDir(spools); err == nil && len(entries) != 0 {
-		t.Errorf("the read-through folder still holds %v", entries)
+	for account := range leftovers {
+		spools := filepath.Join(dir, "accounts", account, ".read-through")
+		if entries, err := os.ReadDir(spools); err == nil && len(entries) != 0 {
+			t.Errorf("%s's read-through folder still holds %v", account, entries)
+		}
 	}
 	if body, err := os.ReadFile(filepath.Join(dir, "accounts", "acctA", "uploads", "idA-lasagna.jpg")); err != nil || string(body) != photoOfA {
 		t.Errorf("an account's file was touched by the sweep: %q, %v", body, err)
@@ -514,10 +555,16 @@ func TestSweepReadThroughSpools_RemovesWhatACrashLeftAndNothingElse(t *testing.T
 }
 
 func TestSweepReadThroughSpools_NothingToSweepIsQuiet(t *testing.T) {
+	emptyReadThrough := func() string {
+		d := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(d, "accounts", "acctA", ".read-through"), 0o750)
+		return d
+	}
 	for name, dir := range map[string]string{
 		"no upload folder yet":  filepath.Join(t.TempDir(), "uploads"),
-		"no read-through yet":   t.TempDir(),
-		"an empty read-through": func() string { d := t.TempDir(); _ = os.Mkdir(filepath.Join(d, ".read-through"), 0o750); return d }(),
+		"no accounts yet":       t.TempDir(),
+		"no read-through yet":   stageUploadDir(t),
+		"an empty read-through": emptyReadThrough(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			logger := &levelLogger{}
@@ -526,5 +573,204 @@ func TestSweepReadThroughSpools_NothingToSweepIsQuiet(t *testing.T) {
 				t.Errorf("logged %q for nothing to sweep", logger.lines)
 			}
 		})
+	}
+}
+
+// A client that resumes a download sends the Last-Modified it was first given
+// in If-Range. The first serve comes from the store and the next from the
+// cache, so the cache must keep the store's time: a different time makes the
+// resume answer 200 with the whole file instead of 206 with the rest.
+func TestServeUploadedFiles_AResumeAcrossTheReadThroughAndTheCacheGetsItsRange(t *testing.T) {
+	dir := t.TempDir()
+	store := &fakeStore{objects: map[string]string{statementKey: statement}}
+	route := readThroughRoute(dir, store, nopLogger{}, 0, "acctA")
+
+	first := readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+statementKey, nil))
+	if first.Code != http.StatusOK {
+		t.Fatalf("first read status = %d, want %d", first.Code, http.StatusOK)
+	}
+	lastModified := first.Header().Get("Last-Modified")
+	if lastModified != storedModTime.Format(http.TimeFormat) {
+		t.Fatalf("first read Last-Modified = %q, want the store's %q", lastModified, storedModTime.Format(http.TimeFormat))
+	}
+
+	resume := httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+statementKey, nil)
+	resume.Header.Set("Range", "bytes=8-")
+	resume.Header.Set("If-Range", lastModified)
+	rec := readThroughRequest(t, route, resume)
+
+	if got := store.opens(); len(got) != 1 {
+		t.Fatalf("the store was read %d times, want once: the resume is the cache's", len(got))
+	}
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != statement[8:] {
+		t.Errorf("resume = %d %q, want %d %q", rec.Code, rec.Body.String(), http.StatusPartialContent, statement[8:])
+	}
+	if got := rec.Header().Get("Last-Modified"); got != lastModified {
+		t.Errorf("cached Last-Modified = %q, want the first read's %q", got, lastModified)
+	}
+}
+
+// When the cache cannot be written, the file is spooled to a temporary file
+// and served once. A process that stops mid-copy must not leave the account's
+// bytes under a name in the temporary directory, where neither the start's
+// sweep nor an erasure looks.
+func TestServeUploadedFiles_AServeOnceSpoolHasNoNameOnDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file keeps its name on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root writes through directory permissions")
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	var named []os.DirEntry
+	store := &fakeStore{objects: map[string]string{statementKey: statement}}
+	store.duringRead = func() {
+		// While the copy runs, as a crash would find it.
+		named, _ = os.ReadDir(tmp)
+	}
+
+	rec := readThroughAs(t, dir, store, "acctA", "/api/uploads/files/"+statementKey)
+
+	if rec.Code != http.StatusOK || rec.Body.String() != statement {
+		t.Fatalf("read = %d %q, want 200 with the file", rec.Code, rec.Body.String())
+	}
+	if len(named) != 0 {
+		t.Errorf("the temporary directory named %v during the copy, want nothing", named)
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Errorf("the temporary directory holds %v after the read", left)
+	}
+}
+
+// A cache volume that fails mid-copy (it ran out of space) is a fault of the
+// local disk, not of the store. The read is not a 502: the file is read again
+// into a temporary file and served once.
+func TestServeUploadedFiles_ACacheDiskThatFailsMidCopyIsServedFromATemporaryFile(t *testing.T) {
+	restore := handlers.FailCacheSpoolWrites(errors.New("no space left on device"))
+	defer restore()
+	t.Setenv("TMPDIR", t.TempDir())
+	dir := t.TempDir()
+	logger := &levelLogger{}
+	store := &fakeStore{objects: map[string]string{statementKey: statement}}
+
+	rec := readThroughLogged(t, dir, store, logger, "acctA", "/api/uploads/files/"+statementKey)
+
+	if rec.Code != http.StatusOK || rec.Body.String() != statement {
+		t.Fatalf("read = %d %q, want 200 with the file", rec.Code, rec.Body.String())
+	}
+	if got := store.opens(); len(got) != 2 {
+		t.Errorf("store reads = %v, want two: the first copy was spent on the failed cache", got)
+	}
+	warns := logger.at("WARN")
+	if len(warns) != 1 || !strings.Contains(warns[0], "could not cache") {
+		t.Errorf("WARN lines = %q, want one saying the upload could not be cached", warns)
+	}
+	for _, line := range warns {
+		if strings.Contains(line, "from the store") && !strings.Contains(line, "could not cache") {
+			t.Errorf("a local disk fault was logged as a store fault: %q", line)
+		}
+	}
+	assertNothingCached(t, dir, statementKey)
+}
+
+// When no local spool can take the file either, the answer is a local
+// storage error, 500, not the 502 that says the store could not be read.
+func TestServeUploadedFiles_NoLocalSpoolIsALocalErrorNotAStoreError(t *testing.T) {
+	restore := handlers.FailCacheSpoolWrites(errors.New("no space left on device"))
+	defer restore()
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "gone"))
+	dir := t.TempDir()
+	logger := &levelLogger{}
+	store := &fakeStore{objects: map[string]string{statementKey: statement}}
+
+	rec := readThroughLogged(t, dir, store, logger, "acctA", "/api/uploads/files/"+statementKey)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "file storage unavailable") {
+		t.Errorf("body = %q, a local disk fault reported as the store's", rec.Body.String())
+	}
+	assertNothingCached(t, dir, statementKey)
+}
+
+// A store that stops answering must not hold the request open until the
+// caller gives up: the read is bounded, and past the bound it is the same 502
+// as any store fault, logged as one.
+func TestServeUploadedFiles_AStalledStoreAnswers502AtTheDeadline(t *testing.T) {
+	cases := map[string]*fakeStore{
+		"stalled while opening": {stallOpen: true, objects: map[string]string{statementKey: statement}},
+		"stalled while copying": {stallRead: true, objects: map[string]string{statementKey: statement}},
+	}
+	for name, store := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			logger := &levelLogger{}
+			route := readThroughRoute(dir, store, logger, 50*time.Millisecond, "acctA")
+
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- readThroughRequest(t, route, httptest.NewRequest(http.MethodGet, "/api/uploads/files/"+statementKey, nil))
+			}()
+			var rec *httptest.ResponseRecorder
+			select {
+			case rec = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the read was still open 10s after a 50ms deadline")
+			}
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			if warns := logger.at("WARN"); len(warns) != 1 {
+				t.Errorf("WARN lines = %q, want the stalled store logged once", warns)
+			}
+			assertNothingCached(t, dir, statementKey)
+		})
+	}
+}
+
+// The deadline bounds only the read from the store. A file the cache holds is
+// served however short it is.
+func TestServeUploadedFiles_TheDeadlineDoesNotBoundALocalRead(t *testing.T) {
+	dir := stageUploadDir(t)
+	store := &fakeStore{objects: map[string]string{}}
+	route := readThroughRoute(dir, store, nopLogger{}, time.Nanosecond, "acctA")
+
+	rec := readThroughRequest(t, route,
+		httptest.NewRequest(http.MethodGet, "/api/uploads/files/accounts/acctA/uploads/idA-lasagna.jpg", nil))
+
+	if rec.Code != http.StatusOK || rec.Body.String() != photoOfA {
+		t.Errorf("read = %d %q, want 200 with the local copy", rec.Code, rec.Body.String())
+	}
+}
+
+// A spool sits in its account's folder while the copy runs, so an erasure of
+// the account removes it with everything else: a crash mid-copy cannot leave
+// the account's bytes where the erasure does not look.
+func TestServeUploadedFiles_ASpoolInProgressIsInsideTheAccountFolder(t *testing.T) {
+	dir := t.TempDir()
+	var inAccount []os.DirEntry
+	store := &fakeStore{objects: map[string]string{statementKey: statement}}
+	store.duringRead = func() {
+		inAccount, _ = os.ReadDir(filepath.Join(dir, "accounts", "acctA", ".read-through"))
+	}
+
+	rec := readThroughAs(t, dir, store, "acctA", "/api/uploads/files/"+statementKey)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if len(inAccount) != 1 {
+		t.Errorf("the account's read-through folder held %v during the copy, want the one spool", inAccount)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".read-through")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a read-through folder exists outside every account folder (stat error %v)", err)
 	}
 }

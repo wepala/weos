@@ -814,10 +814,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	const uploadFilesPath = "/uploads/files/"
 	uploadStore, _ := fileService.(application.FileReader)
 	// A read-through spool a previous process left half-written is removed
-	// before the route serves; nothing else ever removes it.
+	// before the route serves; short of the account's erasure, nothing else
+	// removes it.
 	handlers.SweepReadThroughSpools(context.Background(), appCfg.Storage.LocalPath, logger)
 	protected.GET(uploadFilesPath+"*",
-		handlers.ServeUploadedFiles("/api"+uploadFilesPath, appCfg.Storage.LocalPath, uploadStore, logger))
+		handlers.ServeUploadedFiles("/api"+uploadFilesPath, appCfg.Storage.LocalPath, uploadStore,
+			appCfg.Storage.ReadThroughTimeout, logger))
 
 	// MCP + in-app agent routes — registered before dynamic catch-all. Both
 	// share one auth stack (BearerOrSession under OAuth or a trusted issuer,
