@@ -130,6 +130,13 @@ func TestValidateUploadKey(t *testing.T) {
 		{"empty name", "accounts/acct_1/uploads/", true},
 		{"unsafe name", "accounts/acct_1/uploads/id-a b.jpg", true},
 		{"uppercase prefix", "ACCOUNTS/acct_1/uploads/id-a.jpg", true},
+		{"an ID with hyphens", "accounts/acct_1/uploads/fixed-id-123-My_Photo.jpg", false},
+		{"a name that starts with a hyphen", "accounts/acct_1/uploads/id--draft.jpg", false},
+		{"no hyphen", "accounts/acct_1/uploads/manifest.json", true},
+		{"no ID", "accounts/acct_1/uploads/-a.jpg", true},
+		{"no filename", "accounts/acct_1/uploads/id-", true},
+		{"a dot before the first hyphen", "accounts/acct_1/uploads/manifest.v2-a.json", true},
+		{"the read-through folder", "accounts/acct_1/.read-through/2Abc", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

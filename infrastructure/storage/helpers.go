@@ -82,11 +82,39 @@ func ValidateUploadKey(key string) error {
 	if err := ValidateAccountID(segments[1]); err != nil {
 		return fmt.Errorf("upload key %q: %w", key, err)
 	}
-	name := segments[3]
-	if name == "." || name == ".." || !storedNameChars.MatchString(name) {
+	if !isStoredName(segments[3]) {
 		return fmt.Errorf("upload key %q names no stored file", key)
 	}
 	return nil
+}
+
+// isStoredName reports whether name has the shape of ObjectKey's last
+// segment, <id>-<safeName>: a nonempty ID (letters, digits, underscores and
+// hyphens, the characters ValidateID allows), a hyphen, and a nonempty
+// sanitized filename. An ID may hold hyphens itself, so the split is not
+// unique; it is enough that one split exists. The first hyphen gives the
+// shortest ID, and an ID never holds a dot, so when the text before the first
+// hyphen has a dot no later hyphen can do better.
+func isStoredName(name string) bool {
+	if !storedNameChars.MatchString(name) {
+		return false
+	}
+	id, safeName, ok := strings.Cut(name, "-")
+	return ok && id != "" && safeName != "" && !strings.Contains(id, ".")
+}
+
+// ReadThroughFolder is the name of the folder, directly under an account's
+// folder, that holds the spools of reads from the bucket still in progress:
+// accounts/<accountID>/.read-through. It sits inside the account's folder so
+// that erasing the account removes a spool a crashed read left behind, and
+// outside its uploads folder so that the read route never serves one. It is
+// not part of the account's stored files: CountAccountFiles skips it.
+const ReadThroughFolder = ".read-through"
+
+// AccountReadThroughFolder returns accounts/<accountID>/.read-through.
+// Validate accountID before calling it.
+func AccountReadThroughFolder(accountID string) string {
+	return AccountFolder(accountID) + "/" + ReadThroughFolder
 }
 
 // AccountFolder returns the folder every one of an account's objects sits
