@@ -45,7 +45,7 @@ func (g grantRefuser) Grant(context.Context, application.GrantPermissionCommand)
 func TestResourcePermissionHandler_AGranteeOutsideTheAccountAnswers422(t *testing.T) {
 	refusal := fmt.Errorf("%w: dana is not a member of account acct-mara, which holds resource urn:note:1",
 		entities.ErrGranteeOutsideAccount)
-	h := NewResourcePermissionHandler(grantRefuser{err: refusal})
+	h := NewResourcePermissionHandler(grantRefuser{err: refusal}, &permissionLog{})
 
 	e := echo.New()
 	req := httptest.NewRequest(http.MethodPost, "/api/resources/urn:note:1/permissions",
@@ -129,7 +129,7 @@ func TestResourcePermissionHandler_AFencedLookupIsNotAServerFailure(t *testing.T
 	for _, tc := range cases {
 		for _, route := range routes {
 			t.Run(tc.name+"/"+route.name, func(t *testing.T) {
-				h := NewResourcePermissionHandler(permissionLookupRefuser{err: tc.err})
+				h := NewResourcePermissionHandler(permissionLookupRefuser{err: tc.err}, &permissionLog{})
 				rec := httptest.NewRecorder()
 				c := echo.New().NewContext(route.req(), rec)
 				c.SetParamNames("id", "agentId")
@@ -142,5 +142,68 @@ func TestResourcePermissionHandler_AFencedLookupIsNotAServerFailure(t *testing.T
 				}
 			})
 		}
+	}
+}
+
+// permissionLog records the Error calls a permission route makes, with their
+// fields, so a test can see that a 500 logged its cause.
+type permissionLog struct {
+	errors []string
+}
+
+func (*permissionLog) Debug(context.Context, string, ...any) {}
+func (*permissionLog) Info(context.Context, string, ...any)  {}
+func (*permissionLog) Warn(context.Context, string, ...any)  {}
+func (l *permissionLog) Error(_ context.Context, msg string, fields ...any) {
+	l.errors = append(l.errors, fmt.Sprint(append([]any{msg}, fields...)...))
+}
+
+// wm-9hth6j review. A membership that cannot be read is a server failure: the
+// route answers 500 with a generic sentence and logs the cause. The body never
+// carries the person's urn, the account id or the database's own text.
+func TestResourcePermissionHandler_AServerFailureKeepsItsDetailOutOfTheBody(t *testing.T) {
+	failure := fmt.Errorf("read the role of urn:person:dana in account acct-mara: %w",
+		fmt.Errorf("pq: connection refused to db-host"))
+	routes := []struct {
+		name string
+		call func(h *ResourcePermissionHandler, c echo.Context) error
+		req  func() *http.Request
+	}{
+		{"grant", (*ResourcePermissionHandler).Grant, func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/api/resources/urn:note:1/permissions",
+				strings.NewReader(`{"agent_id":"dana","actions":["read"]}`))
+			r.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			return r
+		}},
+		{"revoke", (*ResourcePermissionHandler).Revoke, func() *http.Request {
+			return httptest.NewRequest(http.MethodDelete, "/api/resources/urn:note:1/permissions/dana", nil)
+		}},
+		{"list", (*ResourcePermissionHandler).List, func() *http.Request {
+			return httptest.NewRequest(http.MethodGet, "/api/resources/urn:note:1/permissions", nil)
+		}},
+	}
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			log := &permissionLog{}
+			h := NewResourcePermissionHandler(permissionLookupRefuser{err: failure}, log)
+			rec := httptest.NewRecorder()
+			c := echo.New().NewContext(route.req(), rec)
+			c.SetParamNames("id", "agentId")
+			c.SetParamValues("urn:note:1", "dana")
+			if err := route.call(h, c); err != nil {
+				t.Fatalf("handler returned error: %v", err)
+			}
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("code = %d, want 500: %s", rec.Code, rec.Body.String())
+			}
+			for _, leak := range []string{"urn:person:dana", "acct-mara", "pq:", "db-host"} {
+				if strings.Contains(rec.Body.String(), leak) {
+					t.Errorf("the body %s holds %q", rec.Body.String(), leak)
+				}
+			}
+			if len(log.errors) != 1 || !strings.Contains(log.errors[0], "db-host") {
+				t.Errorf("logged errors = %q; want one that carries the cause", log.errors)
+			}
+		})
 	}
 }

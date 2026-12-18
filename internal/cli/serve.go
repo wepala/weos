@@ -903,7 +903,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	}
 
 	// Permission routes — registered before dynamic catch-all
-	permHandler := handlers.NewResourcePermissionHandler(resourcePermService)
+	permHandler := handlers.NewResourcePermissionHandler(resourcePermService, logger)
 	protected.POST("/:typeSlug/:id/permissions", permHandler.Grant)
 	protected.GET("/:typeSlug/:id/permissions", permHandler.List)
 	protected.DELETE("/:typeSlug/:id/permissions/:agentId", permHandler.Revoke)
