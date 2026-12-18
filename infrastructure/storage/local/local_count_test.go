@@ -72,3 +72,32 @@ func TestCountAccountFiles_RefusesUnsafeAccount(t *testing.T) {
 		t.Fatal("CountAccountFiles() accepted an account id that climbs out of the folder")
 	}
 }
+
+// A read from the bucket spools into the account's read-through folder while
+// it copies. That spool is not a file the account stored, so the count must
+// not see it: an adoption refused for a read in progress would be refused for
+// nothing the account holds.
+func TestCountAccountFiles_SkipsTheReadThroughFolder(t *testing.T) {
+	dir := t.TempDir()
+	svc := local.New(dir, "/api/uploads/files", nopLogger{})
+	ctx := context.Background()
+	params := services.UploadParams{Filename: "photo.jpg", ContentType: "image/jpeg", AccountID: "acct_1"}
+	if _, err := svc.Upload(ctx, params, strings.NewReader("a photo")); err != nil {
+		t.Fatalf("Upload() error: %v", err)
+	}
+	spools := filepath.Join(dir, "accounts", "acct_1", ".read-through")
+	if err := os.MkdirAll(spools, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spools, "2Abc"), []byte("half a statement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := svc.(services.AccountFileCounter).CountAccountFiles(ctx, "acct_1")
+	if err != nil {
+		t.Fatalf("CountAccountFiles() error: %v", err)
+	}
+	if got != 1 {
+		t.Errorf("CountAccountFiles(acct_1) = %d, want 1: a spool in progress is not a stored file", got)
+	}
+}

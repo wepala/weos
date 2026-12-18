@@ -126,15 +126,21 @@ func (s *localFileService) DeleteAccountFolder(ctx context.Context, accountID st
 // CountAccountFiles counts every file below <basePath>/accounts/<accountID>.
 // A folder that is not there holds none. Anything that is not a directory
 // counts, a symlink included: it is something stored in the account's folder.
+// The account's read-through folder is skipped: it holds only copies from the
+// bucket still in progress, never a file of the account's own.
 func (s *localFileService) CountAccountFiles(_ context.Context, accountID string) (int, error) {
 	if err := storage.ValidateAccountID(accountID); err != nil {
 		return 0, fmt.Errorf("invalid account ID: %w", err)
 	}
 	folder := filepath.Join(s.basePath, filepath.FromSlash(storage.AccountFolder(accountID)))
+	spools := filepath.Join(folder, storage.ReadThroughFolder)
 	n := 0
-	err := filepath.WalkDir(folder, func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(folder, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if d.IsDir() && p == spools {
+			return fs.SkipDir
 		}
 		if !d.IsDir() {
 			n++

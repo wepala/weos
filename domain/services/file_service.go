@@ -17,7 +17,9 @@ package services
 
 import (
 	"context"
+	"errors"
 	"io"
+	"time"
 )
 
 // UploadParams holds parameters for an upload operation.
@@ -70,4 +72,38 @@ type AccountFileCounter interface {
 	// to others returns the largest count any of them reports, since they hold
 	// copies of the same files, and fails when any of them cannot answer.
 	CountAccountFiles(ctx context.Context, accountID string) (int, error)
+}
+
+// ErrFileNotFound is what a FileReader reports when the store holds no object
+// under the key asked for. A caller tells it apart from a store it could not
+// reach with errors.Is: the first is a missing file, the second is not.
+var ErrFileNotFound = errors.New("stored file not found")
+
+// StoredFile is an open read of a file a FileReader holds. The caller closes
+// it.
+type StoredFile struct {
+	io.ReadCloser
+	// Size is how many bytes the read will yield, or -1 when the store did
+	// not say. A read that yields fewer was cut short.
+	Size int64
+	// ModTime is when the store last wrote the object; zero when it did not
+	// say.
+	ModTime time.Time
+}
+
+// FileReader is implemented by a FileService whose store of record is not the
+// serving machine's own disk — a bucket — and that can read a file back from
+// it (docs/decisions/uploads-bucket-is-store-of-record.md: the bucket is the
+// store of record and the local upload directory is a cache in front of it).
+// The read route uses it when the local directory has no copy. Like
+// AccountFileCounter it is an interface of its own; a caller type-asserts for
+// it. The local backend does not implement it: on a local-only instance the
+// directory the read route already serves from is the store of record.
+type FileReader interface {
+	// Open reads the object stored under key, an upload's key as ObjectKey
+	// builds it: accounts/<accountID>/uploads/<id>-<name>. A key of any other
+	// shape is refused without asking the store. Both that refusal and a key
+	// the store holds no object under answer an error wrapping
+	// ErrFileNotFound — never an empty read.
+	Open(ctx context.Context, key string) (*StoredFile, error)
 }

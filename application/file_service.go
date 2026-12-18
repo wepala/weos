@@ -25,3 +25,9 @@ type UploadParams = services.UploadParams
 
 // UploadResult is the application-layer alias for the domain UploadResult type.
 type UploadResult = services.UploadResult
+
+// FileReader is the application-layer alias for the domain FileReader interface.
+type FileReader = services.FileReader
+
+// StoredFile is the application-layer alias for the domain StoredFile type.
+type StoredFile = services.StoredFile

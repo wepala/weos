@@ -29,6 +29,9 @@ const maxFilenameLength = 200
 var (
 	unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 	safeIDChars = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	// storedNameChars is every character ObjectKey's last segment can hold: a
+	// validated ID, a hyphen, and a sanitized filename.
+	storedNameChars = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // ValidateID checks that a caller-supplied ID contains only safe characters
@@ -64,6 +67,59 @@ func ValidateAccountID(accountID string) error {
 // and id, and sanitize the name, before calling it.
 func ObjectKey(accountID, id, safeName string) string {
 	return AccountFolder(accountID) + "/uploads/" + id + "-" + safeName
+}
+
+// ValidateUploadKey checks that key has the shape ObjectKey builds,
+// accounts/<accountID>/uploads/<name>, with a valid account ID and a name
+// made only of the characters an ID and a sanitized filename hold. A backend
+// that reads by key checks it first, so a read can only ever reach an
+// account's upload, never another object in the bucket.
+func ValidateUploadKey(key string) error {
+	segments := strings.Split(key, "/")
+	if len(segments) != 4 || segments[0] != "accounts" || segments[2] != "uploads" {
+		return fmt.Errorf("upload key %q is not accounts/<account>/uploads/<name>", key)
+	}
+	if err := ValidateAccountID(segments[1]); err != nil {
+		return fmt.Errorf("upload key %q: %w", key, err)
+	}
+	if !isStoredName(segments[3]) {
+		return fmt.Errorf("upload key %q names no stored file", key)
+	}
+	return nil
+}
+
+// isStoredName reports whether name has the shape of ObjectKey's last
+// segment, <id>-<safeName>: an ID ValidateID accepts, a hyphen, and a
+// nonempty sanitized filename. An ID may hold hyphens itself, even as its
+// first character, so the separator is a hyphen after the first character,
+// and the split is not unique; it is enough that one split exists. The first
+// such hyphen gives the shortest ID and the longest filename, so when that
+// split fails no later one can do better: a longer ID holds every character
+// the shorter one did.
+func isStoredName(name string) bool {
+	if !storedNameChars.MatchString(name) {
+		return false
+	}
+	sep := strings.IndexByte(name[1:], '-')
+	if sep < 0 {
+		return false
+	}
+	id, safeName := name[:sep+1], name[sep+2:]
+	return safeName != "" && ValidateID(id) == nil
+}
+
+// ReadThroughFolder is the name of the folder, directly under an account's
+// folder, that holds the spools of reads from the bucket still in progress:
+// accounts/<accountID>/.read-through. It sits inside the account's folder so
+// that erasing the account removes a spool a crashed read left behind, and
+// outside its uploads folder so that the read route never serves one. It is
+// not part of the account's stored files: CountAccountFiles skips it.
+const ReadThroughFolder = ".read-through"
+
+// AccountReadThroughFolder returns accounts/<accountID>/.read-through.
+// Validate accountID before calling it.
+func AccountReadThroughFolder(accountID string) string {
+	return AccountFolder(accountID) + "/" + ReadThroughFolder
 }
 
 // AccountFolder returns the folder every one of an account's objects sits

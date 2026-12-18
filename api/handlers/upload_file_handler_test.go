@@ -62,7 +62,7 @@ func serveAs(t *testing.T, dir, accountID, target string) *httptest.ResponseReco
 		}
 	}
 	const route = "/api/uploads/files/"
-	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, nopLogger{}), withAccount)
+	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, nil, 0, nopLogger{}), withAccount)
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
 	return rec
@@ -100,7 +100,7 @@ func TestServeUploadedFiles_ServesAtThePrefixItIsMountedAt(t *testing.T) {
 	dir := stageUploadDir(t)
 	const route = "/base/files/"
 	e := echo.New()
-	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, nopLogger{}), func(next echo.HandlerFunc) echo.HandlerFunc {
+	e.GET(route+"*", handlers.ServeUploadedFiles(route, dir, nil, 0, nopLogger{}), func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			ctx := auth.ContextWithAgent(c.Request().Context(), &auth.Identity{
 				AgentID:         "agent-acctB",

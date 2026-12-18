@@ -174,3 +174,21 @@ func (c *compositeFileService) CountAccountFiles(ctx context.Context, accountID 
 	}
 	return most, nil
 }
+
+// Open reads the file from the primary, the store of record. The secondaries
+// are not asked: the read route opens the local copy itself and calls Open
+// only when that copy is not there, so a secondary has nothing left to give.
+//
+// A primary that cannot read a file back — a composite built with the local
+// backend first — holds nothing the read route has not already looked for, so
+// Open answers an error wrapping services.ErrFileNotFound. The route then
+// answers a missing file with the same 404 a local-only instance gives, not
+// with the 502 of a store it could not reach.
+func (c *compositeFileService) Open(ctx context.Context, key string) (*services.StoredFile, error) {
+	reader, ok := c.primary.(services.FileReader)
+	if !ok {
+		return nil, fmt.Errorf("%w: the primary storage backend %T cannot read a file back",
+			services.ErrFileNotFound, c.primary)
+	}
+	return reader.Open(ctx, key)
+}

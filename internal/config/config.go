@@ -556,11 +556,20 @@ type StorageConfig struct {
 	LocalPath string
 
 	// GCSBucket is the Google Cloud Storage bucket name.
-	// When set, the GCS backend is activated as the primary storage.
+	// When set, the GCS backend is activated as the primary storage: the
+	// bucket is the store of record and LocalPath a read-through cache in front
+	// of it. The instance's identity needs storage.objects.create, .list,
+	// .delete and .get on the bucket — .get is what reads a file back when the
+	// local copy is gone (roles/storage.objectAdmin carries all four).
 	GCSBucket string
 
 	// S3Bucket is the AWS S3 bucket name.
-	// When set (and GCSBucket is empty), the S3 backend is activated as the primary storage.
+	// When set (and GCSBucket is empty), the S3 backend is activated as the primary
+	// storage, with LocalPath a read-through cache in front of it. The instance's
+	// identity needs s3:PutObject, s3:DeleteObject and s3:GetObject on the
+	// bucket's objects and s3:ListBucket on the bucket. Without s3:ListBucket a
+	// read of a missing key answers 403 AccessDenied, which the read route
+	// answers 502, not 404.
 	S3Bucket string
 
 	// S3Region is the AWS region for the S3 bucket.
@@ -570,7 +579,21 @@ type StorageConfig struct {
 	// MaxUploadBytes is the maximum allowed upload size in bytes.
 	// Default: 50 MB (52428800)
 	MaxUploadBytes int64
+
+	// ReadThroughTimeout bounds a read of an upload from the bucket when the
+	// local copy is gone: opening the object and copying all of it. A read
+	// that has not finished by then answers 502, instead of holding the
+	// request open while the bucket stalls or its client retries. Reads of a
+	// local copy are not bounded by it. A value that is not a positive Go
+	// duration is ignored.
+	// Default: 1m (DefaultStorageReadThroughTimeout)
+	ReadThroughTimeout time.Duration
 }
+
+// DefaultStorageReadThroughTimeout is StorageConfig.ReadThroughTimeout's
+// default. It leaves a largest upload (50 MB by default) time to arrive from a
+// bucket at under 1 MB/s.
+const DefaultStorageReadThroughTimeout = time.Minute
 
 // OAuthEnabled returns true when at least one OAuth provider is fully
 // configured. The auth registry is gated on this so a binary without
@@ -828,9 +851,10 @@ func Default() Config {
 			DynamicRegistration: false,
 		},
 		Storage: StorageConfig{
-			LocalPath:      "./uploads",
-			S3Region:       "us-east-1",
-			MaxUploadBytes: 50 << 20, // 50 MB
+			LocalPath:          "./uploads",
+			S3Region:           "us-east-1",
+			MaxUploadBytes:     50 << 20, // 50 MB
+			ReadThroughTimeout: DefaultStorageReadThroughTimeout,
 		},
 		Worker: WorkerConfig{
 			RunInProcess:              false,
@@ -1094,6 +1118,11 @@ func (c *Config) LoadFromEnvironment() {
 	if v := os.Getenv("STORAGE_MAX_UPLOAD_BYTES"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			c.Storage.MaxUploadBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("STORAGE_READ_THROUGH_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.Storage.ReadThroughTimeout = d
 		}
 	}
 

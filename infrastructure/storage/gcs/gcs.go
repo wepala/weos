@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync/atomic"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/segmentio/ksuid"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 
 	gcsstorage "cloud.google.com/go/storage"
@@ -170,4 +172,37 @@ func (s *gcsFileService) CountAccountFiles(ctx context.Context, accountID string
 		}
 		n++
 	}
+}
+
+// Open reads the object stored under key. A key that is not an account's
+// upload is answered without asking the bucket, and that answer and a key the
+// bucket holds no object under both wrap services.ErrFileNotFound.
+//
+// The read needs storage.objects.get on the bucket (roles/storage.objectViewer
+// carries it; roles/storage.objectAdmin does too). Uploads and erasure never
+// needed it, so a role written for them alone can lack it, and nothing fails
+// until a local copy is gone. A read the bucket denies is not a missing file:
+// it stays a failure, and its error names the permission.
+func (s *gcsFileService) Open(ctx context.Context, key string) (*services.StoredFile, error) {
+	if err := storage.ValidateUploadKey(key); err != nil {
+		// No upload is ever stored under a key of another shape.
+		return nil, fmt.Errorf("%w: %w", services.ErrFileNotFound, err)
+	}
+	r, err := s.client.Bucket(s.bucket).Object(key).NewReader(ctx)
+	if errors.Is(err, gcsstorage.ErrObjectNotExist) {
+		return nil, fmt.Errorf("%w: GCS object %s", services.ErrFileNotFound, key)
+	}
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusForbidden {
+		return nil, fmt.Errorf("read GCS object %s: denied; the instance's identity needs "+
+			"storage.objects.get on bucket %s: %w", key, s.bucket, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read GCS object %s: %w", key, err)
+	}
+	return &services.StoredFile{
+		ReadCloser: r,
+		Size:       r.Remain(),
+		ModTime:    r.Attrs.LastModified,
+	}, nil
 }
