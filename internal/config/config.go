@@ -556,11 +556,20 @@ type StorageConfig struct {
 	LocalPath string
 
 	// GCSBucket is the Google Cloud Storage bucket name.
-	// When set, the GCS backend is activated as the primary storage.
+	// When set, the GCS backend is activated as the primary storage: the
+	// bucket is the store of record and LocalPath a read-through cache in front
+	// of it. The instance's identity needs storage.objects.create, .list,
+	// .delete and .get on the bucket — .get is what reads a file back when the
+	// local copy is gone (roles/storage.objectAdmin carries all four).
 	GCSBucket string
 
 	// S3Bucket is the AWS S3 bucket name.
-	// When set (and GCSBucket is empty), the S3 backend is activated as the primary storage.
+	// When set (and GCSBucket is empty), the S3 backend is activated as the primary
+	// storage, with LocalPath a read-through cache in front of it. The instance's
+	// identity needs s3:PutObject, s3:DeleteObject and s3:GetObject on the
+	// bucket's objects and s3:ListBucket on the bucket. Without s3:ListBucket a
+	// read of a missing key answers 403 AccessDenied, which the read route
+	// answers 502, not 404.
 	S3Bucket string
 
 	// S3Region is the AWS region for the S3 bucket.

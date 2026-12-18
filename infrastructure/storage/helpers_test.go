@@ -109,3 +109,34 @@ func TestValidateAccountID(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateUploadKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		key     string
+		wantErr bool
+	}{
+		{"what ObjectKey builds", storage.ObjectKey("acct_1", "fixed-id-123", storage.SanitizeFilename("My Photo.jpg")), false},
+		{"empty", "", true},
+		{"leading slash", "/accounts/acct_1/uploads/id-a.jpg", true},
+		{"flat legacy name", "id-a.jpg", true},
+		{"another prefix", "uploads/id-a.jpg", true},
+		{"no uploads segment", "accounts/acct_1/id-a.jpg", true},
+		{"nested name", "accounts/acct_1/uploads/x/id-a.jpg", true},
+		{"unsafe account", "accounts/a.b/uploads/id-a.jpg", true},
+		{"empty account", "accounts//uploads/id-a.jpg", true},
+		{"dot-dot name", "accounts/acct_1/uploads/..", true},
+		{"dot name", "accounts/acct_1/uploads/.", true},
+		{"empty name", "accounts/acct_1/uploads/", true},
+		{"unsafe name", "accounts/acct_1/uploads/id-a b.jpg", true},
+		{"uppercase prefix", "ACCOUNTS/acct_1/uploads/id-a.jpg", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := storage.ValidateUploadKey(tt.key)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateUploadKey(%q) error = %v, wantErr %v", tt.key, err, tt.wantErr)
+			}
+		})
+	}
+}

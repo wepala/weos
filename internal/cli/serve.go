@@ -807,10 +807,17 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	protected.POST("/uploads", uploadHandler.Upload)
 
 	// The read route strips its mount path from the request path, so the
-	// registration and the handler take it from this one constant.
+	// registration and the handler take it from this one constant. With a
+	// bucket configured the file service can read a file back, and the local
+	// directory becomes a cache in front of the bucket; local-only storage
+	// cannot, so the route serves the directory alone.
 	const uploadFilesPath = "/uploads/files/"
+	uploadStore, _ := fileService.(application.FileReader)
+	// A read-through spool a previous process left half-written is removed
+	// before the route serves; nothing else ever removes it.
+	handlers.SweepReadThroughSpools(context.Background(), appCfg.Storage.LocalPath, logger)
 	protected.GET(uploadFilesPath+"*",
-		handlers.ServeUploadedFiles("/api"+uploadFilesPath, appCfg.Storage.LocalPath, logger))
+		handlers.ServeUploadedFiles("/api"+uploadFilesPath, appCfg.Storage.LocalPath, uploadStore, logger))
 
 	// MCP + in-app agent routes — registered before dynamic catch-all. Both
 	// share one auth stack (BearerOrSession under OAuth or a trusted issuer,

@@ -31,3 +31,4 @@ Architecture Decision Records (ADRs) capture significant technical decisions mad
 | [A Synchronous Projection Runs Detached From the Request, Under a Time Bound, and Logs Its Failure]({% link decisions/synchronous-projection-detached-and-bounded.md %}) | Accepted (Implemented) | 2026-12-01 |
 | [Memory Consolidation Checkpoints At-Least-Once, So Its Model Call Does Not Hold the SQLite Writer]({% link decisions/consolidation-checkpoints-at-least-once.md %}) | Accepted (Implemented) | 2026-12-04 |
 | [A Batch of Resource Writes Shares One Transaction per Chunk, With Its Projections]({% link decisions/resource-write-batch.md %}) | Accepted (Implemented) | 2026-12-05 |
+| [The Upload Bucket Is the Store of Record, and the Local Upload Folder Is a Read-Through Cache]({% link decisions/uploads-bucket-is-store-of-record.md %}) | Accepted (Implemented) | 2026-12-18 |

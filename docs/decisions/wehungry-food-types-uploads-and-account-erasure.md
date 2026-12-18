@@ -10,6 +10,7 @@ nav_order: 10
 **Status:** Accepted (plan gate `wm-mol-5061`, 2026-09-10) — built on three stacked branches, not yet merged
 **Revised:** 2026-09-10 — brought up to date with the approver's answers to four findings (`wm-4nc8w` revised the design; `wm-8m547`, `wm-1lbdz` and `wm-tqi1q` let it stand) and with what the stories built: story 1 at `5cd7ec96`, story 2 at `0888ac28`, story 3 at `f94969e3`. Two answers are not yet in the code at those commits: the person-neutral descriptions and the golden comparison without descriptions (`wm-4nc8w`), and the deletion of surviving members' session rows (`wm-1lbdz`; scenario 17 already expects it). This is a revision of the same decision, not a superseding record.
 **Date:** 2026-09-10
+**Amended by:** [The Upload Bucket Is the Store of Record]({% link decisions/uploads-bucket-is-store-of-record.md %}) — the read route now reads a file the local folder lacks back from the bucket (`wm-jg83b3`, closing `wm-5fu7t`)
 **Tracking:** beads `wm-kb6sg` (stories `wm-kb6sg.1`, `wm-kb6sg.2`, `wm-kb6sg.3`); epic issue [wepala/wehungry#1](https://github.com/wepala/wehungry/issues/1)
 
 ## Context and Problem Statement

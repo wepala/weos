@@ -17,6 +17,7 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	s3sdk "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/segmentio/ksuid"
 	"golang.org/x/sync/errgroup"
 )
@@ -211,4 +213,74 @@ func (s *s3FileService) deleteBatch(ctx context.Context, keys []types.ObjectIden
 			len(out.Errors), len(keys), strings.Join(failed, "; "))
 	}
 	return len(keys), nil
+}
+
+// Open reads the object stored under key. A key that is not an account's
+// upload is answered without asking the bucket, and that answer and a key the
+// bucket holds no object under both wrap services.ErrFileNotFound.
+//
+// The read needs s3:GetObject on the bucket's objects. Uploads and erasure
+// never needed it, so a policy written for them alone can lack it, and nothing
+// fails until a local copy is gone. Without s3:ListBucket on the bucket, S3
+// answers a key it holds no object under with 403 AccessDenied, not NoSuchKey,
+// so a missing file is then a failure, not a 404. AccessDenied is deliberately
+// not read as a missing file: that would hide a real permission fault behind a
+// 404. Its error names both permissions instead.
+func (s *s3FileService) Open(ctx context.Context, key string) (*services.StoredFile, error) {
+	if err := storage.ValidateUploadKey(key); err != nil {
+		// No upload is ever stored under a key of another shape.
+		return nil, fmt.Errorf("%w: %w", services.ErrFileNotFound, err)
+	}
+	out, err := s.client.GetObject(ctx, &s3sdk.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	if isS3NotFound(err) {
+		return nil, fmt.Errorf("%w: S3 object %s", services.ErrFileNotFound, key)
+	}
+	if isS3AccessDenied(err) {
+		return nil, fmt.Errorf("read S3 object %s: denied; the instance's identity needs s3:GetObject "+
+			"on bucket %s, and s3:ListBucket for a missing key to answer NoSuchKey rather than AccessDenied: %w",
+			key, s.bucket, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read S3 object %s: %w", key, err)
+	}
+	size := int64(-1)
+	if out.ContentLength != nil {
+		size = *out.ContentLength
+	}
+	return &services.StoredFile{
+		ReadCloser: out.Body,
+		Size:       size,
+		ModTime:    aws.ToTime(out.LastModified),
+	}, nil
+}
+
+// isS3NotFound reports whether err is S3 saying the key holds no object.
+// GetObject answers NoSuchKey; an S3-compatible store may answer the bare
+// NotFound a HEAD gets.
+func isS3NotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var noSuchKey *types.NoSuchKey
+	if errors.As(err, &noSuchKey) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		}
+	}
+	return false
+}
+
+// isS3AccessDenied reports whether err is S3 refusing the read for want of a
+// permission.
+func isS3AccessDenied(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "AccessDenied"
 }

@@ -29,6 +29,9 @@ const maxFilenameLength = 200
 var (
 	unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 	safeIDChars = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	// storedNameChars is every character ObjectKey's last segment can hold: a
+	// validated ID, a hyphen, and a sanitized filename.
+	storedNameChars = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // ValidateID checks that a caller-supplied ID contains only safe characters
@@ -64,6 +67,26 @@ func ValidateAccountID(accountID string) error {
 // and id, and sanitize the name, before calling it.
 func ObjectKey(accountID, id, safeName string) string {
 	return AccountFolder(accountID) + "/uploads/" + id + "-" + safeName
+}
+
+// ValidateUploadKey checks that key has the shape ObjectKey builds,
+// accounts/<accountID>/uploads/<name>, with a valid account ID and a name
+// made only of the characters an ID and a sanitized filename hold. A backend
+// that reads by key checks it first, so a read can only ever reach an
+// account's upload, never another object in the bucket.
+func ValidateUploadKey(key string) error {
+	segments := strings.Split(key, "/")
+	if len(segments) != 4 || segments[0] != "accounts" || segments[2] != "uploads" {
+		return fmt.Errorf("upload key %q is not accounts/<account>/uploads/<name>", key)
+	}
+	if err := ValidateAccountID(segments[1]); err != nil {
+		return fmt.Errorf("upload key %q: %w", key, err)
+	}
+	name := segments[3]
+	if name == "." || name == ".." || !storedNameChars.MatchString(name) {
+		return fmt.Errorf("upload key %q names no stored file", key)
+	}
+	return nil
 }
 
 // AccountFolder returns the folder every one of an account's objects sits
