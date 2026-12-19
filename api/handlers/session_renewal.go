@@ -539,11 +539,18 @@ func (h *PasswordAuthHandler) mayStillRenew(c echo.Context, agentID, accountID s
 // it ends only what the default would, and says everywhere was refused. A
 // request that presents no credential — a browser's, with only its cookie —
 // ends nothing and says nothing.
-func (h *PasswordAuthHandler) endNativeSessions(c echo.Context) (nativeSignOut, error) {
+//
+// On a cell (CELL_ID, the handler's Cell check), the account each credential
+// names is checked as soon as it is read, before anything is revoked: an
+// account another cell holds is refused with 421 naming it (503 when the
+// record cannot be read), and refused is true, so the sign-out answers that
+// refusal and changes nothing, cookies included. The check writes nothing, so
+// an account with no cell record is not recorded by a sign-out.
+func (h *PasswordAuthHandler) endNativeSessions(c echo.Context) (_ nativeSignOut, refused bool, _ error) {
 	body, _ := readNativeSessionBody(c)
 	bearer := bearerToken(c.Request())
 	if h.cfg.RefreshTokens == nil || (bearer == "" && body.RefreshToken == "" && !body.Everywhere) {
-		return nativeSignOut{}, nil
+		return nativeSignOut{}, false, nil
 	}
 	ctx := c.Request().Context()
 	families := map[string]struct{}{}
@@ -558,12 +565,15 @@ func (h *PasswordAuthHandler) endNativeSessions(c echo.Context) (nativeSignOut, 
 
 	if bearer != "" {
 		if claims, live := h.signOutBearer(c, bearer); claims != nil {
+			if offCell, err := apimw.RefuseRecordedElsewhere(c, h.cfg.Cell, claims.ActiveAccountID, h.cfg.Logger); offCell {
+				return nativeSignOut{}, true, err
+			}
 			if family := weosoauth.NativeSessionOf(claims); family != "" {
 				families[family] = struct{}{}
 			}
 			if body.Everywhere && live {
 				if err := endEverywhereIfTheyMayRenew(claims.AgentID, claims.ActiveAccountID); err != nil {
-					return nativeSignOut{}, err
+					return nativeSignOut{}, false, err
 				}
 			}
 		}
@@ -573,26 +583,29 @@ func (h *PasswordAuthHandler) endNativeSessions(c echo.Context) (nativeSignOut, 
 		switch {
 		case err == nil:
 			if weosoauth.IsNativeRefreshToken(stored) {
+				if offCell, err := apimw.RefuseRecordedElsewhere(c, h.cfg.Cell, stored.AccountID, h.cfg.Logger); offCell {
+					return nativeSignOut{}, true, err
+				}
 				families[stored.FamilyID] = struct{}{}
 				if body.Everywhere && !stored.Revoked && time.Now().Before(stored.ExpiresAt) {
 					if err := endEverywhereIfTheyMayRenew(stored.AgentID, stored.AccountID); err != nil {
-						return nativeSignOut{}, err
+						return nativeSignOut{}, false, err
 					}
 				}
 			}
 		case !errors.Is(err, weosoauth.ErrNotFound):
-			return nativeSignOut{}, err
+			return nativeSignOut{}, false, err
 		}
 	}
 
 	for agentID := range everywhere {
 		if err := h.cfg.RefreshTokens.RevokeForAgent(ctx, agentID, weosoauth.NativeClientID); err != nil {
-			return nativeSignOut{}, err
+			return nativeSignOut{}, false, err
 		}
 	}
 	for family := range families {
 		if err := h.cfg.RefreshTokens.RevokeFamily(ctx, family); err != nil {
-			return nativeSignOut{}, err
+			return nativeSignOut{}, false, err
 		}
 	}
 
@@ -608,7 +621,7 @@ func (h *PasswordAuthHandler) endNativeSessions(c echo.Context) (nativeSignOut, 
 	if body.Everywhere && len(everywhere) == 0 && did.Code == "" {
 		did.Code = CodeSignOutEverywhereRefused
 	}
-	return did, nil
+	return did, false, nil
 }
 
 // signOutBearer reads the bearer token a sign-out presents: its claims, and

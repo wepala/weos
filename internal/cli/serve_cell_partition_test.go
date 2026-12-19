@@ -615,3 +615,42 @@ func TestCell_ARefusedRenewalLeavesAnUnrecordedAccountUnrecorded(t *testing.T) {
 		t.Fatalf("a refused renewal logged the repair %d time(s), want none:\n%s", after-before, logs.text())
 	}
 }
+
+// A sign-out on a cell checks the account its native credential names before
+// anything is revoked: a refresh token or a bearer token for an account
+// another cell holds gets 421 naming the account, no cookie is changed, and
+// the session is left whole for the cell that holds the account. An account
+// with no cell record is signed out here and stays unrecorded: a sign-out
+// never chooses an account's cell.
+func TestCell_ASignOutChecksTheCredentialsAccountBeforeItRevokes(t *testing.T) {
+	door := newBootDoor(t)
+	c, _ := bootCell(t, connectorConfig(door))
+	signIn := signInNativelyThroughTheDoor(t, c.srv, door, bootOwnerEmail, bootOwnerSubject, bootOwnerName)
+	c.moveAway(t, signIn.accountID)
+
+	byRefresh := serveRequest(t, c.srv, http.MethodPost, "/api/auth/logout",
+		`{"refresh_token":"`+signIn.refreshToken+`"}`, "", nil)
+	requireMisdirected(t, "POST /api/auth/logout with a refresh token", byRefresh, signIn.accountID)
+	byBearer := serveRequest(t, c.srv, http.MethodPost, "/api/auth/logout", `{"everywhere":true}`, signIn.token, nil)
+	requireMisdirected(t, "POST /api/auth/logout with a bearer token", byBearer, signIn.accountID)
+	for what, got := range map[string]serveAnswer{"refresh token": byRefresh, "bearer token": byBearer} {
+		if len(got.cookies) != 0 || got.header.Get("Set-Cookie") != "" {
+			t.Errorf("a refused sign-out with a %s changed cookies: %v", what, got.cookies)
+		}
+	}
+	c.requireCellOf(t, signIn.accountID, otherCell)
+
+	// Nothing was spent: back on this cell, the refresh token still renews.
+	c.moveHere(t, signIn.accountID)
+	renewed := decodeNativeSession(t, renewNativeSession(t, c.srv, signIn.refreshToken), "the renewal after the refused sign-out")
+
+	// An account with no record is signed out, and stays unrecorded.
+	c.unrecord(t, signIn.accountID)
+	signOutNatively(t, c.srv, "", map[string]any{"refresh_token": renewed.refreshToken})
+	if cell, found, err := c.cells.CellOf(context.Background(), signIn.accountID); err != nil || found {
+		t.Fatalf("a sign-out recorded the account on %q (found %v, err %v), want no record", cell, found, err)
+	}
+	if got := renewNativeSession(t, c.srv, renewed.refreshToken); got.status != http.StatusUnauthorized {
+		t.Fatalf("the refresh token renewed after its sign-out: %d code %q, want 401", got.status, refusalCode(got.body))
+	}
+}

@@ -335,8 +335,18 @@ func (h *PasswordAuthHandler) Login(c echo.Context) error {
 // says in its answer what it did to the app's sessions: app_session is ended,
 // ended_everywhere or not_identified, and code says what it did not do
 // (wm-ehtnq). A cookie-only sign-out answers exactly as it always did.
+//
+// On a cell (CELL_ID), a bearer token or a refresh token whose account
+// another cell holds is refused with 421 naming the account, before any
+// token is revoked and before any cookie changes (see endNativeSessions).
 func (h *PasswordAuthHandler) Logout(c echo.Context, oauthLogout http.HandlerFunc) error {
-	did, err := h.endNativeSessions(c)
+	did, refused, err := h.endNativeSessions(c)
+	if refused {
+		// A cell refused a credential for an account another cell holds,
+		// before anything was revoked: the refusal is the answer, and the
+		// cookies and the browser session are left as they were.
+		return err
+	}
 	if err != nil {
 		// The browser's sign-out never waits on the refresh token store: the
 		// cookie and the browser session are cleared below whatever happened
