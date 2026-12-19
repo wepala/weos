@@ -275,10 +275,16 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	e := echo.New()
 	e.HideBanner = true
 
-	// A cell (CELL_ID) refuses, 421, an authenticated request for an account
-	// it does not hold, before any route runs (docs: shared-instance cells).
+	// A cell (CELL_ID) refuses, 421, a request whose effective account it
+	// does not hold (docs: shared-instance cells). The check runs after each
+	// route's own authentication, against the identity that authentication
+	// resolved (cellCheck), and, for the handlers that read the session
+	// themselves, against that session (cellSessionCheck). With no partition
+	// both are nil and nothing below mounts them.
+	var cellCheck, cellSessionCheck echo.MiddlewareFunc
 	if partition != nil && partition.Cell() != "" {
-		e.Use(apimw.CellGuard(partition, sessionManager, jwtService, logger))
+		cellCheck = apimw.CellPartition(partition, logger)
+		cellSessionCheck = apimw.CellPartitionBySession(partition, sessionManager, authService, logger)
 	}
 
 	e.Use(apimw.Static(apimw.StaticConfig{
@@ -409,10 +415,19 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// account it signed in to (wm-hg3xf). The protected group below takes a
 	// token too (wm-aj2eb).
 	if appCfg.AuthEnabled() {
-		api.GET("/auth/me", impersonationHandler.Me(authHandlers),
-			apimw.BearerWhenPresent(jwtService, baseURL, accountRepo, erasureLocks))
+		meGuards := []echo.MiddlewareFunc{apimw.BearerWhenPresent(jwtService, baseURL, accountRepo, erasureLocks)}
+		if cellSessionCheck != nil {
+			meGuards = append(meGuards, cellSessionCheck)
+		}
+		api.GET("/auth/me", impersonationHandler.Me(authHandlers), meGuards...)
 	} else {
-		api.GET("/auth/me", handlers.DevMe(credentialRepo, agentRepo, accountRepo, logger))
+		// On a cell the dev identity is resolved by SoftAuth first, so the
+		// check sees the account DevMe answers for.
+		var meGuards []echo.MiddlewareFunc
+		if cellCheck != nil {
+			meGuards = []echo.MiddlewareFunc{apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger), cellCheck}
+		}
+		api.GET("/auth/me", handlers.DevMe(credentialRepo, agentRepo, accountRepo, logger), meGuards...)
 	}
 
 	// Login asserted by a trusted issuer — a fleet's front door that has
@@ -582,9 +597,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		protected.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks,
 			apimw.RefuseConnectorTokens()))
 		protected.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		useOnCell(protected, cellCheck)
 		protected.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 	} else {
 		protected.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(protected, cellCheck)
 	}
 
 	// The account routes (story wm-kb6sg.3). The export is an ordinary
@@ -615,6 +632,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	} else {
 		accountGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
 	}
+	useOnCell(accountGroup, cellCheck)
 	accountGroup.DELETE("/account", accountHandler.Delete)
 
 	personHandler := handlers.NewPersonHandler(resourceService)
@@ -748,6 +766,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	acceptGroup := api.Group("")
 	if sessionStack {
 		acceptGroup.Use(echo.WrapMiddleware(apimw.OptionalAuth(sessionManager, authService)))
+		useOnCell(acceptGroup, cellCheck)
 	}
 	acceptGroup.POST("/invites/accept", inviteHandler.Accept)
 
@@ -779,6 +798,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	} else {
 		featuresGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
 	}
+	useOnCell(featuresGroup, cellCheck)
 	featuresGroup.GET("/features", featureHandler.List)
 
 	protected.POST("/admin/impersonate", impersonationHandler.Start)
@@ -807,6 +827,9 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			apimw.EndHeldImpersonation(),
 			apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger),
 		}
+	}
+	if cellCheck != nil {
+		stopGuards = append(stopGuards, cellCheck)
 	}
 	api.POST("/admin/stop-impersonation", impersonationHandler.Stop, stopGuards...)
 
@@ -842,6 +865,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	} else {
 		mcpGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
 	}
+	useOnCell(mcpGroup, cellCheck)
 	mcpGroup.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 
 	// Careful: this is the last Use() on an empty-prefix group under /api, and
@@ -947,6 +971,15 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	protected.DELETE("/:typeSlug/:id", resourceHandler.Delete)
 
 	return e, app, nil
+}
+
+// useOnCell mounts the cell check on g, after the group's own
+// authentication, when this process is a cell. With no partition check is nil
+// and the group is left exactly as it was.
+func useOnCell(g *echo.Group, check echo.MiddlewareFunc) {
+	if check != nil {
+		g.Use(check)
+	}
 }
 
 func runServe(cmd *cobra.Command, args []string) error {

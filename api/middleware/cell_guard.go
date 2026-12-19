@@ -20,6 +20,7 @@ import (
 
 	"github.com/wepala/weos/v3/domain/entities"
 
+	"github.com/akeemphilbert/pericarp/pkg/auth"
 	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
 	"github.com/akeemphilbert/pericarp/pkg/auth/infrastructure/session"
 	"github.com/labstack/echo/v4"
@@ -33,74 +34,114 @@ const MisdirectedAccountHeader = "X-Weos-Misdirected-Account"
 // CodeMisdirected is the code of a cell's refusal.
 const CodeMisdirected = "misdirected"
 
-// CellHolds is the one question the guard asks: is this account on my cell?
-// application.AccountPartition is one.
+// CellHolds is the one question the cell check asks: is this account on my
+// cell? application.AccountPartition is one.
 type CellHolds interface {
 	Cell() string
 	Holds(ctx context.Context, accountID string) (bool, error)
 }
 
-// CellGuard refuses, with 421 Misdirected Request and before any handler
-// runs, an authenticated request — a session cookie or a bearer token — whose
-// account is not on this cell (CELL_ID; docs: shared-instance cells, the
-// story .6 paragraph, QA4). Nothing is answered from another account's
-// records, and no graph store is opened in the foreign account's name. The
-// refusal names the account (MisdirectedAccountHeader) and is logged at error
-// level, so an account no cell holds is never refused silently: the log names
-// the account and the cell that refused it.
+// CellPartition refuses, with 421 Misdirected Request, a request whose
+// effective account is not on this cell (CELL_ID; docs: shared-instance
+// cells). The effective account is the one the route's own authentication put
+// on the request's context: a session's, a bearer token's, OptionalAuth's,
+// SoftAuth's dev identity, or an impersonation's. So the check is mounted
+// after that authentication and before anything that acts in the account,
+// and it checks the account the handler will use, never a guess made from the
+// raw request. Nothing is answered from another account's records, and no
+// graph store is opened in a foreign account's name.
 //
-// A request that carries neither, or one whose session or token does not
-// validate, is left to the routes' own authentication, which refuses it as
-// it always has. With no partition the guard is not mounted at all.
-func CellGuard(cell CellHolds, sm session.SessionManager, jwt authapp.JWTService, logger entities.Logger) echo.MiddlewareFunc {
+// A request with no identity on its context passes: its route either serves
+// it anonymously or has already refused it. With no partition the check is
+// not mounted at all.
+func CellPartition(cell CellHolds, logger entities.Logger) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			account := requestAccount(c.Request(), sm, jwt)
-			if account == "" {
-				return next(c)
-			}
-			ctx := c.Request().Context()
-			holds, err := cell.Holds(ctx, account)
-			if err != nil {
-				if logger != nil {
-					logger.Error(ctx, "cell guard: the account -> cell record could not be read, so the request is refused",
-						"cell", cell.Cell(), "account", account, "error", err.Error())
+			if identity := auth.AgentFromCtx(c.Request().Context()); identity != nil {
+				if refused, err := refuseForeignAccount(c, cell, identity.ActiveAccountID, logger); refused {
+					return err
 				}
-				c.Response().Header().Set("Retry-After", "5")
-				return c.JSON(http.StatusServiceUnavailable, map[string]string{
-					"error": "the cell could not read which accounts it holds", "code": "cell-record-unreadable"})
 			}
-			if holds {
-				return next(c)
-			}
-			if logger != nil {
-				logger.Error(ctx, "cell guard: refused a request for an account this cell does not hold",
-					"cell", cell.Cell(), "account", account, "method", c.Request().Method, "path", c.Request().URL.Path)
-			}
-			c.Response().Header().Set(MisdirectedAccountHeader, account)
-			return c.JSON(http.StatusMisdirectedRequest, map[string]string{
-				"error": "this cell does not hold the account", "code": CodeMisdirected})
+			return next(c)
 		}
 	}
 }
 
-// requestAccount answers the account an authenticated request acts in: the
-// bearer token's active account, else the session cookie's. "" when the
-// request carries neither, or neither validates.
-func requestAccount(r *http.Request, sm session.SessionManager, jwt authapp.JWTService) string {
-	if token := extractBearer(r); token != "" && jwt != nil {
-		claims, err := jwt.ValidateToken(r.Context(), token)
-		if err == nil && claims != nil {
-			return claims.ActiveAccountID
+// CellPartitionBySession is CellPartition for a handler that reads the
+// session itself rather than an identity on the context: GET /api/auth/me on
+// its cookie path, and GET /oauth/authorize, which issues a code for the
+// session's account. An identity already on the context (a bearer token's)
+// wins, as it does for those handlers. Otherwise the account is the one of
+// the request's validated session, the same session those handlers act for.
+// A request with neither passes, and the handler answers it as it always has.
+func CellPartitionBySession(
+	cell CellHolds,
+	sm session.SessionManager,
+	as authapp.AuthenticationService,
+	logger entities.Logger,
+) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			account := ""
+			if identity := auth.AgentFromCtx(c.Request().Context()); identity != nil {
+				account = identity.ActiveAccountID
+			} else {
+				account = validatedSessionAccount(c.Request(), sm, as)
+			}
+			if refused, err := refuseForeignAccount(c, cell, account, logger); refused {
+				return err
+			}
+			return next(c)
 		}
-		return ""
 	}
-	if sm == nil {
+}
+
+// validatedSessionAccount answers the account of the request's session when
+// the session validates, and "" otherwise.
+func validatedSessionAccount(r *http.Request, sm session.SessionManager, as authapp.AuthenticationService) string {
+	if sm == nil || as == nil {
 		return ""
 	}
 	data, err := sm.GetHTTPSession(r)
-	if err != nil || data == nil {
+	if err != nil || data == nil || data.SessionID == "" {
 		return ""
 	}
-	return data.AccountID
+	info, err := as.ValidateSession(r.Context(), data.SessionID)
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.AccountID
+}
+
+// refuseForeignAccount writes the cell's refusal when account is not on this
+// cell, and reports whether it refused. The refusal names the account
+// (MisdirectedAccountHeader) and is logged at error level, so an account no
+// cell holds is never refused silently: the log names the account and the
+// cell that refused it. A record that cannot be read refuses with 503 and
+// Retry-After rather than serve on a guess.
+func refuseForeignAccount(c echo.Context, cell CellHolds, account string, logger entities.Logger) (bool, error) {
+	if account == "" {
+		return false, nil
+	}
+	ctx := c.Request().Context()
+	holds, err := cell.Holds(ctx, account)
+	if err != nil {
+		if logger != nil {
+			logger.Error(ctx, "cell check: the account -> cell record could not be read, so the request is refused",
+				"cell", cell.Cell(), "account", account, "error", err.Error())
+		}
+		c.Response().Header().Set("Retry-After", "5")
+		return true, c.JSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "the cell could not read which accounts it holds", "code": "cell-record-unreadable"})
+	}
+	if holds {
+		return false, nil
+	}
+	if logger != nil {
+		logger.Error(ctx, "cell check: refused a request for an account this cell does not hold",
+			"cell", cell.Cell(), "account", account, "method", c.Request().Method, "path", c.Request().URL.Path)
+	}
+	c.Response().Header().Set(MisdirectedAccountHeader, account)
+	return true, c.JSON(http.StatusMisdirectedRequest, map[string]string{
+		"error": "this cell does not hold the account", "code": CodeMisdirected})
 }

@@ -1,0 +1,186 @@
+// Copyright (C) 2026 Wepala, LLC
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/wepala/weos/v3/application"
+	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/internal/config"
+
+	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
+	"go.uber.org/fx"
+)
+
+// These tests boot serve as a cell (CELL_ID) and check that every route
+// family refuses, 421, a request whose EFFECTIVE account — the one the
+// route's own authentication resolved — is on another cell, and serves the
+// cell's own account. The routes are the ones a pre-routing guess missed: a
+// group whose session is read by OptionalAuth (/api/features, invite accept),
+// and a SoftAuth group in dev mode.
+
+const (
+	thisCell  = "cell-a"
+	otherCell = "cell-b"
+)
+
+// cellServe is a booted cell with the handles a test needs to move an account
+// between cells.
+type cellServe struct {
+	srv       *httptest.Server
+	cells     repositories.AccountCells
+	partition application.AccountPartition
+	auth      authapp.AuthenticationService
+}
+
+// bootCell boots serve for cfg as the cell thisCell.
+func bootCell(t *testing.T, cfg config.Config) (*cellServe, func(method, path, body string, cookies []*http.Cookie) serveAnswer) {
+	t.Helper()
+	cfg.CellID = thisCell
+	c := &cellServe{}
+	c.srv = bootServe(t, cfg, fx.Populate(&c.cells, &c.partition, &c.auth))
+	call := func(method, path, body string, cookies []*http.Cookie) serveAnswer {
+		return serveCall(t, c.srv, method, path, body, cookies)
+	}
+	return c, call
+}
+
+// moveAway records account on the other cell and drops what this cell's
+// partition cached about it, as a move run on this process would.
+func (c *cellServe) moveAway(t *testing.T, account string) {
+	t.Helper()
+	if _, err := c.cells.Move(context.Background(), account, otherCell); err != nil {
+		t.Fatalf("move %s to %s: %v", account, otherCell, err)
+	}
+	if f, ok := c.partition.(interface{ Forget(string) }); ok {
+		f.Forget(account)
+	}
+}
+
+// signInAtTheDoor signs a person in through the trusted issuer and answers the
+// session cookies and the account the session acts in.
+func signInAtTheDoor(t *testing.T, call func(string, string, string, []*http.Cookie) serveAnswer,
+	door *bootDoor, email, subject, name string) ([]*http.Cookie, string) {
+	t.Helper()
+	signIn := call(http.MethodPost, "/api/auth/assert", door.assertionBodyFor(t, email, subject, name), nil)
+	if signIn.status != http.StatusOK || len(signIn.cookies) == 0 {
+		t.Fatalf("POST /api/auth/assert for %s answered %d with %d cookies, want 200 and a session",
+			email, signIn.status, len(signIn.cookies))
+	}
+	me := call(http.MethodGet, "/api/auth/me", "", signIn.cookies)
+	var body struct {
+		Data struct {
+			AccountID string `json:"account_id"`
+		} `json:"data"`
+	}
+	if me.status != http.StatusOK || json.Unmarshal([]byte(me.body), &body) != nil || body.Data.AccountID == "" {
+		t.Fatalf("GET /api/auth/me for %s answered %d %s, want 200 naming the account", email, me.status, me.body)
+	}
+	return signIn.cookies, body.Data.AccountID
+}
+
+func requireMisdirected(t *testing.T, what string, got serveAnswer, account string) {
+	t.Helper()
+	if got.status != http.StatusMisdirectedRequest {
+		t.Fatalf("%s for an account on another cell answered %d %s, want 421", what, got.status, got.body)
+	}
+	if h := got.header.Get("X-Weos-Misdirected-Account"); h != account {
+		t.Fatalf("%s: X-Weos-Misdirected-Account = %q, want %q", what, h, account)
+	}
+}
+
+func requireServed(t *testing.T, what string, got serveAnswer) {
+	t.Helper()
+	if got.status == http.StatusMisdirectedRequest || got.header.Get("X-Weos-Misdirected-Account") != "" {
+		t.Fatalf("%s for the cell's own account answered %d %s, want it served", what, got.status, got.body)
+	}
+}
+
+// doorCell is a cell whose only sign-in is a trusted issuer, so the
+// invite-accept and feature-listing groups read the session with OptionalAuth.
+func doorCell(t *testing.T) (*bootDoor, config.Config) {
+	t.Helper()
+	door := newBootDoor(t)
+	cfg := config.Default()
+	cfg.SessionSecret = bootOwnSecret
+	cfg.TrustedIssuer = door.settings()
+	return door, cfg
+}
+
+func TestCell_OptionalAuthRoutesCheckTheSessionsAccount(t *testing.T) {
+	door, cfg := doorCell(t)
+	c, call := bootCell(t, cfg)
+
+	own, _ := signInAtTheDoor(t, call, door, bootOwnerEmail, "108234567890", "Dana Whitfield")
+	foreign, foreignAccount := signInAtTheDoor(t, call, door, "tomas.reyes@harborlegal.example", "108234567891", "Tomas Reyes")
+	c.moveAway(t, foreignAccount)
+
+	requireMisdirected(t, "GET /api/features", call(http.MethodGet, "/api/features", "", foreign), foreignAccount)
+	requireMisdirected(t, "POST /api/invites/accept",
+		call(http.MethodPost, "/api/invites/accept", `{"token":"inv-unknown"}`, foreign), foreignAccount)
+
+	if got := call(http.MethodGet, "/api/features", "", own); got.status != http.StatusOK {
+		t.Fatalf("GET /api/features for the cell's own account answered %d %s, want 200", got.status, got.body)
+	}
+	requireServed(t, "POST /api/invites/accept", call(http.MethodPost, "/api/invites/accept", `{"token":"inv-unknown"}`, own))
+	if got := call(http.MethodGet, "/api/features", "", nil); got.status != http.StatusOK {
+		t.Fatalf("GET /api/features with no session answered %d %s, want 200", got.status, got.body)
+	}
+}
+
+// The case a check made before authentication missed: a bearer token that does
+// not validate made it skip the session, and OptionalAuth then served the
+// session's account anyway.
+func TestCell_FeatureListingChecksTheSessionBesideAnInvalidToken(t *testing.T) {
+	door, cfg := doorCell(t)
+	c, call := bootCell(t, cfg)
+	foreign, foreignAccount := signInAtTheDoor(t, call, door, bootOwnerEmail, "108234567890", "Dana Whitfield")
+	c.moveAway(t, foreignAccount)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, c.srv.URL+"/api/features", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer not-a-token")
+	for _, ck := range foreign {
+		req.AddCookie(ck)
+	}
+	requireMisdirected(t, "GET /api/features with an invalid token and a foreign session", serveSend(t, req), foreignAccount)
+}
+
+func TestCell_SoftAuthRoutesCheckTheDevAccount(t *testing.T) {
+	c, call := bootCell(t, config.Default())
+	_, _, account, err := c.auth.FindOrCreateAgent(context.Background(), authapp.UserInfo{
+		ProviderUserID: "dev-admin-001", Email: "admin@weos.dev", DisplayName: "Admin User", Provider: "dev",
+	})
+	if err != nil {
+		t.Fatalf("create the dev user: %v", err)
+	}
+
+	for _, path := range []string{"/api/resource-types", "/api/features", "/api/auth/me"} {
+		requireServed(t, "GET "+path, call(http.MethodGet, path, "", nil))
+	}
+
+	c.moveAway(t, account.GetID())
+	for _, path := range []string{"/api/resource-types", "/api/features", "/api/auth/me"} {
+		requireMisdirected(t, "GET "+path, call(http.MethodGet, path, "", nil), account.GetID())
+	}
+}
