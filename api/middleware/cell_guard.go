@@ -67,6 +67,40 @@ func CellPartition(cell CellHolds, logger entities.Logger) echo.MiddlewareFunc {
 	}
 }
 
+// CodeCellNeedsIdentity is the code of a cell's refusal of a request that
+// resolved no identity on a route that acts for an account.
+const CodeCellNeedsIdentity = "cell-identity-required"
+
+// CellPartitionRequiringIdentity is CellPartition for a group whose own
+// authentication can let a request through with no identity: SoftAuth, the
+// dev stack of an instance with no sign-in, passes a request whose
+// X-Dev-Agent names nobody. CellPartition passes such a request, and a handler
+// that then reads or lists with no identity has no account scope, so on a cell
+// it would answer from every account in the shared database, other cells'
+// included. This check refuses it with 401 first, then runs CellPartition.
+//
+// Mount it only on a group whose every route acts for an account. A route
+// that serves anonymous callers on purpose (the feature listing) keeps
+// CellPartition.
+func CellPartitionRequiringIdentity(cell CellHolds, logger entities.Logger) echo.MiddlewareFunc {
+	check := CellPartition(cell, logger)
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		checked := check(next)
+		return func(c echo.Context) error {
+			if auth.AgentFromCtx(c.Request().Context()) == nil {
+				if logger != nil {
+					logger.Warn(c.Request().Context(), "cell check: refused a request that resolved no identity",
+						"cell", cell.Cell(), "method", c.Request().Method, "path", c.Request().URL.Path)
+				}
+				return c.JSON(http.StatusUnauthorized, map[string]string{
+					"error": "authentication required: this cell serves a request only for a known person",
+					"code":  CodeCellNeedsIdentity})
+			}
+			return checked(c)
+		}
+	}
+}
+
 // CellPartitionBySession is CellPartition for a handler that reads the
 // session itself rather than an identity on the context: GET /api/auth/me on
 // its cookie path, and GET /oauth/authorize, which issues a code for the

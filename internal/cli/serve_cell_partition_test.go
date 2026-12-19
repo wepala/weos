@@ -654,3 +654,51 @@ func TestCell_ASignOutChecksTheCredentialsAccountBeforeItRevokes(t *testing.T) {
 		t.Fatalf("the refresh token renewed after its sign-out: %d code %q, want 401", got.status, refusalCode(got.body))
 	}
 }
+
+// devCall sends a request as the dev stack's client, naming the dev person in
+// X-Dev-Agent.
+func devCall(t *testing.T, srv *httptest.Server, method, path, devAgent string) serveAnswer {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Dev-Agent", devAgent)
+	return serveSend(t, req)
+}
+
+// With sign-in off, SoftAuth passes a request whose X-Dev-Agent names nobody
+// with no identity, and a listing read with no identity has no account scope.
+// On a cell every route that acts for an account refuses such a request with
+// 401 before the cell check, so nothing is answered from the other accounts in
+// the shared database. The feature listing serves anonymous callers on
+// purpose and still does. A known dev person is served as before.
+func TestCell_ADevRequestThatNamesNobodyIsRefusedOnAccountRoutes(t *testing.T) {
+	c, _ := bootCell(t, config.Default())
+	if _, _, _, err := c.auth.FindOrCreateAgent(context.Background(), authapp.UserInfo{
+		ProviderUserID: "dev-admin-001", Email: "admin@weos.dev", DisplayName: "Admin User", Provider: "dev",
+	}); err != nil {
+		t.Fatalf("create the dev user: %v", err)
+	}
+
+	for _, route := range [][2]string{
+		{http.MethodGet, "/api/persons"},
+		{http.MethodGet, "/api/resource-types"},
+		{http.MethodGet, "/api/auth/me"},
+		{http.MethodGet, "/api/agent/conversations/conv-1"},
+		{http.MethodDelete, "/api/account"},
+		{http.MethodPost, "/api/admin/stop-impersonation"},
+	} {
+		got := devCall(t, c.srv, route[0], route[1], "nobody@harborlegal.example")
+		if got.status != http.StatusUnauthorized || refusalCode(got.body) != "cell-identity-required" {
+			t.Errorf("%s %s for a dev agent that names nobody answered %d %s, want 401 cell-identity-required",
+				route[0], route[1], got.status, got.body)
+		}
+	}
+	if got := devCall(t, c.srv, http.MethodGet, "/api/features", "nobody@harborlegal.example"); got.status != http.StatusOK {
+		t.Errorf("GET /api/features for an anonymous caller answered %d %s, want 200", got.status, got.body)
+	}
+	if got := devCall(t, c.srv, http.MethodGet, "/api/persons", "admin@weos.dev"); got.status != http.StatusOK {
+		t.Errorf("GET /api/persons for the known dev person answered %d %s, want 200", got.status, got.body)
+	}
+}

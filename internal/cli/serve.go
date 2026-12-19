@@ -296,10 +296,17 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// callbacks) asks signInCellCheck, which records an account with no cell
 	// on this one first; a token exchange and an invite accept ask
 	// accountCellCheck. All three are nil with no partition.
-	var cellCheck, cellSessionCheck echo.MiddlewareFunc
+	//
+	// A group whose authentication is SoftAuth (no sign-in) passes a request
+	// that names no known person with no identity, so on a cell such a group
+	// takes cellIdentityCheck, which refuses it with 401 before the cell
+	// check. Read with no identity, a listing would have no account scope and
+	// answer from every account in the shared database.
+	var cellCheck, cellSessionCheck, cellIdentityCheck echo.MiddlewareFunc
 	var signInCellCheck, accountCellCheck apimw.CellHolds
 	if partition != nil && partition.Cell() != "" {
 		cellCheck = apimw.CellPartition(partition, logger)
+		cellIdentityCheck = apimw.CellPartitionRequiringIdentity(partition, logger)
 		cellSessionCheck = apimw.CellPartitionBySession(partition, sessionManager, authService, logger)
 		signInCellCheck, accountCellCheck = signInCell, partition
 	}
@@ -444,8 +451,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		// On a cell the dev identity is resolved by SoftAuth first, so the
 		// check sees the account DevMe answers for.
 		var meGuards []echo.MiddlewareFunc
-		if cellCheck != nil {
-			meGuards = []echo.MiddlewareFunc{apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger), cellCheck}
+		if cellIdentityCheck != nil {
+			meGuards = []echo.MiddlewareFunc{apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger), cellIdentityCheck}
 		}
 		api.GET("/auth/me", handlers.DevMe(credentialRepo, agentRepo, accountRepo, logger), meGuards...)
 	}
@@ -637,7 +644,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		protected.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 	} else {
 		protected.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
-		useOnCell(protected, cellCheck)
+		useOnCell(protected, cellIdentityCheck)
 	}
 
 	// The account routes (story wm-kb6sg.3). The export is an ordinary
@@ -665,10 +672,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		accountGroup.Use(apimw.BearerOrSessionForErasure(jwtService, baseURL, accountRepo, erasureLocks,
 			apimw.SessionAuthForErasure(sessionManager, authService, accountRepo, erasureLocks, logger),
 			apimw.RefuseConnectorTokens()))
+		useOnCell(accountGroup, cellCheck)
 	} else {
 		accountGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(accountGroup, cellIdentityCheck)
 	}
-	useOnCell(accountGroup, cellCheck)
 	accountGroup.DELETE("/account", accountHandler.Delete)
 
 	personHandler := handlers.NewPersonHandler(resourceService)
@@ -869,8 +877,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			apimw.EndHeldImpersonation(),
 			apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger),
 		}
+		if cellIdentityCheck != nil {
+			stopGuards = append(stopGuards, cellIdentityCheck)
+		}
 	}
-	if cellCheck != nil {
+	if appCfg.AuthEnabled() && cellCheck != nil {
 		stopGuards = append(stopGuards, cellCheck)
 	}
 	api.POST("/admin/stop-impersonation", impersonationHandler.Stop, stopGuards...)
@@ -904,10 +915,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		mcpGroup.Use(apimw.ErasureGuard(sessionManager, erasureLocks, logger, apimw.DeferToBearer()))
 		mcpGroup.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks))
 		mcpGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		useOnCell(mcpGroup, cellCheck)
 	} else {
 		mcpGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(mcpGroup, cellIdentityCheck)
 	}
-	useOnCell(mcpGroup, cellCheck)
 	mcpGroup.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 
 	// Careful: this is the last Use() on an empty-prefix group under /api, and
