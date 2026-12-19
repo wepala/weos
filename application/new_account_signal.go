@@ -37,8 +37,10 @@ func NewAccountFlagFromContext(ctx context.Context) *bool {
 // newAccountSignalService decorates an AuthenticationService so the OAuth
 // callback can distinguish a freshly created account from a returning login,
 // and so every FindOrCreateAgent and every RegisterPassword holds the sign-in
-// lock. It embeds the wrapped service and overrides only those two methods;
-// every other method passes straight through.
+// lock. On a cell (CELL_ID) those two and VerifyPassword also record the
+// signed-in account on the cell when it has no cell yet. It embeds the wrapped
+// service and overrides only those three methods; every other method passes
+// straight through.
 type newAccountSignalService struct {
 	authapp.AuthenticationService
 	credentials authrepos.CredentialRepository
@@ -50,34 +52,53 @@ type newAccountSignalService struct {
 	// this email" while one of them wrote the first credential for it would
 	// create a second person. Optional; without it neither method holds anything.
 	lock repositories.SignInLock
-	// cell and cells, on a cell (CELL_ID), record every account this process
-	// creates on this cell (decision 2B). Empty: nothing is recorded.
-	cell  string
-	cells repositories.AccountCells
+	// cell and cells, on a cell (CELL_ID), record on this cell every account
+	// that signs in here and has no cell yet (decision 2B). Empty: nothing is
+	// recorded. forget, when the partition caches, drops its cached answer for
+	// an account just recorded.
+	cell   string
+	cells  repositories.AccountCells
+	forget func(accountID string)
 }
 
-// recordNewAccountsOnCell has the authentication service record every account
-// it creates on this cell (CELL_ID). With no partition it changes nothing.
+// recordNewAccountsOnCell has the authentication service record on this cell
+// (CELL_ID) every account that signs in here with no cell recorded. With no
+// partition it changes nothing.
 func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition AccountPartition,
 	cells repositories.AccountCells) authapp.AuthenticationService {
 	if s, ok := svc.(*newAccountSignalService); ok && partition != nil && partition.Cell() != "" {
 		s.cell, s.cells = partition.Cell(), cells
+		if f, ok := partition.(interface{ Forget(accountID string) }); ok {
+			s.forget = f.Forget
+		}
 	}
 	return svc
 }
 
-// recordNewAccount records an account this process has just created on its
-// cell. It is written after the person and the account are created, not in
-// their transaction — pericarp creates them — so a failure here is returned:
-// the sign-in fails, and the account is never left serving with no cell (a
-// cell refuses an account no cell holds, loudly). A retry of the sign-in finds
-// the account and records it then.
-func (s *newAccountSignalService) recordNewAccount(ctx context.Context, account *entities.Account) error {
+// recordOnCell records the account of a sign-in that succeeded on this cell,
+// when no cell is recorded for it yet. An account already recorded keeps its
+// cell, here or on another one: Record writes only when there is no record,
+// so a sign-in never moves an account.
+//
+// The record cannot be written in the transaction that creates the person and
+// the account, because pericarp creates them. So every successful sign-in
+// writes it, not only the one that creates the account: if the write after a
+// creation fails, that sign-in fails, and the next sign-in of the same person
+// (an OAuth or asserted sign-in that finds the credential, or a password
+// sign-in after a registration) records the account then. Without this an
+// account whose first record failed would be refused, 421, on every cell for
+// good. A failure is returned, so the sign-in never hands out a session the
+// cells would refuse.
+func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *entities.Account) error {
 	if s.cells == nil || s.cell == "" || account == nil || account.GetID() == "" {
 		return nil
 	}
-	if _, err := s.cells.Record(ctx, account.GetID(), s.cell); err != nil {
-		return fmt.Errorf("record the new account on this cell: %w", err)
+	wrote, err := s.cells.Record(ctx, account.GetID(), s.cell)
+	if err != nil {
+		return fmt.Errorf("record the account on this cell: %w", err)
+	}
+	if wrote && s.forget != nil {
+		s.forget(account.GetID())
 	}
 	return nil
 }
@@ -106,18 +127,13 @@ func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInf
 			ctx = withSignInKeysHeld(ctx, keys)
 		}
 	}
-	flag := NewAccountFlagFromContext(ctx)
-	isNew := false
-	if flag != nil || s.cells != nil {
+	if flag := NewAccountFlagFromContext(ctx); flag != nil {
 		existing, _ := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
-		isNew = existing == nil
-		if flag != nil {
-			*flag = isNew
-		}
+		*flag = existing == nil
 	}
 	agent, cred, account, err := s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
-	if err == nil && isNew {
-		if recErr := s.recordNewAccount(ctx, account); recErr != nil {
+	if err == nil {
+		if recErr := s.recordOnCell(ctx, account); recErr != nil {
 			return nil, nil, nil, recErr
 		}
 	}
@@ -146,7 +162,20 @@ func (s *newAccountSignalService) RegisterPassword(ctx context.Context, email, d
 	}
 	agent, cred, account, err := s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
 	if err == nil {
-		if recErr := s.recordNewAccount(ctx, account); recErr != nil {
+		if recErr := s.recordOnCell(ctx, account); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
+}
+
+// VerifyPassword is a password sign-in. On a cell it records the account the
+// way the other sign-ins do (recordOnCell), so an account whose registration
+// failed to record it is recorded by its first password sign-in.
+func (s *newAccountSignalService) VerifyPassword(ctx context.Context, email, plaintext string) (*entities.Agent, *entities.Credential, *entities.Account, error) {
+	agent, cred, account, err := s.AuthenticationService.VerifyPassword(ctx, email, plaintext)
+	if err == nil {
+		if recErr := s.recordOnCell(ctx, account); recErr != nil {
 			return nil, nil, nil, recErr
 		}
 	}
