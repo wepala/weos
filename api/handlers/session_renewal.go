@@ -100,6 +100,10 @@ func (h *PasswordAuthHandler) renews() bool {
 // still live — a renewal whose answer was lost, or two renewals at once — which
 // is answered that same successor and a fresh access token (wm-3dgs0). A store that cannot be read answers 503 with Retry-After,
 // and spends nothing.
+//
+// On a cell (CELL_ID, the handler's Cell check) a refresh token for an account
+// another cell holds is refused with 421 naming the account, before anything
+// is revoked, rotated or issued.
 func (h *PasswordAuthHandler) Refresh(c echo.Context) error {
 	c.Response().Header().Set("Cache-Control", "no-store")
 	ctx := c.Request().Context()
@@ -121,6 +125,15 @@ func (h *PasswordAuthHandler) Refresh(c echo.Context) error {
 	}
 	if err != nil || !weosoauth.IsNativeRefreshToken(stored) {
 		return refuseRenewal(c, CodeInvalidRefreshToken)
+	}
+	// A cell renews only a session of an account it holds (CELL_ID). The check
+	// comes before anything below can revoke, rotate or issue, so a refused
+	// renewal leaves the token and its family as they were, for the cell that
+	// holds the account. A renewal is a sign-in's, so an account with no cell
+	// record is recorded on this cell (the repair, one warning); one another
+	// cell holds is never moved.
+	if refused, err := apimw.RefuseMisdirected(c, h.cfg.Cell, stored.AccountID, h.cfg.Logger); refused {
+		return err
 	}
 	// presented is the row the refresh token names. stored is the row every
 	// check below applies to: presented itself, or — when presented was spent

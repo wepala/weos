@@ -80,10 +80,11 @@ type PasswordAuthHandlerConfig struct {
 	// (wm-9uc01). When it is nil the handler builds one from AuthService and
 	// the fields above, so a handler built without it answers as it always did.
 	NativeSessions *NativeSessionIssuer
-	// Cell, on a cell (CELL_ID), checks the account a sign-in resolved before
-	// any session or token is created for it: an account another cell holds
-	// is refused with 421 naming it, and one with no cell is recorded on this
-	// cell (application.SignInCell). Nil, the default, checks nothing.
+	// Cell, on a cell (CELL_ID), checks the account a sign-in resolved, or a
+	// native renewal's refresh token names, before any session or token is
+	// created for it: an account another cell holds is refused with 421
+	// naming it, and one with no cell is recorded on this cell
+	// (application.SignInCell). Nil, the default, checks nothing.
 	Cell apimw.CellHolds
 }
 

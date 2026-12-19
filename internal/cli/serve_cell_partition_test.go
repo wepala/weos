@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/wepala/weos/v3/application"
+	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
 	"github.com/wepala/weos/v3/internal/config"
@@ -68,7 +69,7 @@ const cellInstanceAdmin = "acct-instance-admin"
 
 // bootCell boots serve for cfg as the cell thisCell, with the account fence
 // on (ACCOUNT_MODE=shared), as a cell needs.
-func bootCell(t *testing.T, cfg config.Config) (*cellServe, func(method, path, body string, cookies []*http.Cookie) serveAnswer) {
+func bootCell(t *testing.T, cfg config.Config, extra ...fx.Option) (*cellServe, func(method, path, body string, cookies []*http.Cookie) serveAnswer) {
 	t.Helper()
 	cfg.CellID = thisCell
 	cfg.AccountMode = config.AccountModeShared
@@ -76,7 +77,7 @@ func bootCell(t *testing.T, cfg config.Config) (*cellServe, func(method, path, b
 		cfg.InstanceAdminAccountID = cellInstanceAdmin
 	}
 	c := &cellServe{}
-	c.srv = bootServe(t, cfg, fx.Populate(&c.cells, &c.partition, &c.auth, &c.db))
+	c.srv = bootServe(t, cfg, append(extra, fx.Populate(&c.cells, &c.partition, &c.auth, &c.db))...)
 	call := func(method, path, body string, cookies []*http.Cookie) serveAnswer {
 		return serveCall(t, c.srv, method, path, body, cookies)
 	}
@@ -483,5 +484,44 @@ func TestCell_InviteAcceptChecksTheInvitesAccount(t *testing.T) {
 	if err := c.db.Table("invites").Where("email = ? AND status = ?", "leila.haddad@harborlegal.example", "pending").
 		Count(&pending).Error; err != nil || pending != 1 {
 		t.Fatalf("the refused accept changed the invite: %d pending (%v), want 1", pending, err)
+	}
+}
+
+// A native renewal on a cell checks the account its refresh token names
+// before anything is revoked, rotated or issued: another cell's account gets
+// 421 naming it and no token, and the refresh token still renews once the
+// account is back. An account with no record is recorded on this cell by the
+// renewal, with one warning.
+func TestCell_ANativeRenewalChecksTheTokensAccountBeforeItRotates(t *testing.T) {
+	door := newBootDoor(t)
+	logs := &bootLogCapture{}
+	c, _ := bootCell(t, connectorConfig(door), fx.Decorate(func(entities.Logger) entities.Logger { return logs }))
+	signIn := signInNativelyThroughTheDoor(t, c.srv, door, bootOwnerEmail, bootOwnerSubject, bootOwnerName)
+
+	c.moveAway(t, signIn.accountID)
+	got := renewNativeSession(t, c.srv, signIn.refreshToken)
+	if got.status != http.StatusMisdirectedRequest {
+		// The body is not printed: a renewal that was not refused holds tokens.
+		t.Fatalf("POST /api/auth/refresh for an account on another cell answered %d code %q, want 421",
+			got.status, refusalCode(got.body))
+	}
+	requireMisdirected(t, "POST /api/auth/refresh", got, signIn.accountID)
+	if strings.Contains(got.body, `"refresh_token"`) || strings.Contains(got.body, `"token"`) {
+		t.Fatal("a refused renewal handed back a token")
+	}
+	c.requireCellOf(t, signIn.accountID, otherCell)
+
+	// Nothing was spent: the same refresh token renews on the cell that holds
+	// the account.
+	c.moveHere(t, signIn.accountID)
+	renewed := decodeNativeSession(t, renewNativeSession(t, c.srv, signIn.refreshToken), "the renewal after the refusal")
+
+	// An account the seed missed is recorded by its renewal here.
+	c.unrecord(t, signIn.accountID)
+	before := len(logs.mentioning("this cell recorded it at sign-in"))
+	decodeNativeSession(t, renewNativeSession(t, c.srv, renewed.refreshToken), "the renewal of an unrecorded account")
+	c.requireCellOf(t, signIn.accountID, thisCell)
+	if after := len(logs.mentioning("this cell recorded it at sign-in")); after != before+1 {
+		t.Fatalf("the repair logged %d warning(s), want 1:\n%s", after-before, logs.text())
 	}
 }
