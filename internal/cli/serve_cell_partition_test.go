@@ -17,6 +17,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -87,6 +89,17 @@ func (c *cellServe) moveAway(t *testing.T, account string) {
 	t.Helper()
 	if _, err := c.cells.Move(context.Background(), account, otherCell); err != nil {
 		t.Fatalf("move %s to %s: %v", account, otherCell, err)
+	}
+	if f, ok := c.partition.(interface{ Forget(string) }); ok {
+		f.Forget(account)
+	}
+}
+
+// moveHere records account on this cell again, as a move back would.
+func (c *cellServe) moveHere(t *testing.T, account string) {
+	t.Helper()
+	if _, err := c.cells.Move(context.Background(), account, thisCell); err != nil {
+		t.Fatalf("move %s to %s: %v", account, thisCell, err)
 	}
 	if f, ok := c.partition.(interface{ Forget(string) }); ok {
 		f.Forget(account)
@@ -390,4 +403,44 @@ func TestCell_SignInsRefuseAnotherCellsAccountBeforeASession(t *testing.T) {
 		t.Fatalf("the sign-in resolved %s, want %s", again.accountID, rosa.accountID)
 	}
 	c.requireCellOf(t, rosa.accountID, thisCell)
+}
+
+// The token endpoint checks the account a code or a refresh token names before
+// it claims the code or rotates the token: another cell's account gets 421
+// naming it, and the code and the refresh token are left as they were, so the
+// cell that holds the account can still use them.
+func TestCell_TheTokenEndpointRefusesAnotherCellsAccountBeforeItWrites(t *testing.T) {
+	door := newBootDoor(t)
+	c, call := bootCell(t, connectorConfig(door))
+	rosa := signInWithPassword(t, c.srv, "rosa.calder@harborlegal.example", "correct horse battery staple")
+
+	registered := call(http.MethodPost, "/oauth/register",
+		`{"client_name":"Harbor Notes","redirect_uris":["`+connectorRedirectURI+`"],"grant_types":["authorization_code","refresh_token"]}`, nil)
+	var client struct {
+		ClientID string `json:"client_id"`
+	}
+	if registered.status != http.StatusCreated || json.Unmarshal([]byte(registered.body), &client) != nil {
+		t.Fatalf("POST /oauth/register answered %d %s", registered.status, registered.body)
+	}
+	sum := sha256.Sum256([]byte(connectorVerifier))
+	q := url.Values{"client_id": {client.ClientID}, "redirect_uri": {connectorRedirectURI}, "response_type": {"code"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}, "state": {"s1"}}
+	authorized := call(http.MethodGet, "/oauth/authorize?"+q.Encode(), "", rosa.cookies)
+	location, err := url.Parse(authorized.header.Get("Location"))
+	if authorized.status != http.StatusFound || err != nil || location.Query().Get("code") == "" {
+		t.Fatalf("GET /oauth/authorize answered %d, want a code", authorized.status)
+	}
+	exchange := url.Values{"grant_type": {"authorization_code"}, "code": {location.Query().Get("code")},
+		"redirect_uri": {connectorRedirectURI}, "client_id": {client.ClientID}, "code_verifier": {connectorVerifier}}
+
+	c.moveAway(t, rosa.accountID)
+	requireMisdirected(t, "POST /oauth/token (code)", postTokenForm(t, c.srv, exchange), rosa.accountID)
+	c.moveHere(t, rosa.accountID)
+	grant := decodeTokenAnswer(t, postTokenForm(t, c.srv, exchange), "the code exchange after the refusal")
+	grant.clientID = client.ClientID
+
+	c.moveAway(t, rosa.accountID)
+	requireMisdirected(t, "POST /oauth/token (refresh)", refreshConnector(t, c.srv, grant), rosa.accountID)
+	c.moveHere(t, rosa.accountID)
+	decodeTokenAnswer(t, refreshConnector(t, c.srv, grant), "the refresh after the refusal")
 }

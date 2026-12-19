@@ -46,6 +46,11 @@ type tokenErrorResponse struct {
 
 // Token returns a handler for the OAuth token endpoint.
 // POST /oauth/token
+//
+// On a cell (WithAccountGate) both grants check the account the code or the
+// refresh token names once the credential has validated, and before the code
+// is marked exchanged or the refresh token is rotated or revoked: an account
+// another cell holds is refused with 421, and nothing is written here.
 func Token(
 	jwtService authapp.JWTService,
 	codeRepo AuthCodeRepository,
@@ -53,7 +58,9 @@ func Token(
 	agentRepo authrepos.AgentRepository,
 	accountRepo authrepos.AccountRepository,
 	logger entities.Logger,
+	opts ...HandlerOption,
 ) echo.HandlerFunc {
+	options := newHandlerOptions(opts)
 	return func(c echo.Context) error {
 		// OAuth 2.0/2.1 §5.1: token responses must not be cached.
 		c.Response().Header().Set("Cache-Control", "no-store")
@@ -67,9 +74,9 @@ func Token(
 				Description: "grant_type is required",
 			})
 		case "authorization_code":
-			return handleAuthCodeGrant(c, jwtService, codeRepo, agentRepo, accountRepo, refreshRepo, logger)
+			return handleAuthCodeGrant(c, jwtService, codeRepo, agentRepo, accountRepo, refreshRepo, logger, options)
 		case "refresh_token":
-			return handleRefreshGrant(c, jwtService, refreshRepo, agentRepo, accountRepo, logger)
+			return handleRefreshGrant(c, jwtService, refreshRepo, agentRepo, accountRepo, logger, options)
 		default:
 			return c.JSON(http.StatusBadRequest, tokenErrorResponse{
 				Error: "unsupported_grant_type",
@@ -86,6 +93,7 @@ func handleAuthCodeGrant(
 	accountRepo authrepos.AccountRepository,
 	refreshRepo RefreshTokenRepository,
 	logger entities.Logger,
+	options handlerOptions,
 ) error {
 	ctx := c.Request().Context()
 	code := c.FormValue("code")
@@ -154,6 +162,12 @@ func handleAuthCodeGrant(
 		return c.JSON(http.StatusBadRequest, tokenErrorResponse{
 			Error: "invalid_grant",
 		})
+	}
+
+	// A cell exchanges a code only for an account it holds; the code stays
+	// unclaimed, so the cell that holds the account can exchange it.
+	if refused, err := options.refused(c, authCode.AccountID); refused {
+		return err
 	}
 
 	// Atomically claim the code (single-use enforcement). This must happen
@@ -262,6 +276,7 @@ func handleRefreshGrant(
 	agentRepo authrepos.AgentRepository,
 	accountRepo authrepos.AccountRepository,
 	logger entities.Logger,
+	options handlerOptions,
 ) error {
 	ctx := c.Request().Context()
 	rawToken := c.FormValue("refresh_token")
@@ -296,6 +311,12 @@ func handleRefreshGrant(
 		return c.JSON(http.StatusBadRequest, tokenErrorResponse{
 			Error: "invalid_grant",
 		})
+	}
+	// A cell renews only an account it holds, and writes nothing for another
+	// one: not a rotation, not a revocation. The cell that holds the account
+	// answers the same request in full.
+	if refused, err := options.refused(c, stored.AccountID); refused {
+		return err
 	}
 	if stored.Revoked {
 		// Reuse of a revoked refresh token signals theft. Revoke the

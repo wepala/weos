@@ -39,6 +39,11 @@ import (
 //
 // When allowedEmails is non-empty, an identity whose email is not in the list is
 // rejected before any account is created, so the server admits only known users.
+//
+// On a cell (WithAccountGate) the account the sign-in resolved is checked
+// before the pending code takes it: an account with no cell is recorded on
+// this one, and one another cell holds is refused with 421, so no code is
+// issued here for it.
 func Callback(
 	authService authapp.AuthenticationService,
 	sessionStore sessions.Store,
@@ -47,7 +52,9 @@ func Callback(
 	logger entities.Logger,
 	baseURL string,
 	allowedEmails []string,
+	opts ...HandlerOption,
 ) echo.HandlerFunc {
+	options := newHandlerOptions(opts)
 	return func(c echo.Context) error {
 		ctx := c.Request().Context()
 
@@ -182,6 +189,11 @@ func Callback(
 			if len(accounts) > 0 {
 				accountID = accounts[0].GetID()
 			}
+		}
+
+		// A cell issues a code only for an account it holds.
+		if refused, err := options.refused(c, accountID); refused {
+			return err
 		}
 
 		// Update the authorization code with identity info.

@@ -289,16 +289,18 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// themselves, against that session (cellSessionCheck). With no partition
 	// both are nil and nothing below mounts them.
 	//
-	// A sign-in (password, assertion) resolves the account itself, from a
-	// credential it validates, and asks signInCellCheck after it has resolved
-	// the account and before it makes a session: an account with no cell is
-	// recorded on this one first. It is nil with no partition.
+	// A handler that resolves the account itself, from a credential it
+	// validates, asks the same question after it has resolved the account and
+	// before it writes anything: a sign-in (password, assertion, the OAuth
+	// callback) asks signInCellCheck, which records an account with no cell
+	// on this one first; a token exchange asks accountCellCheck. Both are nil
+	// with no partition.
 	var cellCheck, cellSessionCheck echo.MiddlewareFunc
-	var signInCellCheck apimw.CellHolds
+	var signInCellCheck, accountCellCheck apimw.CellHolds
 	if partition != nil && partition.Cell() != "" {
 		cellCheck = apimw.CellPartition(partition, logger)
 		cellSessionCheck = apimw.CellPartitionBySession(partition, sessionManager, authService, logger)
-		signInCellCheck = signInCell
+		signInCellCheck, accountCellCheck = signInCell, partition
 	}
 
 	e.Use(apimw.Static(apimw.StaticConfig{
@@ -555,8 +557,18 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		authzHandler := weosoauth.Authorize(authService, sessionManager, sessionStore,
 			clientRepo, codeRepo, credentialRepo, logger, baseURL,
 			appCfg.OAuthEnabled(), appCfg.OAuth.AllowedEmails)
-		cbHandler := weosoauth.Callback(authService, sessionStore, codeRepo, accountRepo, logger, baseURL, appCfg.OAuth.AllowedEmails)
-		tokHandler := weosoauth.Token(jwtService, codeRepo, refreshRepo, agentRepo, accountRepo, logger)
+		// On a cell, the callback and the token endpoint check the account
+		// they resolved before they write the code's identity, claim a code or
+		// rotate a refresh token. The callback is a sign-in, so it records an
+		// account with no cell here; the token endpoint only checks.
+		var cbOpts, tokOpts []weosoauth.HandlerOption
+		if signInCellCheck != nil {
+			cbOpts = append(cbOpts, weosoauth.WithAccountGate(cellGate(signInCellCheck, logger)))
+			tokOpts = append(tokOpts, weosoauth.WithAccountGate(cellGate(accountCellCheck, logger)))
+		}
+		cbHandler := weosoauth.Callback(authService, sessionStore, codeRepo, accountRepo, logger, baseURL,
+			appCfg.OAuth.AllowedEmails, cbOpts...)
+		tokHandler := weosoauth.Token(jwtService, codeRepo, refreshRepo, agentRepo, accountRepo, logger, tokOpts...)
 		// On a cell, authorize issues a code only for a session whose account
 		// the cell holds. It is dispatched here, before routing, so the
 		// group checks below never see it.
@@ -997,6 +1009,14 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 // useOnCell mounts the cell check on g, after the group's own
 // authentication, when this process is a cell. With no partition check is nil
 // and the group is left exactly as it was.
+// cellGate is the OAuth handlers' cell check over cell: the same refusal the
+// route checks write.
+func cellGate(cell apimw.CellHolds, logger entities.Logger) weosoauth.AccountGate {
+	return func(c echo.Context, accountID string) (bool, error) {
+		return apimw.RefuseMisdirected(c, cell, accountID, logger)
+	}
+}
+
 func useOnCell(g *echo.Group, check echo.MiddlewareFunc) {
 	if check != nil {
 		g.Use(check)
