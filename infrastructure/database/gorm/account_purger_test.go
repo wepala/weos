@@ -759,3 +759,56 @@ func TestAccountPurger_JobLeasesGoWithTheAccount(t *testing.T) {
 		t.Error("another account's lease was deleted with the account")
 	}
 }
+
+// A partitioned instance records which cell holds each account. The purge
+// deletes the account's cell record with the account, and leaves every other
+// account's record where it was.
+func TestAccountPurger_TheCellRecordGoesWithTheAccount(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.must(f.db.AutoMigrate(&models.AccountCell{}))
+	f.account("acct-harbor")
+	f.account("acct-other")
+	f.person("ops", "acct-harbor")
+	f.person("guest", "acct-other")
+	f.must(f.db.Create(&models.AccountCell{AccountID: "acct-harbor", CellID: "n4h7k2qd", RecordedAt: 1}).Error)
+	f.must(f.db.Create(&models.AccountCell{AccountID: "acct-other", CellID: "n4h7k2qd", RecordedAt: 1}).Error)
+	f.must(f.db.Create(&models.AccountCell{AccountID: "acct-third", CellID: "q8z3m5vw", RecordedAt: 1}).Error)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	if _, err := purger.Purge(context.Background(), "acct-harbor"); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if f.count("account_cells", "account_id = 'acct-harbor'") != 0 {
+		t.Error("account_cells still holds the purged account's record")
+	}
+	if f.count("account_cells", "account_id IN ('acct-other', 'acct-third')") != 2 {
+		t.Error("another account's cell record was deleted with the account")
+	}
+	if left, err := purger.Remains(context.Background(), "acct-harbor"); err != nil || left {
+		t.Fatalf("Remains after the purge = %v, %v; want false", left, err)
+	}
+}
+
+// A cell record that names an account whose row is gone is an orphan: the
+// purge finds it and sweeps it.
+func TestAccountPurger_SweepsAnOrphanCellRecord(t *testing.T) {
+	f := newPurgeFixture(t)
+	f.must(f.db.AutoMigrate(&models.AccountCell{}))
+	f.must(f.db.Create(&models.AccountCell{AccountID: "acct-gone", CellID: "n4h7k2qd", RecordedAt: 1}).Error)
+	f.must(f.db.Create(&models.AccountCell{AccountID: "acct-other", CellID: "n4h7k2qd", RecordedAt: 1}).Error)
+
+	purger := NewAccountPurgerForTest(f.db, f.pm, &testLogger{})
+	left, err := purger.Remains(context.Background(), "acct-gone")
+	if err != nil || !left {
+		t.Fatalf("Remains with an orphan cell record = %v, %v; want true", left, err)
+	}
+	if _, err := purger.Purge(context.Background(), "acct-gone"); err != nil {
+		t.Fatalf("Purge of the orphan: %v", err)
+	}
+	if f.count("account_cells", "account_id = 'acct-gone'") != 0 {
+		t.Error("the orphan cell record was not swept")
+	}
+	if f.count("account_cells", "account_id = 'acct-other'") != 1 {
+		t.Error("another account's cell record was swept with the orphan")
+	}
+}
