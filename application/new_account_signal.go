@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	weosentities "github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 
 	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
@@ -55,19 +56,23 @@ type newAccountSignalService struct {
 	// cell and cells, on a cell (CELL_ID), record on this cell every account
 	// that signs in here and has no cell yet (decision 2B). Empty: nothing is
 	// recorded. forget, when the partition caches, drops its cached answer for
-	// an account just recorded.
+	// an account just recorded. logger takes one warning per account recorded.
 	cell   string
 	cells  repositories.AccountCells
 	forget func(accountID string)
+	logger weosentities.Logger
 }
 
 // recordNewAccountsOnCell has the authentication service record on this cell
-// (CELL_ID) every account that signs in here with no cell recorded. With no
-// partition it changes nothing.
+// (CELL_ID) every account that signs in here with no cell recorded, with a
+// warning in logger for each one. With no partition it changes nothing.
 func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition AccountPartition,
-	cells repositories.AccountCells) authapp.AuthenticationService {
+	cells repositories.AccountCells, logger weosentities.Logger) authapp.AuthenticationService {
 	if s, ok := svc.(*newAccountSignalService); ok && partition != nil && partition.Cell() != "" {
-		s.cell, s.cells = partition.Cell(), cells
+		s.cell, s.cells, s.logger = partition.Cell(), cells, logger
+		if s.logger == nil {
+			s.logger = discardSignInLogs{}
+		}
 		if f, ok := partition.(interface{ Forget(accountID string) }); ok {
 			s.forget = f.Forget
 		}
@@ -89,6 +94,11 @@ func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition Accoun
 // account whose first record failed would be refused, 421, on every cell for
 // good. A failure is returned, so the sign-in never hands out a session the
 // cells would refuse.
+//
+// This is the design, not a stopgap: an account the seed (weos account
+// seed-cell) missed is recorded on the first cell it signs in on. Each write
+// logs one warning, so the operator sees the account this cell took; a
+// sign-in of an account already recorded writes nothing and logs nothing.
 func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *entities.Account) error {
 	if s.cells == nil || s.cell == "" || account == nil || account.GetID() == "" {
 		return nil
@@ -97,7 +107,12 @@ func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *ent
 	if err != nil {
 		return fmt.Errorf("record the account on this cell: %w", err)
 	}
-	if wrote && s.forget != nil {
+	if !wrote {
+		return nil
+	}
+	s.logger.Warn(ctx, "the account had no cell record; this cell recorded it at sign-in",
+		"account_id", account.GetID(), "cell_id", s.cell)
+	if s.forget != nil {
 		s.forget(account.GetID())
 	}
 	return nil

@@ -196,7 +196,7 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		fx.Provide(ProvideAccountPartition),
 		fx.Provide(ProvideJobRunner),
 		fx.Invoke(func(r *JobRunner, p AccountPartition) { r.WithPartition(p) }),
-		// On a cell, every account this process creates is recorded on it.
+		// On a cell, every account that signs in with no cell is recorded on it.
 		fx.Decorate(recordNewAccountsOnCell),
 		// The read half of the fence: the repository fences every scoped read
 		// by account once the fence is armed.

@@ -40,9 +40,9 @@ after a roll, records nothing new.
 
 It prints how many accounts it recorded and how many it left alone. Run it once,
 with the same DATABASE_DSN the cells use, before the second cell takes traffic.
-A cell refuses (421, logged at error level) a request for any account no cell
-holds, so an account this seed missed is refused loudly, never served from the
-wrong cell.`,
+An account this seed misses is recorded on the first cell it signs in on, with
+a warning in that cell's log. The seed is the way to record every account at
+once, up front.`,
 	Args:         cobra.ExactArgs(1),
 	RunE:         runAccountSeedCell,
 	SilenceUsage: true,
