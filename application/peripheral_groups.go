@@ -550,9 +550,16 @@ func adoptedAccounts(payload any) (from, to string) {
 // ensureAccountOntology projects a type's ontology into an account store the
 // first time that account publishes an instance of the type (memoized). Idempotent
 // on the store side; the cache just avoids repeating the work per instance.
+//
+// A store that keeps nothing (a cell's store for an account another cell
+// holds) is not memoized: nothing was written, so when the account moves to
+// this cell its next instance still gets the type's class triples.
 func (p *oxigraphProjector) ensureAccountOntology(
 	ctx context.Context, store repositories.KnowledgeGraphStore, accountID, aggregateID string,
 ) error {
+	if store == nil || !store.Active() {
+		return nil
+	}
 	typeSlug := identity.ExtractResourceTypeSlug(aggregateID)
 	if typeSlug == "" {
 		return nil

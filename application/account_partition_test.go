@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/wepala/weos/v3/internal/config"
+
+	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
 )
 
 // memCells is an in-memory account -> cell record.
@@ -248,4 +250,60 @@ func TestAnAccountThatMovesAwayDuringARunIsSkipped(t *testing.T) {
 	if len(run.Failed) != 0 {
 		t.Fatalf("failed = %v, want none", run.Failed)
 	}
+}
+
+// A cell's projector writes nothing for an account another cell holds. When
+// that account moves here, its next instance of a type still gets the type's
+// class triples: the foreign event's nop store did not mark the ontology as
+// projected.
+func TestAForeignAccountThatMovesHereGetsItsOntologyTriples(t *testing.T) {
+	ctx := context.Background()
+	cells := newMemCells(map[string]string{"acct-tomas": "q8z3m5vw"})
+	partition := NewRecordedCellPartition("n4h7k2qd", cells, 0)
+	store := &fakeKGStore{active: true}
+	stores := partitionStores(&fakeStores{perAccount: true, active: true, store: store}, partition)
+	es := &fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{}}
+	for _, urn := range []string{"urn:product:1", "urn:product:2"} {
+		es.tx["tx-"+urn] = []domain.EventEnvelope[any]{{
+			AggregateID: urn, EventType: "Resource.Created", SequenceNo: 1,
+			Payload: map[string]any{"TypeSlug": "product", "AccountID": "acct-tomas",
+				"Data": map[string]any{"@id": urn, "name": "Widget"}},
+		}}
+	}
+	rt := makeRT("product", `{"@vocab":"https://schema.org/"}`)
+	proj := newOxigraphProjector(es, stores, &kgTypeRepo{rt: rt}, noopLogger{})
+	publish := func(urn string) {
+		t.Helper()
+		env := domain.EventEnvelope[any]{AggregateID: urn, EventType: "Resource.Published",
+			TransactionID: "tx-" + urn, SequenceNo: 1, Payload: map[string]any{"AccountID": "acct-tomas"}}
+		if err := proj.handle(ctx, env); err != nil {
+			t.Fatalf("publish %s: %v", urn, err)
+		}
+	}
+
+	publish("urn:product:1")
+	if len(store.addCalls) != 0 || len(store.loadedFormats) != 0 {
+		t.Fatalf("the cell wrote a foreign account's graph: adds %v, loads %v", store.addCalls, store.loadedFormats)
+	}
+	if _, err := cells.Move(ctx, "acct-tomas", "n4h7k2qd"); err != nil {
+		t.Fatal(err)
+	}
+	publish("urn:product:2")
+	if !hasClassTriple(store, "https://schema.org/product") {
+		t.Fatalf("the moved account's store has no class triple for product: %+v", store.addCalls)
+	}
+}
+
+func hasClassTriple(store *fakeKGStore, class string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, call := range store.addCalls {
+		for _, tr := range call {
+			if tr.Subject == class && tr.Predicate == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" &&
+				tr.Object == "http://www.w3.org/2000/01/rdf-schema#Class" {
+				return true
+			}
+		}
+	}
+	return false
 }
