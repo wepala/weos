@@ -451,3 +451,41 @@ func hasClassTriple(store *fakeKGStore, class string) bool {
 	}
 	return false
 }
+
+// The recheck before each claim reads the record, not the partition's cache.
+// With a cache that outlives the run, the list read before the first account
+// caches "held" for acct-b; acct-b then moves away while acct-a's job runs,
+// and the cell must still skip it.
+func TestAnAccountThatMovesAwayWithinTheCacheTTLIsSkipped(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-a": "n4h7k2qd", "acct-b": "n4h7k2qd"})
+	partition := NewRecordedCellPartition("n4h7k2qd", cells, time.Hour)
+	if held, err := partition.Holds(context.Background(), "acct-b"); err != nil || !held {
+		t.Fatalf("Holds(acct-b) = %v, %v before the move, want true", held, err)
+	}
+	runner := NewJobRunner(newMemLeases(), &fenceReader{accounts: []string{"acct-a", "acct-b"}},
+		&errorLog{}, "p1", "n4h7k2qd", time.Minute).
+		WithPartition(partition)
+	var seen []string
+	run, err := runner.ForEachAccount(context.Background(), "pull", JobOptions{},
+		func(ctx context.Context, account string) error {
+			seen = append(seen, account)
+			if account == "acct-a" {
+				if _, err := cells.Move(ctx, "acct-b", "q8z3m5vw"); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := partition.Holds(context.Background(), "acct-b"); err != nil || !held {
+		t.Fatalf("Holds(acct-b) = %v, %v after the move, want the cached true: the test needs a live cache", held, err)
+	}
+	if len(seen) != 1 || seen[0] != "acct-a" {
+		t.Fatalf("ran for %v, want [acct-a]: acct-b moved away within the cache's life", seen)
+	}
+	if len(run.Skipped) != 1 || run.Skipped[0] != "acct-b" {
+		t.Fatalf("skipped = %v, want [acct-b]", run.Skipped)
+	}
+}

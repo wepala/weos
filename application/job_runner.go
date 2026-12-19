@@ -534,12 +534,15 @@ func (r *JobRunner) WithPartition(p AccountPartition) *JobRunner {
 }
 
 // stillOnThisCell says whether this cell holds the account now; always true
-// when the instance is not partitioned.
+// when the instance is not partitioned. It reads the record, not the
+// partition's cache (holdsNow): the list ForEachAccount read through the cache
+// put the account there, so a cached answer here would only repeat it, and an
+// account that moved away within the cache's life would still run here.
 func (r *JobRunner) stillOnThisCell(ctx context.Context, account string) (bool, error) {
 	if r.partition == nil || r.partition.Cell() == "" {
 		return true, nil
 	}
-	held, err := r.partition.Holds(ctx, account)
+	held, err := holdsNow(ctx, r.partition, account)
 	if err != nil {
 		return false, fmt.Errorf("read whether this cell holds the account: %w", err)
 	}
