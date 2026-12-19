@@ -113,6 +113,20 @@ func validatedSessionAccount(r *http.Request, sm session.SessionManager, as auth
 	return info.AccountID
 }
 
+// RefuseMisdirected is the cell check for a handler that resolves the account
+// itself, from a credential it validates: a sign-in, a token exchange, an
+// invite. It writes the same refusal as CellPartition (421 with
+// MisdirectedAccountHeader naming the account, or 503 when the record cannot
+// be read) when account is not on the cell, and reports whether it refused.
+// The handler calls it after it has resolved the account and before it writes
+// anything. A nil cell, or an empty account, never refuses.
+func RefuseMisdirected(c echo.Context, cell CellHolds, account string, logger entities.Logger) (bool, error) {
+	if cell == nil {
+		return false, nil
+	}
+	return refuseForeignAccount(c, cell, account, logger)
+}
+
 // refuseForeignAccount writes the cell's refusal when account is not on this
 // cell, and reports whether it refused. The refusal names the account
 // (MisdirectedAccountHeader) and is logged at error level, so an account no

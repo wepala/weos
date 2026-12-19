@@ -57,6 +57,7 @@ type cellServe struct {
 	cells     repositories.AccountCells
 	partition application.AccountPartition
 	auth      authapp.AuthenticationService
+	db        *gormlib.DB
 }
 
 // cellInstanceAdmin is the account that runs a test cell's instance: a cell
@@ -73,7 +74,7 @@ func bootCell(t *testing.T, cfg config.Config) (*cellServe, func(method, path, b
 		cfg.InstanceAdminAccountID = cellInstanceAdmin
 	}
 	c := &cellServe{}
-	c.srv = bootServe(t, cfg, fx.Populate(&c.cells, &c.partition, &c.auth))
+	c.srv = bootServe(t, cfg, fx.Populate(&c.cells, &c.partition, &c.auth, &c.db))
 	call := func(method, path, body string, cookies []*http.Cookie) serveAnswer {
 		return serveCall(t, c.srv, method, path, body, cookies)
 	}
@@ -89,6 +90,27 @@ func (c *cellServe) moveAway(t *testing.T, account string) {
 	}
 	if f, ok := c.partition.(interface{ Forget(string) }); ok {
 		f.Forget(account)
+	}
+}
+
+// unrecord deletes the account's cell record, as an account the seed missed
+// would have none.
+func (c *cellServe) unrecord(t *testing.T, account string) {
+	t.Helper()
+	if err := c.db.Exec("DELETE FROM account_cells WHERE account_id = ?", account).Error; err != nil {
+		t.Fatalf("delete the cell record of %s: %v", account, err)
+	}
+	if f, ok := c.partition.(interface{ Forget(string) }); ok {
+		f.Forget(account)
+	}
+}
+
+// requireCellOf fails unless the record names cell for account.
+func (c *cellServe) requireCellOf(t *testing.T, account, cell string) {
+	t.Helper()
+	got, found, err := c.cells.CellOf(context.Background(), account)
+	if err != nil || !found || got != cell {
+		t.Fatalf("account %s is recorded on %q (found %v, err %v), want %s", account, got, found, err, cell)
 	}
 }
 
@@ -332,4 +354,40 @@ func TestCell_ServeRefusesACellWithoutAnArmedAccountFence(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A password sign-in and an asserted sign-in check the account they resolved
+// before any session or token is made: an account another cell holds gets 421
+// naming it and no cookie, and the record keeps it on the other cell. An
+// account with no record is recorded on this cell by its sign-in.
+func TestCell_SignInsRefuseAnotherCellsAccountBeforeASession(t *testing.T) {
+	door := newBootDoor(t)
+	c, call := bootCell(t, connectorConfig(door))
+
+	const password = "correct horse battery staple"
+	rosa := signInWithPassword(t, c.srv, "rosa.calder@harborlegal.example", password)
+	c.moveAway(t, rosa.accountID)
+	got := call(http.MethodPost, "/api/auth/password-login",
+		`{"email":"rosa.calder@harborlegal.example","password":"`+password+`"}`, nil)
+	requireMisdirected(t, "POST /api/auth/password-login", got, rosa.accountID)
+	if len(got.cookies) != 0 {
+		t.Fatalf("a refused password sign-in set %d cookie(s), want none", len(got.cookies))
+	}
+	c.requireCellOf(t, rosa.accountID, otherCell)
+
+	_, dana := signInAtTheDoor(t, call, door, bootOwnerEmail, "108234567890", "Dana Whitfield")
+	c.moveAway(t, dana)
+	got = call(http.MethodPost, "/api/auth/assert", door.assertionBodyFor(t, bootOwnerEmail, "108234567890", "Dana Whitfield"), nil)
+	requireMisdirected(t, "POST /api/auth/assert", got, dana)
+	if len(got.cookies) != 0 {
+		t.Fatalf("a refused asserted sign-in set %d cookie(s), want none", len(got.cookies))
+	}
+	c.requireCellOf(t, dana, otherCell)
+
+	// An account the seed missed is recorded by its first sign-in here.
+	c.unrecord(t, rosa.accountID)
+	if again := passwordLogin(t, c.srv, "rosa.calder@harborlegal.example", password); again.accountID != rosa.accountID {
+		t.Fatalf("the sign-in resolved %s, want %s", again.accountID, rosa.accountID)
+	}
+	c.requireCellOf(t, rosa.accountID, thisCell)
 }

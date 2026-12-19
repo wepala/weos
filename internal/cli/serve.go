@@ -199,6 +199,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	var nativeSessions *handlers.NativeSessionIssuer
 	var accountFence *application.AccountFence
 	var partition application.AccountPartition
+	var signInCell *application.SignInCell
 
 	registry := presets.NewDefaultRegistry()
 
@@ -241,7 +242,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		fx.Populate(&notificationService),
 		fx.Populate(&erasureService, &erasureLocks, &memberQuery, &memberDirectory, &resourceRepo),
 		fx.Populate(&accountFence),
-		fx.Populate(&partition),
+		fx.Populate(&partition, &signInCell),
 	}
 	fxOpts = append(fxOpts, extra...)
 	app := fx.New(fxOpts...)
@@ -287,10 +288,17 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// resolved (cellCheck), and, for the handlers that read the session
 	// themselves, against that session (cellSessionCheck). With no partition
 	// both are nil and nothing below mounts them.
+	//
+	// A sign-in (password, assertion) resolves the account itself, from a
+	// credential it validates, and asks signInCellCheck after it has resolved
+	// the account and before it makes a session: an account with no cell is
+	// recorded on this one first. It is nil with no partition.
 	var cellCheck, cellSessionCheck echo.MiddlewareFunc
+	var signInCellCheck apimw.CellHolds
 	if partition != nil && partition.Cell() != "" {
 		cellCheck = apimw.CellPartition(partition, logger)
 		cellSessionCheck = apimw.CellPartitionBySession(partition, sessionManager, authService, logger)
+		signInCellCheck = signInCell
 	}
 
 	e.Use(apimw.Static(apimw.StaticConfig{
@@ -376,6 +384,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		ErasureLocks:   erasureLocks,
 		JWTService:     jwtService,
 		NativeSessions: nativeSessions,
+		Cell:           signInCellCheck,
 	})
 	handlers.MountPasswordAuth(api, passwordAuthHandlers, handlers.PasswordAuthRoutes{
 		SignIn:       appCfg.PasswordAuthEnabled,

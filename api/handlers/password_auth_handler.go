@@ -80,6 +80,11 @@ type PasswordAuthHandlerConfig struct {
 	// (wm-9uc01). When it is nil the handler builds one from AuthService and
 	// the fields above, so a handler built without it answers as it always did.
 	NativeSessions *NativeSessionIssuer
+	// Cell, on a cell (CELL_ID), checks the account a sign-in resolved before
+	// any session or token is created for it: an account another cell holds
+	// is refused with 421 naming it, and one with no cell is recorded on this
+	// cell (application.SignInCell). Nil, the default, checks nothing.
+	Cell apimw.CellHolds
 }
 
 type PasswordAuthHandler struct {
@@ -422,6 +427,13 @@ func (h *PasswordAuthHandler) completeAuthAs(
 			accountID = locked.GetID()
 			erasurePending = true
 		}
+	}
+
+	// A cell signs in only an account it holds (CELL_ID). The check comes
+	// before the session, the cookies and the tokens, so a refused sign-in
+	// creates none of them here; the cell that holds the account answers it.
+	if refused, err := apimw.RefuseMisdirected(c, h.cfg.Cell, accountID, h.cfg.Logger); refused {
+		return err
 	}
 
 	// AccountAlreadyVerified is safe here and only here: the account came back

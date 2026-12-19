@@ -194,6 +194,7 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// the one question every rail asks of it. No CELL_ID, no partition.
 		fx.Provide(gorm.ProvideAccountCellRepository),
 		fx.Provide(ProvideAccountPartition),
+		fx.Provide(ProvideSignInCell),
 		fx.Provide(ProvideJobRunner),
 		fx.Invoke(func(r *JobRunner, p AccountPartition) { r.WithPartition(p) }),
 		// On a cell, every account that signs in with no cell is recorded on it.
