@@ -79,7 +79,8 @@ type OAuthConfig struct {
 	// private key, or "auto" to generate an ephemeral key. It is honored
 	// whenever the instance has any sign-in (AuthEnabled: an OAuth provider,
 	// password sign-in or a trusted issuer), so tokens survive a restart only
-	// when it is set; with no sign-in it is ignored.
+	// when it is set; with no sign-in it is ignored. A cell (CELL_ID) with
+	// sign-in must set it, to the same key on every cell (ValidateCell).
 	JWTSigningKey       string
 	DynamicRegistration bool // Enable OAuth Dynamic Client Registration (RFC 7591)
 
@@ -828,6 +829,12 @@ func (c Config) ValidateSharedInstanceAdmin() error {
 // other cell's records. Whether the fence is armed is known only once the
 // store is open; the account partition checks that when the cell starts.
 //
+// And it refuses a cell with sign-in (AuthEnabled) whose JWT_SIGNING_KEY is
+// unset or "auto": each cell would make its own key, so an access token
+// signed on one cell would be refused on every other. Every cell must be
+// given the same key. A cell with no sign-in issues no tokens, and its key is
+// ignored, so it is not asked for.
+//
 // With CELL_ID unset nothing is checked.
 func (c Config) ValidateCell() error {
 	if c.CellID == "" {
@@ -838,6 +845,11 @@ func (c Config) ValidateCell() error {
 	}
 	if c.EffectiveAccountMode() == AccountModeOff {
 		return ErrCellNeedsAccountFence
+	}
+	if c.AuthEnabled() {
+		if key := strings.TrimSpace(c.OAuth.JWTSigningKey); key == "" || key == "auto" {
+			return ErrCellNeedsSigningKey
+		}
 	}
 	return nil
 }

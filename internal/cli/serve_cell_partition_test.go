@@ -68,13 +68,17 @@ type cellServe struct {
 const cellInstanceAdmin = "acct-instance-admin"
 
 // bootCell boots serve for cfg as the cell thisCell, with the account fence
-// on (ACCOUNT_MODE=shared), as a cell needs.
+// on (ACCOUNT_MODE=shared) and, when cfg has sign-in, a configured signing
+// key, as a cell needs.
 func bootCell(t *testing.T, cfg config.Config, extra ...fx.Option) (*cellServe, func(method, path, body string, cookies []*http.Cookie) serveAnswer) {
 	t.Helper()
 	cfg.CellID = thisCell
 	cfg.AccountMode = config.AccountModeShared
 	if cfg.InstanceAdminAccountID == "" {
 		cfg.InstanceAdminAccountID = cellInstanceAdmin
+	}
+	if cfg.AuthEnabled() && cfg.OAuth.JWTSigningKey == "" {
+		cfg.OAuth.JWTSigningKey = bootSigningKeyPEM(t)
 	}
 	c := &cellServe{}
 	c.srv = bootServe(t, cfg, append(extra, fx.Populate(&c.cells, &c.partition, &c.auth, &c.db))...)
@@ -365,6 +369,48 @@ func TestCell_ServeRefusesACellWithoutAnArmedAccountFence(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A cell with sign-in signs its tokens with the key every cell shares, so
+// serve refuses to start one whose JWT_SIGNING_KEY is unset or "auto", and the
+// refusal says every cell needs the same key. The same instance with no
+// CELL_ID starts with either value.
+func TestCell_ServeRefusesACellWithoutASharedSigningKey(t *testing.T) {
+	for _, key := range []string{"", "auto"} {
+		t.Run("JWT_SIGNING_KEY="+key, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.CellID = thisCell
+			cfg.AccountMode = config.AccountModeShared
+			cfg.InstanceAdminAccountID = cellInstanceAdmin
+			cfg.PasswordAuthEnabled = true
+			cfg.OAuth.JWTSigningKey = key
+			dir := t.TempDir()
+			cfg.DatabaseDSN = filepath.Join(dir, "weos.db")
+			cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
+			cfg.LogLevel = "error"
+			_, app, err := buildServer(cfg)
+			if err == nil {
+				if app != nil {
+					_ = app.Stop(t.Context())
+				}
+				t.Fatal("a cell with sign-in and no shared signing key started; want serve to refuse")
+			}
+			if !errors.Is(err, config.ErrCellNeedsSigningKey) {
+				t.Fatalf("the refusal %v is not config.ErrCellNeedsSigningKey", err)
+			}
+			for _, words := range []string{"CELL_ID", "JWT_SIGNING_KEY", "every cell"} {
+				if !strings.Contains(err.Error(), words) {
+					t.Errorf("the refusal %q does not say %q", err, words)
+				}
+			}
+
+			cfg.CellID = ""
+			srv := bootServe(t, cfg)
+			if got := serveCall(t, srv, http.MethodGet, "/api/health", "", nil); got.status != http.StatusOK {
+				t.Fatalf("with no CELL_ID, GET /api/health answered %d, want 200", got.status)
+			}
+		})
+	}
 }
 
 // A password sign-in and an asserted sign-in check the account they resolved

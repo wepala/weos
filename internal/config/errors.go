@@ -58,6 +58,15 @@ var (
 		"with no account remain (or could not be counted), so reads are not fenced by account; give them an owner " +
 		"with `weos maintenance assign-owner` (run it without CELL_ID), then start the cell again")
 
+	// ErrCellNeedsSigningKey is returned when a cell (CELL_ID) with sign-in
+	// runs with JWT_SIGNING_KEY unset or "auto". Each cell would then make its
+	// own key at start, so a valid access token would be refused 401 on any
+	// other cell, before that cell could answer 421 for the account, and every
+	// token would stop working when its account moves to another cell.
+	ErrCellNeedsSigningKey = errors.New("CELL_ID with sign-in needs JWT_SIGNING_KEY set to a PEM-encoded RSA " +
+		"private key, the same key on every cell (unset or \"auto\" makes each cell sign with its own key, so a " +
+		"token from one cell is refused on another)")
+
 	// ErrInvalidLogLevel is returned when LogLevel has an invalid value.
 	ErrInvalidLogLevel = errors.New("invalid log level, must be one of: debug, info, warn, error")
 )

@@ -704,6 +704,52 @@ func TestValidateCellNeedsTheAccountFence(t *testing.T) {
 	}
 }
 
+// A cell with sign-in needs one signing key that every cell shares: unset or
+// "auto" makes each cell sign with a key of its own, so a valid token from one
+// cell is refused on another. The refusal names CELL_ID and JWT_SIGNING_KEY
+// and says the key is shared. A cell with no sign-in issues no tokens and is
+// not asked for a key, and with no CELL_ID nothing is checked.
+func TestValidateCellNeedsASharedSigningKey(t *testing.T) {
+	const pemKey = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+	for _, tc := range []struct {
+		name    string
+		cell    string
+		signIn  bool
+		key     string
+		refused bool
+	}{
+		{"cell, sign-in, key unset", "cell-a", true, "", true},
+		{"cell, sign-in, key auto", "cell-a", true, "auto", true},
+		{"cell, sign-in, key blank", "cell-a", true, "  ", true},
+		{"cell, sign-in, key set", "cell-a", true, pemKey, false},
+		{"cell, no sign-in, key unset", "cell-a", false, "", false},
+		{"no cell, sign-in, key unset", "", true, "", false},
+		{"no cell, sign-in, key auto", "", true, "auto", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.CellID, cfg.AccountMode = tc.cell, AccountModeShared
+			cfg.PasswordAuthEnabled = tc.signIn
+			cfg.OAuth.JWTSigningKey = tc.key
+			err := cfg.ValidateCell()
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrCellNeedsSigningKey) {
+				t.Fatalf("err = %v, want ErrCellNeedsSigningKey", err)
+			}
+			for _, words := range []string{"CELL_ID", "JWT_SIGNING_KEY", "every cell"} {
+				if !strings.Contains(err.Error(), words) {
+					t.Errorf("the refusal %q does not say %q", err, words)
+				}
+			}
+		})
+	}
+}
+
 // Story wm-lj4hjr.5: the background job leases read their instance name and
 // their TTL from the environment; a TTL that is not a positive duration is
 // left at zero, which the runner reads as its default.
