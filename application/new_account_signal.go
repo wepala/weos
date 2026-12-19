@@ -56,7 +56,8 @@ type newAccountSignalService struct {
 	// cell and cells, on a cell (CELL_ID), record on this cell every account
 	// that signs in here and has no cell yet (decision 2B). Empty: nothing is
 	// recorded. forget, when the partition caches, drops its cached answer for
-	// an account just recorded. logger takes one warning per account recorded.
+	// an account just recorded. logger takes one warning per existing account
+	// recorded at sign-in (the repair), and a debug line per new account.
 	cell   string
 	cells  repositories.AccountCells
 	forget func(accountID string)
@@ -64,8 +65,9 @@ type newAccountSignalService struct {
 }
 
 // recordNewAccountsOnCell has the authentication service record on this cell
-// (CELL_ID) every account that signs in here with no cell recorded, with a
-// warning in logger for each one. With no partition it changes nothing.
+// (CELL_ID) every account that signs in here with no cell recorded. An
+// existing account recorded at sign-in logs a warning in logger; an account
+// recorded as it is created does not. With no partition it changes nothing.
 func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition AccountPartition,
 	cells repositories.AccountCells, logger weosentities.Logger) authapp.AuthenticationService {
 	if s, ok := svc.(*newAccountSignalService); ok && partition != nil && partition.Cell() != "" {
@@ -78,6 +80,11 @@ func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition Accoun
 		}
 	}
 	return svc
+}
+
+// onCell reports whether this service records accounts on a cell.
+func (s *newAccountSignalService) onCell() bool {
+	return s.cells != nil && s.cell != ""
 }
 
 // recordOnCell records the account of a sign-in that succeeded on this cell,
@@ -96,11 +103,16 @@ func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition Accoun
 // cells would refuse.
 //
 // This is the design, not a stopgap: an account the seed (weos account
-// seed-cell) missed is recorded on the first cell it signs in on. Each write
-// logs one warning, so the operator sees the account this cell took; a
+// seed-cell) missed is recorded on the first cell it signs in on. created
+// tells the two writes apart. When the sign-in created the account (a
+// registration, or an OAuth or asserted sign-in that found no credential), the
+// record is the normal one for a new account and logs at debug only. When it
+// signed in an account that already existed, the record was missed (by the
+// seed, or by a write that failed after the account was created), so the
+// write logs one warning and the operator sees the account this cell took. A
 // sign-in of an account already recorded writes nothing and logs nothing.
-func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *entities.Account) error {
-	if s.cells == nil || s.cell == "" || account == nil || account.GetID() == "" {
+func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *entities.Account, created bool) error {
+	if !s.onCell() || account == nil || account.GetID() == "" {
 		return nil
 	}
 	wrote, err := s.cells.Record(ctx, account.GetID(), s.cell)
@@ -110,8 +122,13 @@ func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *ent
 	if !wrote {
 		return nil
 	}
-	s.logger.Warn(ctx, "the account had no cell record; this cell recorded it at sign-in",
-		"account_id", account.GetID(), "cell_id", s.cell)
+	if created {
+		s.logger.Debug(ctx, "this cell recorded the account it created",
+			"account_id", account.GetID(), "cell_id", s.cell)
+	} else {
+		s.logger.Warn(ctx, "the account had no cell record; this cell recorded it at sign-in",
+			"account_id", account.GetID(), "cell_id", s.cell)
+	}
 	if s.forget != nil {
 		s.forget(account.GetID())
 	}
@@ -128,8 +145,11 @@ func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *ent
 // query and will surface any real DB error itself (failing the login before
 // the flag is ever consumed on the redirect path).
 //
-// The pre-check only runs when a caller installed a flag via WithNewAccountFlag,
-// keeping password and MCP login paths free of the extra query.
+// The pre-check runs when a caller installed a flag via WithNewAccountFlag, and
+// on a cell, where it tells recordOnCell whether this sign-in created the
+// account. Elsewhere password and MCP login paths stay free of the extra query.
+// For the cell a failed lookup counts as an existing account, so a missed
+// record is never logged quietly.
 func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInfo authapp.UserInfo) (*entities.Agent, *entities.Credential, *entities.Account, error) {
 	if s.lock != nil {
 		keys := signInLockKeys(userInfo.Provider, userInfo.ProviderUserID, repositories.FoldCredentialEmail(userInfo.Email))
@@ -142,13 +162,18 @@ func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInf
 			ctx = withSignInKeysHeld(ctx, keys)
 		}
 	}
-	if flag := NewAccountFlagFromContext(ctx); flag != nil {
-		existing, _ := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
-		*flag = existing == nil
+	created := false
+	flag := NewAccountFlagFromContext(ctx)
+	if (flag != nil || s.onCell()) && s.credentials != nil {
+		existing, lookupErr := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
+		if flag != nil {
+			*flag = existing == nil
+		}
+		created = lookupErr == nil && existing == nil
 	}
 	agent, cred, account, err := s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
 	if err == nil {
-		if recErr := s.recordOnCell(ctx, account); recErr != nil {
+		if recErr := s.recordOnCell(ctx, account, created); recErr != nil {
 			return nil, nil, nil, recErr
 		}
 	}
@@ -177,7 +202,8 @@ func (s *newAccountSignalService) RegisterPassword(ctx context.Context, email, d
 	}
 	agent, cred, account, err := s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
 	if err == nil {
-		if recErr := s.recordOnCell(ctx, account); recErr != nil {
+		// A registration that succeeds has created the person and the account.
+		if recErr := s.recordOnCell(ctx, account, true); recErr != nil {
 			return nil, nil, nil, recErr
 		}
 	}
@@ -186,11 +212,12 @@ func (s *newAccountSignalService) RegisterPassword(ctx context.Context, email, d
 
 // VerifyPassword is a password sign-in. On a cell it records the account the
 // way the other sign-ins do (recordOnCell), so an account whose registration
-// failed to record it is recorded by its first password sign-in.
+// failed to record it is recorded by its first password sign-in. The account
+// already existed, so a record written here is a repair and logs a warning.
 func (s *newAccountSignalService) VerifyPassword(ctx context.Context, email, plaintext string) (*entities.Agent, *entities.Credential, *entities.Account, error) {
 	agent, cred, account, err := s.AuthenticationService.VerifyPassword(ctx, email, plaintext)
 	if err == nil {
-		if recErr := s.recordOnCell(ctx, account); recErr != nil {
+		if recErr := s.recordOnCell(ctx, account, false); recErr != nil {
 			return nil, nil, nil, recErr
 		}
 	}

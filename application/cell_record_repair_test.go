@@ -69,27 +69,46 @@ func (f *failingRecords) Record(ctx context.Context, account, cell string) (bool
 // refusal would leave the account refused. logs holds what the cell logged.
 func cellSignIns(t *testing.T, accountID string, rows map[string]string) (authapp.AuthenticationService, AccountPartition, *signInLogs) {
 	t.Helper()
+	svc, partition, logs := cellSignInsWith(t, accountID, rows, 1, nil)
+	return svc, partition, logs
+}
+
+// cellSignInsWith is cellSignIns with fails record writes failing first and
+// credentials as the credential store the OAuth pre-check reads. A nil store
+// leaves the pre-check out, so every OAuth sign-in counts as one of an
+// existing account.
+func cellSignInsWith(t *testing.T, accountID string, rows map[string]string, fails int,
+	credentials *fakeCredentialRepo) (authapp.AuthenticationService, AccountPartition, *signInLogs) {
+	t.Helper()
 	account, err := new(entities.Account).With(accountID, "Maya Okafor", entities.AccountTypePersonal)
 	if err != nil {
 		t.Fatalf("make the account: %v", err)
 	}
-	cells := &failingRecords{memCells: newMemCells(rows), fails: 1}
+	cells := &failingRecords{memCells: newMemCells(rows), fails: fails}
 	partition := NewRecordedCellPartition("n4h7k2qd", cells, time.Minute)
 	logs := &signInLogs{}
-	svc := recordNewAccountsOnCell(&newAccountSignalService{AuthenticationService: signInsAs{account: account}},
-		partition, cells, logs)
+	base := &newAccountSignalService{AuthenticationService: signInsAs{account: account}}
+	if credentials != nil {
+		base.credentials = credentials
+	}
+	svc := recordNewAccountsOnCell(base, partition, cells, logs)
 	return svc, partition, logs
 }
 
-// warnings returns the warning lines the cell logged.
-func warnings(logs *signInLogs) []signInLogLine {
+// linesAt returns the lines the cell logged at level.
+func linesAt(logs *signInLogs, level string) []signInLogLine {
 	var out []signInLogLine
 	for _, l := range logs.all() {
-		if l.level == "warn" {
+		if l.level == level {
 			out = append(out, l)
 		}
 	}
 	return out
+}
+
+// warnings returns the warning lines the cell logged.
+func warnings(logs *signInLogs) []signInLogLine {
+	return linesAt(logs, "warn")
 }
 
 func requireHeld(t *testing.T, partition AccountPartition, account string, want bool) {
@@ -149,21 +168,27 @@ func TestASignInNeverMovesAnAccountAnotherCellHolds(t *testing.T) {
 	requireHeld(t, partition, "acct-tomas", false)
 }
 
-// An account recorded at sign-in is the design, not a fault, but the operator
-// sees it: each write logs one warning naming the account and the cell, and a
-// sign-in that writes nothing logs nothing.
+// An existing account recorded at sign-in is the design, not a fault, but the
+// operator sees it: the repair logs one warning naming the account and the
+// cell, and a sign-in that writes nothing logs nothing. Here the sign-up
+// created the account and its record write failed; the next sign-in finds the
+// credential and repairs the missed record.
 func TestRecordingAnAccountAtSignInLogsOneWarning(t *testing.T) {
 	ctx := context.Background()
-	svc, _, logs := cellSignIns(t, "acct-maya", nil)
+	credentials := &fakeCredentialRepo{}
+	svc, _, logs := cellSignInsWith(t, "acct-maya", nil, 1, credentials)
 	info := authapp.UserInfo{Provider: "google", ProviderUserID: "g-1", Email: "maya@example.com"}
 
-	_, _, _, _ = svc.FindOrCreateAgent(ctx, info) // spends the failing write
+	if _, _, _, err := svc.FindOrCreateAgent(ctx, info); err == nil {
+		t.Fatal("the sign-up whose cell record failed succeeded; want it refused")
+	}
 	if got := warnings(logs); len(got) != 0 {
 		t.Fatalf("a failed write logged %d warnings, want 0", len(got))
 	}
 
+	credentials.cred = &entities.Credential{} // the sign-up created the credential
 	if _, _, _, err := svc.FindOrCreateAgent(ctx, info); err != nil {
-		t.Fatalf("the sign-in that records the account: %v", err)
+		t.Fatalf("the sign-in that repairs the record: %v", err)
 	}
 	got := warnings(logs)
 	if len(got) != 1 {
@@ -191,5 +216,50 @@ func TestASignInOfAnAccountAnotherCellHoldsLogsNoWarning(t *testing.T) {
 	}
 	if got := warnings(logs); len(got) != 0 {
 		t.Fatalf("logged %d warnings for an account another cell holds, want 0", len(got))
+	}
+}
+
+// A new account is recorded as part of the sign-up that creates it. That
+// record is not a missed one, so it logs no warning, only a debug line.
+func TestANewAccountRecordedAtCreationLogsNoWarning(t *testing.T) {
+	signUps := map[string]func(context.Context, authapp.AuthenticationService) error{
+		"an OAuth sign-up": func(ctx context.Context, svc authapp.AuthenticationService) error {
+			_, _, _, err := svc.FindOrCreateAgent(ctx, authapp.UserInfo{Provider: "google", ProviderUserID: "g-3", Email: "ines@example.com"})
+			return err
+		},
+		"a password registration": func(ctx context.Context, svc authapp.AuthenticationService) error {
+			_, _, _, err := svc.RegisterPassword(ctx, "ines@example.com", "Ines Duarte", "correct horse battery")
+			return err
+		},
+	}
+	for name, signUp := range signUps {
+		t.Run(name, func(t *testing.T) {
+			svc, partition, logs := cellSignInsWith(t, "acct-ines", nil, 0, &fakeCredentialRepo{})
+			if err := signUp(context.Background(), svc); err != nil {
+				t.Fatalf("the sign-up: %v", err)
+			}
+			requireHeld(t, partition, "acct-ines", true)
+			if got := warnings(logs); len(got) != 0 {
+				t.Fatalf("recording a new account logged %d warnings, want 0:\n%s", len(got), logs.text())
+			}
+			debug := linesAt(logs, "debug")
+			if len(debug) != 1 || debug[0].field("account_id") != "acct-ines" || debug[0].field("cell_id") != "n4h7k2qd" {
+				t.Fatalf("want one debug line naming acct-ines on n4h7k2qd, got:\n%s", logs.text())
+			}
+		})
+	}
+}
+
+// When the pre-check cannot read the credential store, the sign-in is not
+// known to be a sign-up, so a record it writes is logged as a repair.
+func TestARecordAfterAFailedCredentialLookupLogsAWarning(t *testing.T) {
+	credentials := &fakeCredentialRepo{err: errors.New("database unavailable")}
+	svc, _, logs := cellSignInsWith(t, "acct-maya", nil, 0, credentials)
+	info := authapp.UserInfo{Provider: "google", ProviderUserID: "g-1", Email: "maya@example.com"}
+	if _, _, _, err := svc.FindOrCreateAgent(context.Background(), info); err != nil {
+		t.Fatalf("the sign-in: %v", err)
+	}
+	if got := warnings(logs); len(got) != 1 {
+		t.Fatalf("logged %d warnings, want 1:\n%s", len(got), logs.text())
 	}
 }
