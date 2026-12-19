@@ -489,3 +489,25 @@ func TestAnAccountThatMovesAwayWithinTheCacheTTLIsSkipped(t *testing.T) {
 		t.Fatalf("skipped = %v, want [acct-b]", run.Skipped)
 	}
 }
+
+// An operator command on a cell acts for the accounts on every cell (the
+// instance's records, the local account) with no record read, and refuses
+// nothing when the instance is not partitioned.
+func TestAnOperatorCommandActsForTheInstancesRecordsOnEveryCell(t *testing.T) {
+	cells := newMemCells(nil)
+	partition := NewRecordedCellPartition("n4h7k2qd", cells, 0)
+	for _, account := range []string{"", LocalAccountID, InstanceAccountID} {
+		if err := RefuseOperatorAccountOffCell(context.Background(), partition, account); err != nil {
+			t.Errorf("RefuseOperatorAccountOffCell(%q) = %v, want nil", account, err)
+		}
+	}
+	if cells.reads != 0 {
+		t.Errorf("read the record %d time(s), want none", cells.reads)
+	}
+	if err := RefuseOperatorAccountOffCell(context.Background(), allAccounts{}, "acct-a"); err != nil {
+		t.Errorf("with no cell: %v, want nil", err)
+	}
+	if err := RefuseOperatorAccountOffCell(context.Background(), nil, "acct-a"); err != nil {
+		t.Errorf("with no partition: %v, want nil", err)
+	}
+}

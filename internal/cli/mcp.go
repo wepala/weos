@@ -48,7 +48,12 @@ Examples:
 The account. This transport has no signed-in person, so a record it writes
 names no account unless one is given. With ACCOUNT_MODE=single the session
 writes for the instance's one account. With ACCOUNT_MODE=shared a write is
-refused unless --account (or MCP_ACCOUNT) names the account.`,
+refused unless --account (or MCP_ACCOUNT) names the account.
+
+On a cell (CELL_ID), the session does not start for an account another cell
+holds, or for one the account -> cell record does not hold yet: run it on the
+cell that holds the account, and record an unrecorded account first with
+"weos account seed-cell" or "weos account move-cell".`,
 		strings.Join(mcpserver.ValidServiceNames(), ", ")),
 	// This command is a long-running stdio server, not an interactive CLI. On a
 	// runtime error, printing the full usage/help text would be noise on the

@@ -257,6 +257,7 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		opt(&options)
 	}
 	var accountFence *application.AccountFence
+	var partition application.AccountPartition
 
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
@@ -277,6 +278,7 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		fx.Populate(&featureAdmin),
 		fx.Populate(&featureClient),
 		fx.Populate(&accountFence),
+		fx.Populate(&partition),
 	)
 
 	startCtx, startCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
@@ -292,6 +294,14 @@ func Run(enabledServices []string, opts ...RunOption) error {
 			fmt.Fprintf(os.Stderr, "Warning: failed to stop application: %v\n", stopErr)
 		}
 	}()
+
+	// The session's account is resolved once, here, before the server is
+	// built and long before the transport starts, so a session this cell
+	// must not run for never answers a single tool call.
+	sessionAccount, err := sessionAccountOnThisCell(context.Background(), accountFence, partition, options.account)
+	if err != nil {
+		return err
+	}
 
 	// The stdio path opts out of the trusted-transport groups unless the
 	// operator named them; see StdioOptInServices.
@@ -347,13 +357,8 @@ func Run(enabledServices []string, opts ...RunOption) error {
 	// Mark the session so per-account knowledge-graph mode serves the local graph
 	// (the stdio exception) instead of failing closed on an unresolved account.
 	ctx = application.WithLocalTransport(ctx)
-	// The session's account is resolved once, here, so every tool — core's
-	// and a downstream binary's — writes for it. The session keeps no
-	// identity: its reads stay the system's.
-	sessionAccount, err := accountFence.SessionAccount(ctx, options.account)
-	if err != nil {
-		return fmt.Errorf("the MCP session's account: %w", err)
-	}
+	// Every tool — core's and a downstream binary's — writes for the session's
+	// account. The session keeps no identity: its reads stay the system's.
 	if sessionAccount != "" {
 		ctx = application.WithWriteRail(application.SystemForAccount(ctx, sessionAccount, ""), "the stdio MCP server")
 	} else {
@@ -364,6 +369,26 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		return err
 	}
 	return nil
+}
+
+// sessionAccountOnThisCell resolves the stdio session's account (the one
+// --account names, or the instance's one account in ACCOUNT_MODE=single) and,
+// on a cell (CELL_ID), refuses an account this cell does not hold: one another
+// cell holds, and one with no cell record, which an operator command never
+// records (application.RefuseOperatorAccountOffCell). Without it a session
+// on the wrong cell would write for an account another cell serves. With no
+// CELL_ID it is the account fence's answer alone.
+func sessionAccountOnThisCell(
+	ctx context.Context, fence *application.AccountFence, partition application.AccountPartition, named string,
+) (string, error) {
+	account, err := fence.SessionAccount(ctx, named)
+	if err != nil {
+		return "", fmt.Errorf("the MCP session's account: %w", err)
+	}
+	if err := application.RefuseOperatorAccountOffCell(ctx, partition, account); err != nil {
+		return "", fmt.Errorf("the MCP session's account: %w", err)
+	}
+	return account, nil
 }
 
 // isCleanShutdown reports whether err is the normal end of a stdio MCP session

@@ -16,6 +16,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -241,4 +242,58 @@ func (s partitionedStores) ForAccount(ctx context.Context, accountID string) (re
 		}
 	}
 	return s.KnowledgeGraphStores.ForAccount(ctx, accountID)
+}
+
+// ErrAccountOnAnotherCell is an operator command's refusal of an account the
+// account -> cell record puts on another cell.
+var ErrAccountOnAnotherCell = errors.New("the account is held by another cell")
+
+// ErrAccountHasNoCell is an operator command's refusal, on a cell, of an
+// account the account -> cell record does not hold at all.
+var ErrAccountHasNoCell = errors.New("the account has no cell yet")
+
+// RefuseOperatorAccountOffCell is the cell check of an operator command (a
+// CLI, not a request) that acts for one account: the stdio MCP server's
+// session account, an erasure, a maintenance repair. On a cell it refuses an
+// account another cell holds (ErrAccountOnAnotherCell), and an account with no
+// cell record (ErrAccountHasNoCell): a command is not a sign-in, so it never
+// chooses the account's cell, and the operator records it first with
+// "weos account seed-cell" or "weos account move-cell". The errors name the
+// account and the cell, so the operator knows where to run the command.
+//
+// It reads the record, not the partition's cache: a command acts once, and an
+// answer cached before a move would let it act for an account that left.
+//
+// With no partition, an instance with no CELL_ID, or an account that is on
+// every cell (onEveryCell), it refuses nothing.
+func RefuseOperatorAccountOffCell(ctx context.Context, partition AccountPartition, accountID string) error {
+	if partition == nil || partition.Cell() == "" || onEveryCell(accountID) {
+		return nil
+	}
+	r, ok := partition.(*recordedCell)
+	if !ok {
+		held, err := holdsNow(ctx, partition, accountID)
+		if err != nil {
+			return fmt.Errorf("read which cell holds account %s: %w", accountID, err)
+		}
+		if !held {
+			return fmt.Errorf("%w: account %s is not held by this cell (%s); run the command on the cell that holds it",
+				ErrAccountOnAnotherCell, accountID, partition.Cell())
+		}
+		return nil
+	}
+	cell, found, err := r.cells.CellOf(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("read which cell holds account %s: %w", accountID, err)
+	}
+	if !found {
+		return fmt.Errorf("%w: account %s is recorded on no cell, so this cell (%s) does not act for it; "+
+			"record it first with \"weos account seed-cell <cell-id>\" or \"weos account move-cell %s <cell-id>\", "+
+			"then run the command on that cell", ErrAccountHasNoCell, accountID, r.cell, accountID)
+	}
+	if cell != r.cell {
+		return fmt.Errorf("%w: account %s is held by cell %s, not by this cell (%s); run the command on cell %s",
+			ErrAccountOnAnotherCell, accountID, cell, r.cell, cell)
+	}
+	return nil
 }
