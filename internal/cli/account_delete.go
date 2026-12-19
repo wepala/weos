@@ -73,7 +73,12 @@ the purge. A checkpoint row that no process advances any more — a projection
 that was turned off, renamed or retired — is not waited for once it has gone
 unwritten for ACCOUNT_ERASURE_DRAIN_STALE_AFTER_SECONDS. If a deletion still
 times out on a row that will never move, --skip-drain purges without the wait;
-use it only when you know no projection is running.`,
+use it only when you know no projection is running.
+
+On a cell (CELL_ID), run it on the cell that holds the account: the account's
+graph lives there. The command refuses an account another cell holds, and one
+the account -> cell record does not hold yet (record it first with
+"weos account move-cell").`,
 	Args:         cobra.ExactArgs(1),
 	RunE:         runAccountDelete,
 	SilenceUsage: true,
@@ -111,7 +116,7 @@ func runAccountDelete(cmd *cobra.Command, args []string) error {
 		appCfg.Worker.ErasureDrainTimeout = accountDeleteDrainTimeout
 	}
 
-	erasure, app, err := buildErasure(appCfg)
+	erasure, partition, app, err := buildErasure(appCfg)
 	if err != nil {
 		return err
 	}
@@ -126,6 +131,14 @@ func runAccountDelete(cmd *cobra.Command, args []string) error {
 		defer stopCancel()
 		_ = app.Stop(stopCtx)
 	}()
+
+	// On a cell, only the cell that holds the account erases it: its graph
+	// lives on that cell, and this cell's projector would hand the erasure a
+	// store that keeps nothing, so the triples would stay while the command
+	// said they were gone.
+	if err := application.RefuseOperatorAccountOffCell(cmd.Context(), partition, accountID); err != nil {
+		return fmt.Errorf("account %s was not erased: %w", accountID, err)
+	}
 
 	// Said out loud before anything is removed: an instance whose binary
 	// registered its steps into a graph this command does not carry reads as
@@ -189,16 +202,22 @@ func incompleteErasureMessage(accountID string, tables []string) string {
 // erasure participants here — without them the command would erase with an
 // empty participant group, which is indistinguishable from an instance that
 // legitimately registered none.
-func buildErasure(appCfg config.Config) (*application.AccountErasureService, *fx.App, error) {
+//
+// It returns the cell partition too, so the command can refuse an account
+// another cell holds before it erases anything.
+func buildErasure(appCfg config.Config) (
+	*application.AccountErasureService, application.AccountPartition, *fx.App, error,
+) {
 	var erasure *application.AccountErasureService
+	var partition application.AccountPartition
 	opts := []fx.Option{
 		fx.NopLogger,
 		application.Module(appCfg, presets.NewDefaultRegistry()),
 	}
 	opts = append(opts, customErasureFxOptions...)
-	app := fx.New(append(opts, fx.Populate(&erasure))...)
+	app := fx.New(append(opts, fx.Populate(&erasure, &partition))...)
 	if err := app.Err(); err != nil {
-		return nil, nil, fmt.Errorf("could not build the erasure: %w", err)
+		return nil, nil, nil, fmt.Errorf("could not build the erasure: %w", err)
 	}
-	return erasure, app, nil
+	return erasure, partition, app, nil
 }

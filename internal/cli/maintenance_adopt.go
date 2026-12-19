@@ -155,7 +155,12 @@ account. If one served, upgrade to this release, run
 "weos worker checkpoint reset lexical-index", then start the instance; the
 workers replay the history.
 
-The command refuses to run without an explicit DATABASE_DSN or --database-dsn.`,
+The command refuses to run without an explicit DATABASE_DSN or --database-dsn.
+
+On a cell (CELL_ID), a real run refuses unless this cell holds both --from and
+--account: run it on the cell that holds them, and record an account the
+account -> cell record does not hold yet with "weos account seed-cell" or
+"weos account move-cell" first.`,
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	RunE:         runMaintenanceAdoptAccount,
@@ -204,11 +209,18 @@ func runMaintenanceAdoptAccount(cmd *cobra.Command, _ []string) error {
 		svc = application.NewAccountAdoptionPlanner(gormdb.ProvideAccountResourceFinder(tx),
 			authgorm.NewAccountRepository(tx), gormdb.ProvideAccountUsageReader(tx), files)
 	} else {
-		started, stop, err := startAccountAdoption(cmd.Context(), appCfg)
+		started, partition, stop, err := startAccountAdoption(cmd.Context(), appCfg)
 		if err != nil {
 			return err
 		}
 		defer stop()
+		// On a cell, a real run moves resources only between accounts this
+		// cell holds: it writes for both, so neither may be another cell's.
+		for _, account := range []string{from, accountID} {
+			if err := application.RefuseOperatorAccountOffCell(cmd.Context(), partition, account); err != nil {
+				return fmt.Errorf("nothing was moved: %w", err)
+			}
+		}
 		svc = started
 	}
 
@@ -256,23 +268,26 @@ func runMaintenanceAdoptAccount(cmd *cobra.Command, _ []string) error {
 
 // startAccountAdoption starts the application against the store for a real
 // run, and returns the service with the function that stops it.
-func startAccountAdoption(ctx context.Context, appCfg config.Config) (*application.AccountAdoptionService, func(), error) {
+func startAccountAdoption(ctx context.Context, appCfg config.Config) (
+	*application.AccountAdoptionService, application.AccountPartition, func(), error,
+) {
 	var svc *application.AccountAdoptionService
+	var partition application.AccountPartition
 	app := fx.New(
 		fx.NopLogger,
 		application.Module(appCfg, presets.NewDefaultRegistry()),
-		fx.Populate(&svc),
+		fx.Populate(&svc, &partition),
 	)
 	if err := app.Err(); err != nil {
-		return nil, nil, fmt.Errorf("could not build the account adoption: %w", err)
+		return nil, nil, nil, fmt.Errorf("could not build the account adoption: %w", err)
 	}
 	startCtx, startCancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer startCancel()
 	if err := app.Start(startCtx); err != nil {
-		return nil, nil, fmt.Errorf("failed to start (check DATABASE_DSN): %s",
+		return nil, nil, nil, fmt.Errorf("failed to start (check DATABASE_DSN): %s",
 			redactDSN(rootCause(err).Error(), appCfg.DatabaseDSN))
 	}
-	return svc, func() {
+	return svc, partition, func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
 		defer stopCancel()
 		// Each move committed on its own before this point, so a failed
