@@ -44,6 +44,10 @@ type OxigraphGroupParams struct {
 	Stores     repositories.KnowledgeGraphStores
 	TypeRepo   repositories.ResourceTypeRepository
 	Logger     entities.Logger
+	// Partition, on a cell (CELL_ID), names the group "oxigraph@<cell>" and
+	// keeps the projector to the cell's own accounts (decision 3B). Absent,
+	// or with no CELL_ID, the group is "oxigraph" and projects every account.
+	Partition AccountPartition `optional:"true"`
 }
 
 // ProvideOxigraphGroup contributes the "oxigraph" subscriber group when the
@@ -57,14 +61,20 @@ func ProvideOxigraphGroup(p OxigraphGroupParams) []SubscriberGroup {
 			"knowledge graph: store inactive, oxigraph subscriber not registered")
 		return nil
 	}
-	proj := newOxigraphProjector(p.EventStore, p.Stores, p.TypeRepo, p.Logger)
+	cell := ""
+	if p.Partition != nil {
+		cell = p.Partition.Cell()
+	}
+	proj := newOxigraphProjector(p.EventStore, partitionStores(p.Stores, p.Partition), p.TypeRepo, p.Logger)
 	return []SubscriberGroup{{
-		Name:    "oxigraph",
+		Name:    OxigraphGroupName(cell),
 		Handler: proj.handle,
 		// `worker checkpoint reset oxigraph --truncate` (and OXIGRAPH_REBUILD)
 		// clear the graph(s) so the replay rebuilds from empty. In per-account
-		// mode this wipes every account store; we also drop the projector's
-		// lazy-ontology cache so the replay re-projects each account's classes.
+		// mode this wipes every account store, and on a cell only the stores of
+		// the accounts it holds (partitionedStores.Truncate); we also drop the
+		// projector's lazy-ontology cache so the replay re-projects each
+		// account's classes.
 		Truncate: proj.truncate,
 	}}
 }
@@ -542,9 +552,16 @@ func adoptedAccounts(payload any) (from, to string) {
 // ensureAccountOntology projects a type's ontology into an account store the
 // first time that account publishes an instance of the type (memoized). Idempotent
 // on the store side; the cache just avoids repeating the work per instance.
+//
+// A store that keeps nothing (a cell's store for an account another cell
+// holds) is not memoized: nothing was written, so when the account moves to
+// this cell its next instance still gets the type's class triples.
 func (p *oxigraphProjector) ensureAccountOntology(
 	ctx context.Context, store repositories.KnowledgeGraphStore, accountID, aggregateID string,
 ) error {
+	if store == nil || !store.Active() {
+		return nil
+	}
 	typeSlug := identity.ExtractResourceTypeSlug(aggregateID)
 	if typeSlug == "" {
 		return nil

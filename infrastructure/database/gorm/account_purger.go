@@ -131,7 +131,8 @@ func (p *AccountPurger) Enumerate(ctx context.Context, accountID string) (*repos
 // the one the design record fixes: events and their parked copies first, then
 // everything keyed by the account's resources, then the account's settings,
 // connector access, authorization, memberships, the members who belonged to
-// nothing else, and last the account row and its erasure lock.
+// nothing else, and last the account row, its erasure lock and its cell
+// record.
 func (p *AccountPurger) Purge(ctx context.Context, accountID string) (*repositories.PurgeReport, error) {
 	if accountID == "" {
 		return nil, errors.New("account erasure: account id must not be empty")
@@ -645,6 +646,13 @@ func purgeAccountRow(tx *gorm.DB, facts *accountFacts, _ *repositories.PurgeRepo
 	if err := tx.Where("account_id = ?", facts.accountID).Delete(&models.AccountErasure{}).Error; err != nil {
 		return fmt.Errorf("account erasure: delete the erasure lock: %w", err)
 	}
+	// The account -> cell record of a partitioned instance (CELL_ID): the
+	// account's id, its cell and when it was recorded or moved.
+	if tx.Migrator().HasTable(&models.AccountCell{}) {
+		if err := tx.Where("account_id = ?", facts.accountID).Delete(&models.AccountCell{}).Error; err != nil {
+			return fmt.Errorf("account erasure: delete the account's cell record: %w", err)
+		}
+	}
 	if err := tx.Table("accounts").Where("id = ?", facts.accountID).Delete(map[string]any{}).Error; err != nil {
 		return fmt.Errorf("account erasure: delete the account row: %w", err)
 	}
@@ -660,8 +668,8 @@ func (p *AccountPurger) Remains(ctx context.Context, accountID string) (bool, er
 
 // remains reports whether any row still names the account: the account row
 // itself, an event by payload or aggregate, a resource, a membership, an
-// invite. It is the predicate the purge and the erasure share, so what one
-// calls left over the other sweeps.
+// invite, a cell record. It is the predicate the purge and the erasure share,
+// so what one calls left over the other sweeps.
 func remains(db *gorm.DB, accountID string) (bool, error) {
 	checks := []struct {
 		table string
@@ -671,6 +679,12 @@ func remains(db *gorm.DB, accountID string) (bool, error) {
 		{"resources", "account_id = ?"},
 		{"account_members", "account_id = ?"},
 		{"invites", "account_id = ?"},
+	}
+	if db.Migrator().HasTable(&models.AccountCell{}) {
+		checks = append(checks, struct {
+			table string
+			where string
+		}{models.AccountCell{}.TableName(), "account_id = ?"})
 	}
 	for _, check := range checks {
 		var n int64

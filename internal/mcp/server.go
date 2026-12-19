@@ -257,6 +257,7 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		opt(&options)
 	}
 	var accountFence *application.AccountFence
+	var partition application.AccountPartition
 
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
@@ -277,6 +278,7 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		fx.Populate(&featureAdmin),
 		fx.Populate(&featureClient),
 		fx.Populate(&accountFence),
+		fx.Populate(&partition),
 	)
 
 	startCtx, startCancel := context.WithTimeout(context.Background(), fx.DefaultTimeout)
@@ -292,6 +294,14 @@ func Run(enabledServices []string, opts ...RunOption) error {
 			fmt.Fprintf(os.Stderr, "Warning: failed to stop application: %v\n", stopErr)
 		}
 	}()
+
+	// The session's account is resolved once, here, before the server is
+	// built and long before the transport starts, so a session this cell
+	// must not run for never answers a single tool call.
+	sessionAccount, err := sessionAccountOnThisCell(context.Background(), accountFence, partition, options.account)
+	if err != nil {
+		return err
+	}
 
 	// The stdio path opts out of the trusted-transport groups unless the
 	// operator named them; see StdioOptInServices.
@@ -337,9 +347,10 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		Gates:               gates,
 	})
 	// A tool call that resolves no account is refused before any tool runs,
-	// on an instance that fences by account (caller.go). Added after the
-	// configurers, so it runs before theirs.
-	server.AddReceivingMiddleware(AccountGuard(accountFence))
+	// on an instance that fences by account (caller.go), and so is a call
+	// made after the session's account left this cell. Added after the
+	// configurers, so they run before theirs.
+	guardStdioSession(server, accountFence, partition, sessionAccount)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -347,13 +358,8 @@ func Run(enabledServices []string, opts ...RunOption) error {
 	// Mark the session so per-account knowledge-graph mode serves the local graph
 	// (the stdio exception) instead of failing closed on an unresolved account.
 	ctx = application.WithLocalTransport(ctx)
-	// The session's account is resolved once, here, so every tool — core's
-	// and a downstream binary's — writes for it. The session keeps no
-	// identity: its reads stay the system's.
-	sessionAccount, err := accountFence.SessionAccount(ctx, options.account)
-	if err != nil {
-		return fmt.Errorf("the MCP session's account: %w", err)
-	}
+	// Every tool — core's and a downstream binary's — writes for the session's
+	// account. The session keeps no identity: its reads stay the system's.
 	if sessionAccount != "" {
 		ctx = application.WithWriteRail(application.SystemForAccount(ctx, sessionAccount, ""), "the stdio MCP server")
 	} else {
@@ -364,6 +370,64 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		return err
 	}
 	return nil
+}
+
+// sessionAccountOnThisCell resolves the stdio session's account (the one
+// --account names, or the instance's one account in ACCOUNT_MODE=single) and,
+// on a cell (CELL_ID), refuses an account this cell does not hold: one another
+// cell holds, and one with no cell record, which an operator command never
+// records (application.RefuseOperatorAccountOffCell). Without it a session
+// on the wrong cell would write for an account another cell serves. A cell
+// runs only ACCOUNT_MODE=shared (config.ValidateCell refuses the partition
+// before this is reached), so on a cell the account is always the one
+// --account names. With no CELL_ID it is the account fence's answer alone.
+func sessionAccountOnThisCell(
+	ctx context.Context, fence *application.AccountFence, partition application.AccountPartition, named string,
+) (string, error) {
+	account, err := fence.SessionAccount(ctx, named)
+	if err != nil {
+		return "", fmt.Errorf("the MCP session's account: %w", err)
+	}
+	if err := application.RefuseOperatorAccountOffCell(ctx, partition, account); err != nil {
+		return "", fmt.Errorf("the MCP session's account: %w", err)
+	}
+	return account, nil
+}
+
+// guardStdioSession adds the stdio session's guards to server: AccountGuard,
+// then, on a cell with a session account, SessionCellGuard. go-sdk runs the
+// middleware added last first, so the cell check runs before AccountGuard.
+func guardStdioSession(server *mcp.Server, fence AccountFenceState, partition application.AccountPartition, account string) {
+	server.AddReceivingMiddleware(AccountGuard(fence))
+	if account != "" && partition != nil && partition.Cell() != "" {
+		server.AddReceivingMiddleware(SessionCellGuard(partition, account))
+	}
+}
+
+// SessionCellGuard refuses each tool call of a stdio session whose account
+// this cell no longer holds. The session's account is checked once when it
+// starts (sessionAccountOnThisCell), but a session can stay open for hours,
+// and "weos account move-cell" can move the account to another cell while it
+// is open. So the check runs again before every tools/call, with the same
+// rule: application.RefuseOperatorAccountOffCell reads the record with no
+// cache, refuses an account another cell holds and an account with no cell
+// record, and records nothing. A record that cannot be read refuses the call
+// too. The refusal is a tool result that names the account and the cell that
+// holds it, so the operator knows where to run the session.
+//
+// Other methods (initialize, tools/list) pass: they act for no account.
+func SessionCellGuard(partition application.AccountPartition, account string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method != methodCallTool {
+				return next(ctx, method, req)
+			}
+			if err := application.RefuseOperatorAccountOffCell(ctx, partition, account); err != nil {
+				return refusal("This session can no longer act for its account on this cell: " + err.Error()), nil
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 // isCleanShutdown reports whether err is the normal end of a stdio MCP session

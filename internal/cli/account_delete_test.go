@@ -71,7 +71,7 @@ func erasureTestConfig(t *testing.T) config.Config {
 func TestAccountDelete_TheCommandsGraphCarriesTheRegisteredParticipants(t *testing.T) {
 	registerTestParticipant(t)
 
-	erasure, app, err := buildErasure(erasureTestConfig(t))
+	erasure, _, app, err := buildErasure(erasureTestConfig(t))
 	if err != nil {
 		t.Fatalf("build the erasure: %v", err)
 	}

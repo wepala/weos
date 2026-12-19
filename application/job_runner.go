@@ -95,8 +95,10 @@ type JobRun struct {
 	// its lease could not be claimed for a reason other than a busy database
 	// (a claim error is only in the log and here, not on the lease).
 	Failed map[string]error
-	// Skipped lists the accounts whose lease another process held, or whose
-	// work of this window was already done.
+	// Skipped lists the accounts whose lease another process held, whose
+	// work of this window was already done, or (on a cell) that moved to
+	// another cell after the run listed them, up to the moment the lease was
+	// taken. A moved account's lease, when taken, is ended as not succeeded.
 	Skipped []string
 }
 
@@ -104,11 +106,14 @@ type JobRun struct {
 type JobRunner struct {
 	leases   repositories.JobLeaseRepository
 	accounts repositories.AccountFenceReader
-	logger   entities.Logger
-	holder   string
-	instance string
-	bootedAt time.Time
-	ttl      time.Duration
+	// partition, when set, keeps ForEachAccount to this cell's accounts
+	// (CELL_ID): jobs and bank pulls on a cell touch only its own accounts.
+	partition AccountPartition
+	logger    entities.Logger
+	holder    string
+	instance  string
+	bootedAt  time.Time
+	ttl       time.Duration
 
 	reclaimOnce sync.Once
 	reclaimed   []repositories.JobLease
@@ -289,15 +294,48 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 	if err != nil {
 		return run, fmt.Errorf("%s: list the accounts: %w", job, err)
 	}
+	accounts, err = r.onThisCell(ctx, accounts)
+	if err != nil {
+		return run, fmt.Errorf("%s: read which accounts are on this cell: %w", job, err)
+	}
 	for _, account := range accounts {
 		if err := ctx.Err(); err != nil {
 			return run, err
 		}
+		// The list above was read before the first account's work began; an
+		// account can move to another cell while an earlier account's job
+		// runs. Ask again just before the claim, and skip one this cell no
+		// longer holds. The leased work below asks a last time.
+		held, err := r.stillOnThisCell(ctx, account)
+		if err != nil {
+			run.Failed[account] = err
+			if r.logger != nil {
+				r.logger.Error(ctx, "job: could not read whether this cell still holds the account; its run is not started",
+					"job", job, "account", account, "error", err)
+			}
+			continue
+		}
+		if !held {
+			run.Skipped = append(run.Skipped, account)
+			continue
+		}
 		ran, runErr := r.WithLease(ctx, job, account, account, opts, func(ctx context.Context) error {
+			// The claim can wait out a busy database for up to the lease TTL,
+			// and the account can move to another cell meanwhile. Ask once
+			// more with the lease held, just before the work. A moved account
+			// ends the lease as not succeeded, so the window's work is still
+			// to do for the cell that holds it now.
+			held, err := r.stillOnThisCell(ctx, account)
+			if err != nil {
+				return err
+			}
+			if !held {
+				return errAccountLeftThisCell
+			}
 			return fn(WithWriteRail(SystemForAccount(ctx, account, ""), job), account)
 		})
 		switch {
-		case !ran && runErr == nil:
+		case !ran && runErr == nil, errors.Is(runErr, errAccountLeftThisCell):
 			run.Skipped = append(run.Skipped, account)
 		case runErr != nil:
 			run.Failed[account] = runErr
@@ -501,3 +539,49 @@ func runGuarded(ctx context.Context, fn func(ctx context.Context) error) (err er
 }
 
 var errJobPanicked = errors.New("the job panicked")
+
+// errAccountLeftThisCell ends a job's lease when the account moved to another
+// cell between the claim and the work. It is recorded on the lease as a run
+// that did not succeed, and ForEachAccount reports the account as skipped.
+var errAccountLeftThisCell = errors.New("the account moved to another cell before its work began; the cell that holds it runs it")
+
+// WithPartition keeps ForEachAccount to the accounts the partition holds.
+func (r *JobRunner) WithPartition(p AccountPartition) *JobRunner {
+	r.partition = p
+	return r
+}
+
+// stillOnThisCell says whether this cell holds the account now; always true
+// when the instance is not partitioned. It reads the record, not the
+// partition's cache (holdsNow): the list ForEachAccount read through the cache
+// put the account there, so a cached answer here would only repeat it, and an
+// account that moved away within the cache's life would still run here.
+func (r *JobRunner) stillOnThisCell(ctx context.Context, account string) (bool, error) {
+	if r.partition == nil || r.partition.Cell() == "" {
+		return true, nil
+	}
+	held, err := holdsNow(ctx, r.partition, account)
+	if err != nil {
+		return false, fmt.Errorf("read whether this cell holds the account: %w", err)
+	}
+	return held, nil
+}
+
+// onThisCell keeps the accounts this cell holds; every account when the
+// instance is not partitioned.
+func (r *JobRunner) onThisCell(ctx context.Context, accounts []string) ([]string, error) {
+	if r.partition == nil || r.partition.Cell() == "" {
+		return accounts, nil
+	}
+	kept := accounts[:0:0]
+	for _, account := range accounts {
+		holds, err := r.partition.Holds(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		if holds {
+			kept = append(kept, account)
+		}
+	}
+	return kept, nil
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	weosentities "github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 
 	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
@@ -37,8 +38,10 @@ func NewAccountFlagFromContext(ctx context.Context) *bool {
 // newAccountSignalService decorates an AuthenticationService so the OAuth
 // callback can distinguish a freshly created account from a returning login,
 // and so every FindOrCreateAgent and every RegisterPassword holds the sign-in
-// lock. It embeds the wrapped service and overrides only those two methods;
-// every other method passes straight through.
+// lock. On a cell (CELL_ID) those two and VerifyPassword also record the
+// signed-in account on the cell when it has no cell yet. It embeds the wrapped
+// service and overrides only those three methods; every other method passes
+// straight through.
 type newAccountSignalService struct {
 	authapp.AuthenticationService
 	credentials authrepos.CredentialRepository
@@ -50,6 +53,86 @@ type newAccountSignalService struct {
 	// this email" while one of them wrote the first credential for it would
 	// create a second person. Optional; without it neither method holds anything.
 	lock repositories.SignInLock
+	// cell and cells, on a cell (CELL_ID), record on this cell every account
+	// that signs in here and has no cell yet (decision 2B). Empty: nothing is
+	// recorded. forget, when the partition caches, drops its cached answer for
+	// an account just recorded. logger takes one warning per existing account
+	// recorded at sign-in (the repair), and a debug line per new account.
+	cell   string
+	cells  repositories.AccountCells
+	forget func(accountID string)
+	logger weosentities.Logger
+}
+
+// recordNewAccountsOnCell has the authentication service record on this cell
+// (CELL_ID) every account that signs in here with no cell recorded. An
+// existing account recorded at sign-in logs a warning in logger; an account
+// recorded as it is created does not. With no partition it changes nothing.
+func recordNewAccountsOnCell(svc authapp.AuthenticationService, partition AccountPartition,
+	cells repositories.AccountCells, logger weosentities.Logger) authapp.AuthenticationService {
+	if s, ok := svc.(*newAccountSignalService); ok && partition != nil && partition.Cell() != "" {
+		s.cell, s.cells, s.logger = partition.Cell(), cells, logger
+		if s.logger == nil {
+			s.logger = discardSignInLogs{}
+		}
+		if f, ok := partition.(interface{ Forget(accountID string) }); ok {
+			s.forget = f.Forget
+		}
+	}
+	return svc
+}
+
+// onCell reports whether this service records accounts on a cell.
+func (s *newAccountSignalService) onCell() bool {
+	return s.cells != nil && s.cell != ""
+}
+
+// recordOnCell records the account of a sign-in that succeeded on this cell,
+// when no cell is recorded for it yet. An account already recorded keeps its
+// cell, here or on another one: Record writes only when there is no record,
+// so a sign-in never moves an account.
+//
+// The record cannot be written in the transaction that creates the person and
+// the account, because pericarp creates them. So every successful sign-in
+// writes it, not only the one that creates the account: if the write after a
+// creation fails, that sign-in fails, and the next sign-in of the same person
+// (an OAuth or asserted sign-in that finds the credential, or a password
+// sign-in after a registration) records the account then. Without this an
+// account whose first record failed would be refused, 421, on every cell for
+// good. A failure is returned, so the sign-in never hands out a session the
+// cells would refuse.
+//
+// This is the design, not a stopgap: an account the seed (weos account
+// seed-cell) missed is recorded on the first cell it signs in on. created
+// tells the two writes apart. When the sign-in created the account (a
+// registration, or an OAuth or asserted sign-in that found no credential), the
+// record is the normal one for a new account and logs at debug only. When it
+// signed in an account that already existed, the record was missed (by the
+// seed, or by a write that failed after the account was created), so the
+// write logs one warning and the operator sees the account this cell took. A
+// sign-in of an account already recorded writes nothing and logs nothing.
+func (s *newAccountSignalService) recordOnCell(ctx context.Context, account *entities.Account, created bool) error {
+	if !s.onCell() || account == nil || account.GetID() == "" {
+		return nil
+	}
+	wrote, err := s.cells.Record(ctx, account.GetID(), s.cell)
+	if err != nil {
+		return fmt.Errorf("record the account on this cell: %w", err)
+	}
+	if !wrote {
+		return nil
+	}
+	if created {
+		s.logger.Debug(ctx, "this cell recorded the account it created",
+			"account_id", account.GetID(), "cell_id", s.cell)
+	} else {
+		s.logger.Warn(ctx, "the account had no cell record; this cell recorded it at sign-in",
+			"account_id", account.GetID(), "cell_id", s.cell)
+	}
+	if s.forget != nil {
+		s.forget(account.GetID())
+	}
+	return nil
 }
 
 // FindOrCreateAgent holds the sign-in lock for the identity and its email,
@@ -62,8 +145,11 @@ type newAccountSignalService struct {
 // query and will surface any real DB error itself (failing the login before
 // the flag is ever consumed on the redirect path).
 //
-// The pre-check only runs when a caller installed a flag via WithNewAccountFlag,
-// keeping password and MCP login paths free of the extra query.
+// The pre-check runs when a caller installed a flag via WithNewAccountFlag, and
+// on a cell, where it tells recordOnCell whether this sign-in created the
+// account. Elsewhere password and MCP login paths stay free of the extra query.
+// For the cell a failed lookup counts as an existing account, so a missed
+// record is never logged quietly.
 func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInfo authapp.UserInfo) (*entities.Agent, *entities.Credential, *entities.Account, error) {
 	if s.lock != nil {
 		keys := signInLockKeys(userInfo.Provider, userInfo.ProviderUserID, repositories.FoldCredentialEmail(userInfo.Email))
@@ -76,11 +162,22 @@ func (s *newAccountSignalService) FindOrCreateAgent(ctx context.Context, userInf
 			ctx = withSignInKeysHeld(ctx, keys)
 		}
 	}
-	if flag := NewAccountFlagFromContext(ctx); flag != nil {
-		existing, _ := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
-		*flag = existing == nil
+	created := false
+	flag := NewAccountFlagFromContext(ctx)
+	if (flag != nil || s.onCell()) && s.credentials != nil {
+		existing, lookupErr := s.credentials.FindByProvider(ctx, userInfo.Provider, userInfo.ProviderUserID)
+		if flag != nil {
+			*flag = existing == nil
+		}
+		created = lookupErr == nil && existing == nil
 	}
-	return s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
+	agent, cred, account, err := s.AuthenticationService.FindOrCreateAgent(ctx, userInfo)
+	if err == nil {
+		if recErr := s.recordOnCell(ctx, account, created); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
 }
 
 // RegisterPassword holds the sign-in lock for the password identity and its
@@ -103,5 +200,26 @@ func (s *newAccountSignalService) RegisterPassword(ctx context.Context, email, d
 		}
 		defer release()
 	}
-	return s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
+	agent, cred, account, err := s.AuthenticationService.RegisterPassword(ctx, email, displayName, plaintext)
+	if err == nil {
+		// A registration that succeeds has created the person and the account.
+		if recErr := s.recordOnCell(ctx, account, true); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
+}
+
+// VerifyPassword is a password sign-in. On a cell it records the account the
+// way the other sign-ins do (recordOnCell), so an account whose registration
+// failed to record it is recorded by its first password sign-in. The account
+// already existed, so a record written here is a repair and logs a warning.
+func (s *newAccountSignalService) VerifyPassword(ctx context.Context, email, plaintext string) (*entities.Agent, *entities.Credential, *entities.Account, error) {
+	agent, cred, account, err := s.AuthenticationService.VerifyPassword(ctx, email, plaintext)
+	if err == nil {
+		if recErr := s.recordOnCell(ctx, account, false); recErr != nil {
+			return nil, nil, nil, recErr
+		}
+	}
+	return agent, cred, account, err
 }

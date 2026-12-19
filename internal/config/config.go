@@ -79,7 +79,8 @@ type OAuthConfig struct {
 	// private key, or "auto" to generate an ephemeral key. It is honored
 	// whenever the instance has any sign-in (AuthEnabled: an OAuth provider,
 	// password sign-in or a trusted issuer), so tokens survive a restart only
-	// when it is set; with no sign-in it is ignored.
+	// when it is set; with no sign-in it is ignored. A cell (CELL_ID) with
+	// sign-in must set it, to the same key on every cell (ValidateCell).
 	JWTSigningKey       string
 	DynamicRegistration bool // Enable OAuth Dynamic Client Registration (RFC 7591)
 
@@ -155,6 +156,16 @@ type Config struct {
 	// predicate; "account" lets every member and agent of the account read it.
 	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
 	AccountVisibility string
+
+	// CellID (CELL_ID) names the cell this process is, on an instance whose
+	// accounts are partitioned across processes (cells) that share one
+	// database. Empty — every product's default — means no partition: the
+	// process serves, projects and works for every account, as before. Set,
+	// the process serves, projects and works only for the accounts the
+	// account -> cell record (account_cells) names on it, refuses a request
+	// for any other with 421, and names its knowledge-graph subscriber
+	// "oxigraph@<CellID>" so every cell keeps its own place in the history.
+	CellID string
 
 	// JobInstanceID (WEOS_INSTANCE_ID) names this instance to the background
 	// job leases (application.JobRunner): a process that starts again takes
@@ -803,6 +814,50 @@ func (c Config) ValidateSharedInstanceAdmin() error {
 	return nil
 }
 
+// ValidateCell refuses a cell (CELL_ID) whose knowledge graph is a single
+// store (OXIGRAPH_STORE_PATH or OXIGRAPH_URL, with no
+// OXIGRAPH_ACCOUNT_STORE_PATH). A cell projects only the accounts recorded on
+// it, and the projector can tell an event's account apart only when each
+// account has its own store; a single store drops the account, so every cell
+// would write every account into it. Per-account stores, or no graph at all,
+// pass.
+//
+// It also refuses a cell with any ACCOUNT_MODE other than shared, because a
+// cell holds many accounts by definition. With the account fence off
+// (ACCOUNT_MODE off or unset) a cell's request check admits only its own
+// accounts, but a read inside an unfenced repository is filtered by creator
+// and grants, not by account, so a person who belongs to accounts on two
+// cells could read the other cell's records. ACCOUNT_MODE=single is for an
+// instance with one account: the resource, person and organization commands
+// write for that account and never check the cell. Whether the fence is
+// armed is known only once the store is open; the account partition checks
+// that when the cell starts.
+//
+// And it refuses a cell with sign-in (AuthEnabled) whose JWT_SIGNING_KEY is
+// unset or "auto": each cell would make its own key, so an access token
+// signed on one cell would be refused on every other. Every cell must be
+// given the same key. A cell with no sign-in issues no tokens, and its key is
+// ignored, so it is not asked for.
+//
+// With CELL_ID unset nothing is checked.
+func (c Config) ValidateCell() error {
+	if c.CellID == "" {
+		return nil
+	}
+	if c.Oxigraph.Active() && !c.Oxigraph.PerAccount() {
+		return ErrCellNeedsPerAccountGraph
+	}
+	if mode := c.EffectiveAccountMode(); mode != AccountModeShared {
+		return fmt.Errorf("%w (CELL_ID=%s, ACCOUNT_MODE=%s)", ErrCellNeedsSharedAccountMode, c.CellID, mode)
+	}
+	if c.AuthEnabled() {
+		if key := strings.TrimSpace(c.OAuth.JWTSigningKey); key == "" || key == "auto" {
+			return ErrCellNeedsSigningKey
+		}
+	}
+	return nil
+}
+
 // Validate checks that the configuration is valid.
 // Returns an error if any required fields are missing or invalid.
 func (c *Config) Validate() error {
@@ -1131,6 +1186,9 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
 		c.AccountVisibility = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CELL_ID")); v != "" {
+		c.CellID = v
 	}
 	if v := strings.TrimSpace(os.Getenv("WEOS_INSTANCE_ID")); v != "" {
 		c.JobInstanceID = v

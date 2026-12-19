@@ -18,7 +18,7 @@ func runCallback(t *testing.T, req *http.Request, inner http.HandlerFunc) *httpt
 	t.Helper()
 	rec := httptest.NewRecorder()
 	c := echo.New().NewContext(req, rec)
-	if err := authCallbackHandler(inner)(c); err != nil {
+	if err := authCallbackHandler(inner, nil, nil)(c); err != nil {
 		t.Fatalf("handler returned error: %v", err)
 	}
 	return rec

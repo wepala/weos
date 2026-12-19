@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -617,6 +618,138 @@ func TestValidateSharedInstanceAdmin(t *testing.T) {
 			}
 			if !tc.refused && err != nil {
 				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// A cell needs per-account graph stores: a single store (a path or a URL)
+// keeps no account apart, so it is refused, and per-account stores or no graph
+// at all pass. With no CELL_ID nothing is checked.
+func TestValidateCell(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cell    string
+		graph   func(*OxigraphConfig)
+		refused bool
+	}{
+		{"cell, embedded single store", "cell-a", func(o *OxigraphConfig) { o.Path = "/var/lib/weos/graph" }, true},
+		{"cell, remote single store", "cell-a", func(o *OxigraphConfig) { o.URL, o.Enabled = "http://graph:7878", true }, true},
+		{"cell, per-account stores", "cell-a", func(o *OxigraphConfig) { o.AccountStorePath = "/var/lib/weos/accounts" }, false},
+		{"cell, per-account stores beside a path", "cell-a", func(o *OxigraphConfig) {
+			o.AccountStorePath, o.Path = "/var/lib/weos/accounts", "/var/lib/weos/graph"
+		}, false},
+		{"cell, URL set but disabled", "cell-a", func(o *OxigraphConfig) { o.URL = "http://graph:7878" }, false},
+		{"cell, no graph", "cell-a", func(*OxigraphConfig) {}, false},
+		{"no cell, single store", "", func(o *OxigraphConfig) { o.URL, o.Enabled = "http://graph:7878", true }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.CellID = tc.cell
+			cfg.AccountMode = AccountModeShared
+			tc.graph(&cfg.Oxigraph)
+			err := cfg.ValidateCell()
+			if tc.refused {
+				if !errors.Is(err, ErrCellNeedsPerAccountGraph) {
+					t.Fatalf("err = %v, want ErrCellNeedsPerAccountGraph", err)
+				}
+				for _, name := range []string{"CELL_ID", "OXIGRAPH_ACCOUNT_STORE_PATH", "OXIGRAPH_STORE_PATH", "OXIGRAPH_URL"} {
+					if !strings.Contains(err.Error(), name) {
+						t.Errorf("the refusal %q does not name %s", err, name)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// A cell holds many accounts, so it runs ACCOUNT_MODE=shared and no other
+// mode: off (or unset) does not fence a read by account, and single writes for
+// the instance's one account with no check of the cell. Both are refused, and
+// the refusal names CELL_ID and ACCOUNT_MODE and says a cell must run
+// ACCOUNT_MODE=shared. shared passes, and with no CELL_ID the mode is not
+// checked.
+func TestValidateCellNeedsSharedAccountMode(t *testing.T) {
+	for _, tc := range []struct {
+		cell, mode string
+		refused    bool
+	}{
+		{"cell-a", "", true},
+		{"cell-a", AccountModeOff, true},
+		{"cell-a", AccountModeSingle, true},
+		{"cell-a", AccountModeShared, false},
+		{"", "", false},
+		{"", AccountModeOff, false},
+		{"", AccountModeSingle, false},
+		{"", AccountModeShared, false},
+	} {
+		cfg := Default()
+		cfg.CellID, cfg.AccountMode = tc.cell, tc.mode
+		err := cfg.ValidateCell()
+		if !tc.refused {
+			if err != nil {
+				t.Errorf("cell %q mode %q: err = %v, want nil", tc.cell, tc.mode, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrCellNeedsSharedAccountMode) {
+			t.Errorf("cell %q mode %q: err = %v, want ErrCellNeedsSharedAccountMode", tc.cell, tc.mode, err)
+			continue
+		}
+		for _, words := range []string{"CELL_ID", "ACCOUNT_MODE", "a cell must run ACCOUNT_MODE=shared",
+			"ACCOUNT_MODE=" + cfg.EffectiveAccountMode()} {
+			if !strings.Contains(err.Error(), words) {
+				t.Errorf("the refusal %q does not say %q", err, words)
+			}
+		}
+	}
+}
+
+// A cell with sign-in needs one signing key that every cell shares: unset or
+// "auto" makes each cell sign with a key of its own, so a valid token from one
+// cell is refused on another. The refusal names CELL_ID and JWT_SIGNING_KEY
+// and says the key is shared. A cell with no sign-in issues no tokens and is
+// not asked for a key, and with no CELL_ID nothing is checked.
+func TestValidateCellNeedsASharedSigningKey(t *testing.T) {
+	const pemKey = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+	for _, tc := range []struct {
+		name    string
+		cell    string
+		signIn  bool
+		key     string
+		refused bool
+	}{
+		{"cell, sign-in, key unset", "cell-a", true, "", true},
+		{"cell, sign-in, key auto", "cell-a", true, "auto", true},
+		{"cell, sign-in, key blank", "cell-a", true, "  ", true},
+		{"cell, sign-in, key set", "cell-a", true, pemKey, false},
+		{"cell, no sign-in, key unset", "cell-a", false, "", false},
+		{"no cell, sign-in, key unset", "", true, "", false},
+		{"no cell, sign-in, key auto", "", true, "auto", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.CellID, cfg.AccountMode = tc.cell, AccountModeShared
+			cfg.PasswordAuthEnabled = tc.signIn
+			cfg.OAuth.JWTSigningKey = tc.key
+			err := cfg.ValidateCell()
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrCellNeedsSigningKey) {
+				t.Fatalf("err = %v, want ErrCellNeedsSigningKey", err)
+			}
+			for _, words := range []string{"CELL_ID", "JWT_SIGNING_KEY", "every cell"} {
+				if !strings.Contains(err.Error(), words) {
+					t.Errorf("the refusal %q does not say %q", err, words)
+				}
 			}
 		})
 	}

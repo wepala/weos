@@ -190,7 +190,15 @@ func Module(cfg config.Config, registry *PresetRegistry) fx.Option {
 		// Background work once per account across processes: the job lease
 		// table and the runner over it (ForEachAccount, Acquire).
 		fx.Provide(gorm.ProvideJobLeaseRepository),
+		// The partition of a cell (CELL_ID): the account -> cell record and
+		// the one question every rail asks of it. No CELL_ID, no partition.
+		fx.Provide(gorm.ProvideAccountCellRepository),
+		fx.Provide(ProvideAccountPartition),
+		fx.Provide(ProvideSignInCell),
 		fx.Provide(ProvideJobRunner),
+		fx.Invoke(func(r *JobRunner, p AccountPartition) { r.WithPartition(p) }),
+		// On a cell, every account that signs in with no cell is recorded on it.
+		fx.Decorate(recordNewAccountsOnCell),
 		// The read half of the fence: the repository fences every scoped read
 		// by account once the fence is armed.
 		fx.Invoke(wireReadFence),

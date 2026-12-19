@@ -22,6 +22,8 @@ type InviteHandler struct {
 	accountRepo    authrepos.AccountRepository
 	credentialRepo authrepos.CredentialRepository
 	logger         entities.Logger
+	inviteTokens   authapp.InviteTokenService
+	cell           apimw.CellHolds
 }
 
 type InviteHandlerConfig struct {
@@ -30,6 +32,13 @@ type InviteHandlerConfig struct {
 	AccountRepo    authrepos.AccountRepository
 	CredentialRepo authrepos.CredentialRepository
 	Logger         entities.Logger
+	// Cell, on a cell (CELL_ID), checks the account an invite joins before
+	// Accept changes any membership: an invite into an account another cell
+	// holds is refused with 421 naming that account. InviteTokens reads the
+	// invite a token names; the check needs both. Nil, the default, checks
+	// nothing.
+	Cell         apimw.CellHolds
+	InviteTokens authapp.InviteTokenService
 }
 
 func NewInviteHandler(cfg InviteHandlerConfig) *InviteHandler {
@@ -39,7 +48,28 @@ func NewInviteHandler(cfg InviteHandlerConfig) *InviteHandler {
 		accountRepo:    cfg.AccountRepo,
 		credentialRepo: cfg.CredentialRepo,
 		logger:         cfg.Logger,
+		inviteTokens:   cfg.InviteTokens,
+		cell:           cfg.Cell,
 	}
+}
+
+// inviteAccount reads the account the invite a token names joins. It answers
+// "" when the token does not validate or names no invite: Accept then refuses
+// it as it always has, and nothing is joined.
+func (h *InviteHandler) inviteAccount(ctx context.Context, token string) (string, error) {
+	claims, tokenErr := h.inviteTokens.ValidateInviteToken(ctx, token)
+	if tokenErr != nil || claims == nil || claims.InviteID == "" {
+		// Accept refuses a token that does not validate, with its own answer.
+		return "", nil
+	}
+	invite, err := h.inviteRepo.FindByID(ctx, claims.InviteID)
+	if err != nil {
+		return "", err
+	}
+	if invite == nil {
+		return "", nil
+	}
+	return invite.AccountID(), nil
 }
 
 type CreateInviteRequest struct {
@@ -230,6 +260,20 @@ func (h *InviteHandler) Accept(c echo.Context) error {
 	}
 	if req.Token == "" {
 		return respondError(c, http.StatusBadRequest, "token is required")
+	}
+
+	// A cell joins a person only to an account it holds (CELL_ID). The account
+	// is the invite's, not the caller's: a person signed in to an account on
+	// another cell may accept an invite into an account here.
+	if h.cell != nil && h.inviteTokens != nil && h.inviteRepo != nil {
+		target, err := h.inviteAccount(ctx, req.Token)
+		if err != nil {
+			h.logger.Error(ctx, "invite accept: could not read the invite's account", "error", err)
+			return respondError(c, http.StatusInternalServerError, "failed to accept invite")
+		}
+		if refused, err := apimw.RefuseMisdirected(c, h.cell, target, h.logger); refused {
+			return err
+		}
 	}
 
 	// When authenticated, derive email from the session to prevent spoofing.

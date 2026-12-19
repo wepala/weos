@@ -153,6 +153,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	if err := appCfg.ValidateSharedInstanceAdmin(); err != nil {
 		return nil, nil, err
 	}
+	// A cell (CELL_ID) needs the per-account knowledge graph. The partition's
+	// provider refuses it too, for every other process that runs as a cell;
+	// here it is refused before anything starts.
+	if err := appCfg.ValidateCell(); err != nil {
+		return nil, nil, err
+	}
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
 	var kgService application.KnowledgeGraphService
@@ -192,6 +198,9 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	var refreshRepo weosoauth.RefreshTokenRepository
 	var nativeSessions *handlers.NativeSessionIssuer
 	var accountFence *application.AccountFence
+	var partition application.AccountPartition
+	var signInCell *application.SignInCell
+	var inviteTokens authapp.InviteTokenService
 
 	registry := presets.NewDefaultRegistry()
 
@@ -234,6 +243,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		fx.Populate(&notificationService),
 		fx.Populate(&erasureService, &erasureLocks, &memberQuery, &memberDirectory, &resourceRepo),
 		fx.Populate(&accountFence),
+		fx.Populate(&partition, &signInCell, &inviteTokens),
 	}
 	fxOpts = append(fxOpts, extra...)
 	app := fx.New(fxOpts...)
@@ -273,6 +283,34 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	e := echo.New()
 	e.HideBanner = true
 
+	// A cell (CELL_ID) refuses, 421, a request whose effective account it
+	// does not hold (docs: shared-instance cells). The check runs after each
+	// route's own authentication, against the identity that authentication
+	// resolved (cellCheck), and, for the handlers that read the session
+	// themselves, against that session (cellSessionCheck). With no partition
+	// both are nil and nothing below mounts them.
+	//
+	// A handler that resolves the account itself, from a credential it
+	// validates, asks the same question after it has resolved the account and
+	// before it writes anything: a sign-in (password, assertion, both OAuth
+	// callbacks) asks signInCellCheck, which records an account with no cell
+	// on this one first; a token exchange and an invite accept ask
+	// accountCellCheck. All three are nil with no partition.
+	//
+	// A group whose authentication is SoftAuth (no sign-in) passes a request
+	// that names no known person with no identity, so on a cell such a group
+	// takes cellIdentityCheck, which refuses it with 401 before the cell
+	// check. Read with no identity, a listing would have no account scope and
+	// answer from every account in the shared database.
+	var cellCheck, cellSessionCheck, cellIdentityCheck echo.MiddlewareFunc
+	var signInCellCheck, accountCellCheck apimw.CellHolds
+	if partition != nil && partition.Cell() != "" {
+		cellCheck = apimw.CellPartition(partition, logger)
+		cellIdentityCheck = apimw.CellPartitionRequiringIdentity(partition, logger)
+		cellSessionCheck = apimw.CellPartitionBySession(partition, sessionManager, authService, logger)
+		signInCellCheck, accountCellCheck = signInCell, partition
+	}
+
 	e.Use(apimw.Static(apimw.StaticConfig{
 		Filesystem: web.StaticFS(),
 		Root:       "dist",
@@ -283,8 +321,10 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	api.GET("/health", handlers.HealthHandler)
 
 	// Auth routes (pericarp built-in handlers wrapped for Echo)
+	// On a cell the callback checks the account a sign-in resolved before
+	// pericarp creates its session (withCallbackCellCheck).
 	authHandlers := authhttp.NewAuthHandlers(authhttp.HandlerConfig{
-		AuthService:    authService,
+		AuthService:    withCallbackCellCheck(authService, signInCellCheck),
 		SessionManager: sessionManager,
 		Credentials:    credentialRepo,
 		RedirectURI: authhttp.RedirectURIConfig{
@@ -322,7 +362,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// Wrapped so the callback handles Apple's form_post (POST) and appends
 	// ?new_account=1 for first-time signups. Registered for both GET (Google,
 	// NetSuite) and POST (Apple). See authCallbackHandler.
-	callback := authCallbackHandler(authHandlers.Callback)
+	callback := authCallbackHandler(authHandlers.Callback, signInCellCheck, logger)
 	api.GET("/auth/callback", callback)
 	api.POST("/auth/callback", callback)
 	// Provider discovery for the sign-in screen. Reads the registry
@@ -356,6 +396,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		ErasureLocks:   erasureLocks,
 		JWTService:     jwtService,
 		NativeSessions: nativeSessions,
+		Cell:           signInCellCheck,
 	})
 	handlers.MountPasswordAuth(api, passwordAuthHandlers, handlers.PasswordAuthRoutes{
 		SignIn:       appCfg.PasswordAuthEnabled,
@@ -401,10 +442,19 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// account it signed in to (wm-hg3xf). The protected group below takes a
 	// token too (wm-aj2eb).
 	if appCfg.AuthEnabled() {
-		api.GET("/auth/me", impersonationHandler.Me(authHandlers),
-			apimw.BearerWhenPresent(jwtService, baseURL, accountRepo, erasureLocks))
+		meGuards := []echo.MiddlewareFunc{apimw.BearerWhenPresent(jwtService, baseURL, accountRepo, erasureLocks)}
+		if cellSessionCheck != nil {
+			meGuards = append(meGuards, cellSessionCheck)
+		}
+		api.GET("/auth/me", impersonationHandler.Me(authHandlers), meGuards...)
 	} else {
-		api.GET("/auth/me", handlers.DevMe(credentialRepo, agentRepo, accountRepo, logger))
+		// On a cell the dev identity is resolved by SoftAuth first, so the
+		// check sees the account DevMe answers for.
+		var meGuards []echo.MiddlewareFunc
+		if cellIdentityCheck != nil {
+			meGuards = []echo.MiddlewareFunc{apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger), cellIdentityCheck}
+		}
+		api.GET("/auth/me", handlers.DevMe(credentialRepo, agentRepo, accountRepo, logger), meGuards...)
 	}
 
 	// Login asserted by a trusted issuer — a fleet's front door that has
@@ -517,8 +567,24 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		authzHandler := weosoauth.Authorize(authService, sessionManager, sessionStore,
 			clientRepo, codeRepo, credentialRepo, logger, baseURL,
 			appCfg.OAuthEnabled(), appCfg.OAuth.AllowedEmails)
-		cbHandler := weosoauth.Callback(authService, sessionStore, codeRepo, accountRepo, logger, baseURL, appCfg.OAuth.AllowedEmails)
-		tokHandler := weosoauth.Token(jwtService, codeRepo, refreshRepo, agentRepo, accountRepo, logger)
+		// On a cell, the callback and the token endpoint check the account
+		// they resolved before they write the code's identity, claim a code or
+		// rotate a refresh token. The callback is a sign-in, so it records an
+		// account with no cell here; the token endpoint only checks.
+		var cbOpts, tokOpts []weosoauth.HandlerOption
+		if signInCellCheck != nil {
+			cbOpts = append(cbOpts, weosoauth.WithAccountGate(cellGate(signInCellCheck, logger)))
+			tokOpts = append(tokOpts, weosoauth.WithAccountGate(cellGate(accountCellCheck, logger)))
+		}
+		cbHandler := weosoauth.Callback(authService, sessionStore, codeRepo, accountRepo, logger, baseURL,
+			appCfg.OAuth.AllowedEmails, cbOpts...)
+		tokHandler := weosoauth.Token(jwtService, codeRepo, refreshRepo, agentRepo, accountRepo, logger, tokOpts...)
+		// On a cell, authorize issues a code only for a session whose account
+		// the cell holds. It is dispatched here, before routing, so the
+		// group checks below never see it.
+		if cellSessionCheck != nil {
+			authzHandler = cellSessionCheck(authzHandler)
+		}
 
 		e.Pre(func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c echo.Context) error {
@@ -574,9 +640,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		protected.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks,
 			apimw.RefuseConnectorTokens()))
 		protected.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		useOnCell(protected, cellCheck)
 		protected.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 	} else {
 		protected.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(protected, cellIdentityCheck)
 	}
 
 	// The account routes (story wm-kb6sg.3). The export is an ordinary
@@ -604,8 +672,10 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		accountGroup.Use(apimw.BearerOrSessionForErasure(jwtService, baseURL, accountRepo, erasureLocks,
 			apimw.SessionAuthForErasure(sessionManager, authService, accountRepo, erasureLocks, logger),
 			apimw.RefuseConnectorTokens()))
+		useOnCell(accountGroup, cellCheck)
 	} else {
 		accountGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(accountGroup, cellIdentityCheck)
 	}
 	accountGroup.DELETE("/account", accountHandler.Delete)
 
@@ -715,6 +785,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		AccountRepo:    accountRepo,
 		CredentialRepo: credentialRepo,
 		Logger:         logger,
+		Cell:           accountCellCheck,
+		InviteTokens:   inviteTokens,
 	})
 	protected.POST("/invites", inviteHandler.Create)
 	protected.GET("/invites", inviteHandler.List)
@@ -737,6 +809,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// runs anonymously and uses the request-body email. SoftAuth is NOT used
 	// here because it defaults to admin@weos.dev, which would force the
 	// fail-closed session-email path for every accept request.
+	//
+	// On a cell the handler checks the account the invite joins, not the
+	// caller's session account (InviteHandlerConfig.Cell): the session only
+	// supplies the email, and the membership the accept writes is the
+	// invite's account's.
 	acceptGroup := api.Group("")
 	if sessionStack {
 		acceptGroup.Use(echo.WrapMiddleware(apimw.OptionalAuth(sessionManager, authService)))
@@ -771,6 +848,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	} else {
 		featuresGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
 	}
+	useOnCell(featuresGroup, cellCheck)
 	featuresGroup.GET("/features", featureHandler.List)
 
 	protected.POST("/admin/impersonate", impersonationHandler.Start)
@@ -799,6 +877,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			apimw.EndHeldImpersonation(),
 			apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger),
 		}
+		if cellIdentityCheck != nil {
+			stopGuards = append(stopGuards, cellIdentityCheck)
+		}
+	}
+	if appCfg.AuthEnabled() && cellCheck != nil {
+		stopGuards = append(stopGuards, cellCheck)
 	}
 	api.POST("/admin/stop-impersonation", impersonationHandler.Stop, stopGuards...)
 
@@ -831,8 +915,10 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		mcpGroup.Use(apimw.ErasureGuard(sessionManager, erasureLocks, logger, apimw.DeferToBearer()))
 		mcpGroup.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks))
 		mcpGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		useOnCell(mcpGroup, cellCheck)
 	} else {
 		mcpGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
+		useOnCell(mcpGroup, cellIdentityCheck)
 	}
 	mcpGroup.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 
@@ -939,6 +1025,23 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	protected.DELETE("/:typeSlug/:id", resourceHandler.Delete)
 
 	return e, app, nil
+}
+
+// useOnCell mounts the cell check on g, after the group's own
+// authentication, when this process is a cell. With no partition check is nil
+// and the group is left exactly as it was.
+// cellGate is the OAuth handlers' cell check over cell: the same refusal the
+// route checks write.
+func cellGate(cell apimw.CellHolds, logger entities.Logger) weosoauth.AccountGate {
+	return func(c echo.Context, accountID string) (bool, error) {
+		return apimw.RefuseMisdirected(c, cell, accountID, logger)
+	}
+}
+
+func useOnCell(g *echo.Group, check echo.MiddlewareFunc) {
+	if check != nil {
+		g.Use(check)
+	}
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
