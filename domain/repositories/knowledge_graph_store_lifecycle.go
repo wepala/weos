@@ -52,6 +52,23 @@ type AccountStoreCloser interface {
 	CloseAccount(ctx context.Context, accountID string) (release func(), err error)
 }
 
+// AccountTruncater is the optional capability of a per-account
+// KnowledgeGraphStores to clear SOME account stores for a checkpoint-reset
+// rebuild, where Truncate clears every one. A cell of a partitioned instance
+// uses it: its store root can hold the graph of an account another cell holds
+// (a copy made ahead of a move), and a rebuild of this cell's graph must not
+// remove it.
+//
+// TruncateAccounts asks shouldClear about every account store it has, open or on
+// disk, and removes the stores of the accounts shouldClear answers true for, as
+// Truncate would. It asks every account before it removes anything, so an
+// error from shouldClear removes nothing and is returned. A store it does not
+// remove is not closed, and a handle to it keeps working. Resolve it with a
+// type assertion, as AccountStoreCloser.
+type AccountTruncater interface {
+	TruncateAccounts(ctx context.Context, shouldClear func(ctx context.Context, accountID string) (bool, error)) error
+}
+
 // StoreMigration upgrades one per-account knowledge-graph store to version To.
 // Flavors register them in the "graph_store_migrations" fx value group
 // (application.AsGraphStoreMigration). The highest To registered is the

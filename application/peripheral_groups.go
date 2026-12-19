@@ -71,8 +71,10 @@ func ProvideOxigraphGroup(p OxigraphGroupParams) []SubscriberGroup {
 		Handler: proj.handle,
 		// `worker checkpoint reset oxigraph --truncate` (and OXIGRAPH_REBUILD)
 		// clear the graph(s) so the replay rebuilds from empty. In per-account
-		// mode this wipes every account store; we also drop the projector's
-		// lazy-ontology cache so the replay re-projects each account's classes.
+		// mode this wipes every account store, and on a cell only the stores of
+		// the accounts it holds (partitionedStores.Truncate); we also drop the
+		// projector's lazy-ontology cache so the replay re-projects each
+		// account's classes.
 		Truncate: proj.truncate,
 	}}
 }

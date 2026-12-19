@@ -244,6 +244,36 @@ func (s partitionedStores) ForAccount(ctx context.Context, accountID string) (re
 	return s.KnowledgeGraphStores.ForAccount(ctx, accountID)
 }
 
+// ErrCellTruncateUnsupported refuses a cell's graph rebuild (checkpoint reset
+// oxigraph@<cell> --truncate) over per-account stores that cannot clear only
+// some accounts: clearing every one would remove the graphs this cell does not
+// hold, such as a copy made ahead of a move.
+var ErrCellTruncateUnsupported = errors.New(
+	"the per-account graph stores cannot clear only this cell's accounts, so a cell does not truncate them")
+
+// Truncate clears, for a checkpoint-reset rebuild of this cell's graph, only
+// the stores of the accounts this cell holds now, and the stores on every
+// cell (the local account's and the instance's, onEveryCell). The graph of an
+// account another cell holds stays on disk: it may be a copy made ahead of a
+// move (weos account move-cell), and the rebuild would not re-create it,
+// because the replay skips that account's events here.
+//
+// It reads the record, not the partition's cache (holdsNow), for the reason
+// ForAccount does. With no per-account stores there is nothing to partition
+// and the call passes through.
+func (s partitionedStores) Truncate(ctx context.Context) error {
+	if !s.PerAccount() {
+		return s.KnowledgeGraphStores.Truncate(ctx)
+	}
+	t, ok := s.KnowledgeGraphStores.(repositories.AccountTruncater)
+	if !ok {
+		return fmt.Errorf("%w (cell %s)", ErrCellTruncateUnsupported, s.partition.Cell())
+	}
+	return t.TruncateAccounts(ctx, func(ctx context.Context, accountID string) (bool, error) {
+		return holdsNow(ctx, s.partition, accountID)
+	})
+}
+
 // ErrAccountOnAnotherCell is an operator command's refusal of an account the
 // account -> cell record puts on another cell.
 var ErrAccountOnAnotherCell = errors.New("the account is held by another cell")

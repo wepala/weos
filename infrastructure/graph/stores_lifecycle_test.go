@@ -732,3 +732,88 @@ func TestPerAccountStores_HandleAfterTruncateOrCloseErrors(t *testing.T) {
 	}
 	o.assertClean(t)
 }
+
+// --- TruncateAccounts --------------------------------------------------------
+
+// markOnDisk gives id a marked store directory that no store has open: a
+// graph copied in from another host.
+func markOnDisk(t *testing.T, f *perAccountStores, id string) string {
+	t.Helper()
+	dir := filepath.Join(f.base, id)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, accountMarkerFile), []byte(accountMarkerContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A cell's rebuild clears only the stores of the accounts it is told to, open
+// or on disk. Another account's store, open or only on disk, is left in place,
+// and a handle to it keeps working.
+func TestPerAccountStores_TruncateAccountsClearsOnlyTheChosenAccounts(t *testing.T) {
+	f, o := newLifecycleStores(t, 0)
+	harbor := addOne(t, f, "harbor")
+	cedar := addOne(t, f, "cedar")
+	markOnDisk(t, f, "maple")
+	copied := markOnDisk(t, f, "willow")
+
+	var asked []string
+	err := f.TruncateAccounts(context.Background(), func(_ context.Context, id string) (bool, error) {
+		asked = append(asked, id)
+		return id == "harbor" || id == "maple", nil
+	})
+	if err != nil {
+		t.Fatalf("TruncateAccounts: %v", err)
+	}
+	if strings.Join(asked, ",") != "cedar,harbor,maple,willow" {
+		t.Errorf("asked about %v, want every account with a store, open or on disk", asked)
+	}
+	for _, id := range []string{"harbor", "maple"} {
+		if _, err := os.Stat(filepath.Join(f.base, id)); !os.IsNotExist(err) {
+			t.Errorf("the chosen account %s still has its directory (stat err %v)", id, err)
+		}
+	}
+	if err := harbor.AddTriples(context.Background(), nil); err == nil {
+		t.Error("a handle to a cleared store still worked")
+	}
+	if _, err := os.Stat(copied); err != nil {
+		t.Errorf("the copied graph of an account not chosen was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.base, "cedar")); err != nil {
+		t.Errorf("the open store of an account not chosen lost its directory: %v", err)
+	}
+	if err := cedar.AddTriples(context.Background(), nil); err != nil {
+		t.Errorf("a handle to a store not chosen stopped working: %v", err)
+	}
+	if !o.isLive("cedar") {
+		t.Error("the open store of an account not chosen was closed")
+	}
+	o.assertClean(t)
+}
+
+// An error from the decision removes nothing: no account is cleared on a
+// partial answer.
+func TestPerAccountStores_TruncateAccountsRemovesNothingOnAnError(t *testing.T) {
+	f, o := newLifecycleStores(t, 0)
+	harbor := addOne(t, f, "harbor")
+	maple := markOnDisk(t, f, "maple")
+	boom := errors.New("the record could not be read")
+	err := f.TruncateAccounts(context.Background(), func(_ context.Context, id string) (bool, error) {
+		if id == "maple" {
+			return false, boom
+		}
+		return true, nil
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("TruncateAccounts = %v, want the decision's error", err)
+	}
+	if _, err := os.Stat(maple); err != nil {
+		t.Errorf("a failed truncate removed a directory: %v", err)
+	}
+	if err := harbor.AddTriples(context.Background(), nil); err != nil {
+		t.Errorf("a failed truncate closed a store: %v", err)
+	}
+	o.assertClean(t)
+}

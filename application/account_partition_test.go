@@ -539,3 +539,79 @@ func TestAnOperatorCommandActsForTheInstancesRecordsOnEveryCell(t *testing.T) {
 		t.Errorf("with no partition: %v, want nil", err)
 	}
 }
+
+// truncatingStores is per-account stores that can clear only some accounts.
+// It answers the accounts it has, and records the ones it was told to clear.
+type truncatingStores struct {
+	fakeStores
+	accounts  []string
+	cleared   []string
+	truncated bool
+}
+
+func (s *truncatingStores) Truncate(context.Context) error { s.truncated = true; return nil }
+
+func (s *truncatingStores) TruncateAccounts(ctx context.Context,
+	shouldClear func(ctx context.Context, accountID string) (bool, error)) error {
+	var chosen []string
+	for _, id := range s.accounts {
+		yes, err := shouldClear(ctx, id)
+		if err != nil {
+			return err
+		}
+		if yes {
+			chosen = append(chosen, id)
+		}
+	}
+	s.cleared = chosen
+	return nil
+}
+
+// A rebuild of a cell's graph (checkpoint reset oxigraph@<cell> --truncate)
+// clears only the accounts the cell holds now, and the stores on every cell.
+// The graph of an account another cell holds, such as a copy made ahead of a
+// move, stays. An account moved here a moment ago is cleared, even while the
+// request path's cache still says it is elsewhere.
+func TestACellsGraphRebuildClearsOnlyTheAccountsItHolds(t *testing.T) {
+	ctx := context.Background()
+	cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd", "acct-tomas": "q8z3m5vw", "acct-ines": "q8z3m5vw"})
+	partition := NewRecordedCellPartition("n4h7k2qd", cells, time.Hour)
+	if held, _ := partition.Holds(ctx, "acct-ines"); held {
+		t.Fatal("the cell holds the other cell's account before the move")
+	}
+	if _, err := cells.Move(ctx, "acct-ines", "n4h7k2qd"); err != nil {
+		t.Fatal(err)
+	}
+	stores := &truncatingStores{fakeStores: fakeStores{perAccount: true, active: true},
+		accounts: []string{"acct-ines", "acct-maya", "acct-tomas", LocalAccountID, InstanceAccountID}}
+	groups := ProvideOxigraphGroup(OxigraphGroupParams{Stores: stores, Logger: noopLogger{}, Partition: partition})
+	if len(groups) != 1 || groups[0].Name != "oxigraph@n4h7k2qd" {
+		t.Fatalf("groups = %+v, want the cell's graph subscriber", groups)
+	}
+	if err := groups[0].Truncate(ctx); err != nil {
+		t.Fatalf("truncate the cell's graph: %v", err)
+	}
+	if stores.truncated {
+		t.Fatal("the cell cleared every account's graph, the other cell's included")
+	}
+	want := []string{"acct-ines", "acct-maya", LocalAccountID, InstanceAccountID}
+	if strings.Join(stores.cleared, ",") != strings.Join(want, ",") {
+		t.Fatalf("cleared %v, want %v: the other cell's account must stay", stores.cleared, want)
+	}
+}
+
+// Per-account stores that cannot clear only some accounts are not truncated on
+// a cell at all: the rebuild is refused rather than remove another cell's
+// graphs. With no partition, Truncate clears every store as before.
+func TestACellRefusesToTruncateStoresThatClearEverything(t *testing.T) {
+	ctx := context.Background()
+	partition := NewRecordedCellPartition("n4h7k2qd", newMemCells(nil), 0)
+	err := partitionStores(&fakeStores{perAccount: true, active: true}, partition).Truncate(ctx)
+	if !errors.Is(err, ErrCellTruncateUnsupported) {
+		t.Fatalf("Truncate = %v, want ErrCellTruncateUnsupported", err)
+	}
+	stores := &truncatingStores{fakeStores: fakeStores{perAccount: true, active: true}, accounts: []string{"acct-maya"}}
+	if err := partitionStores(stores, allAccounts{}).Truncate(ctx); err != nil || !stores.truncated {
+		t.Fatalf("with no cell Truncate = %v, truncated %v; want every store cleared", err, stores.truncated)
+	}
+}

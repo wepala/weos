@@ -851,6 +851,81 @@ func (f *perAccountStores) Truncate(_ context.Context) error {
 	return nil
 }
 
+// TruncateAccounts clears the stores of the accounts shouldClear answers true for,
+// as Truncate clears every one: each is closed if open, its directory removed
+// when it carries the marker, and a handle taken before stays closed. The
+// other accounts' stores are not touched: they stay open, on disk, and
+// served. See repositories.AccountTruncater.
+//
+// shouldClear is asked once for each account with an open store or a marked
+// directory, with f.mu released, and before anything is removed, so an error
+// removes nothing.
+func (f *perAccountStores) TruncateAccounts(
+	ctx context.Context, shouldClear func(ctx context.Context, accountID string) (bool, error),
+) error {
+	ids, err := f.storeAccounts()
+	if err != nil {
+		return err
+	}
+	chosen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		yes, err := shouldClear(ctx, id)
+		if err != nil {
+			return fmt.Errorf("knowledge graph: decide whether to clear account graph %q: %w", id, err)
+		}
+		if yes {
+			chosen[id] = struct{}{}
+		}
+	}
+	if len(chosen) == 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.awaitAllSettledLocked(func(id string) bool { _, ok := chosen[id]; return ok })
+	for id := range chosen {
+		f.drops[id]++
+		if e, ok := f.open[id]; ok {
+			// Best-effort, as Truncate: removing the directory drops the lock.
+			_ = f.closeEntryLocked(e)
+		}
+		dir := filepath.Join(f.base, id)
+		if !isAccountStoreDir(dir) {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("knowledge graph: remove account graph %q: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// storeAccounts lists the accounts that have a store: an open one, or a
+// directory under the base that carries the marker.
+func (f *perAccountStores) storeAccounts() ([]string, error) {
+	seen := map[string]struct{}{}
+	f.mu.Lock()
+	for id := range f.open {
+		seen[id] = struct{}{}
+	}
+	f.mu.Unlock()
+	entries, err := os.ReadDir(f.base)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("knowledge graph: read per-account base: %w", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() && isSafeAccountID(e.Name()) && isAccountStoreDir(filepath.Join(f.base, e.Name())) {
+			seen[e.Name()] = struct{}{}
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
 // DropAccount closes the account's store if it is open and removes its
 // directory. The subjects are ignored: in per-account mode the whole store is
 // the account's, so there is nothing to pick out of it. Only a directory
