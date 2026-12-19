@@ -85,7 +85,9 @@ func ProvideAccountPartition(
 
 // partitionCacheTTL bounds how long a cell trusts what the record said about
 // one account. A move changes the record; within this the old cell may still
-// answer the account once more, which the move's hold covers.
+// answer the account once more, which the move's hold covers. Only the request
+// path reads through the cache: the graph projector reads the record each time
+// (recordedCell.HoldsNow).
 const partitionCacheTTL = 2 * time.Second
 
 // allAccounts is the strategy of an instance with no partition.
@@ -129,17 +131,51 @@ func (r *recordedCell) Holds(ctx context.Context, accountID string) (bool, error
 		return e.holds, nil
 	}
 	r.mu.Unlock()
-	cell, found, err := r.cells.CellOf(ctx, accountID)
+	holds, err := r.read(ctx, accountID)
 	if err != nil {
 		return false, err
 	}
-	holds := found && cell == r.cell
 	if r.ttl > 0 {
 		r.mu.Lock()
 		r.cache[accountID] = partitionEntry{holds: holds, until: now.Add(r.ttl)}
 		r.mu.Unlock()
 	}
 	return holds, nil
+}
+
+// HoldsNow is Holds read from the record every time, never from the cache.
+// The graph projector asks it: a projector that skips an event moves its
+// checkpoint past it, and nothing replays the event later. An answer cached
+// before a move ("not on this cell") would make the new cell skip the
+// account's events for the rest of the cache's life, and lose them from its
+// graph. A request refused on a stale answer is only sent again, so the
+// request path keeps the cache.
+func (r *recordedCell) HoldsNow(ctx context.Context, accountID string) (bool, error) {
+	if onEveryCell(accountID) {
+		return true, nil
+	}
+	return r.read(ctx, accountID)
+}
+
+// read asks the account -> cell record whether it names this cell.
+func (r *recordedCell) read(ctx context.Context, accountID string) (bool, error) {
+	cell, found, err := r.cells.CellOf(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return found && cell == r.cell, nil
+}
+
+// holdsNow asks partition whether it holds the account now, past any cache,
+// when the partition can tell (recordedCell.HoldsNow), and its Holds
+// otherwise.
+func holdsNow(ctx context.Context, partition AccountPartition, accountID string) (bool, error) {
+	if p, ok := partition.(interface {
+		HoldsNow(ctx context.Context, accountID string) (bool, error)
+	}); ok {
+		return p.HoldsNow(ctx, accountID)
+	}
+	return partition.Holds(ctx, accountID)
 }
 
 // onEveryCell says whether accountID names no account that a cell record
@@ -190,9 +226,13 @@ func partitionStores(stores repositories.KnowledgeGraphStores, partition Account
 // not hold. A cell always has per-account stores or none (config.ValidateCell
 // refuses a single store), so with no per-account stores there is nothing to
 // partition and the call passes through.
+//
+// It reads the record, not the partition's cache (holdsNow): an event this
+// store skips is never projected again, so an account that moved here a moment
+// ago must not be read as another cell's.
 func (s partitionedStores) ForAccount(ctx context.Context, accountID string) (repositories.KnowledgeGraphStore, error) {
 	if s.PerAccount() {
-		holds, err := s.partition.Holds(ctx, accountID)
+		holds, err := holdsNow(ctx, s.partition, accountID)
 		if err != nil {
 			return nil, err
 		}

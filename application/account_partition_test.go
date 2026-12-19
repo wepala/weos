@@ -277,6 +277,46 @@ func TestACellSeesAMoveOnceItsCacheLapses(t *testing.T) {
 	}
 }
 
+// The request path may still have "not on this cell" cached for an account
+// that moved here a moment ago. The graph projector reads the record itself,
+// so an event that arrives inside that window is projected on the new cell,
+// and is not skipped and lost behind the subscriber's checkpoint.
+func TestAnEventJustAfterAMoveHereIsProjected(t *testing.T) {
+	ctx := context.Background()
+	cells := newMemCells(map[string]string{"acct-tomas": "q8z3m5vw"})
+	partition := NewRecordedCellPartition("n4h7k2qd", cells, time.Minute).(*recordedCell)
+	at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	partition.now = func() time.Time { return at }
+	if held, _ := partition.Holds(ctx, "acct-tomas"); held {
+		t.Fatal("the cell holds the other cell's account before the move")
+	}
+	if _, err := cells.Move(ctx, "acct-tomas", "n4h7k2qd"); err != nil {
+		t.Fatal(err)
+	}
+	at = at.Add(time.Second) // inside the cache's minute
+	if held, _ := partition.Holds(ctx, "acct-tomas"); held {
+		t.Fatal("the request path's cache was not in effect; the test does not cover the window")
+	}
+
+	const urn = "urn:product:lamp"
+	store := &fakeKGStore{active: true}
+	stores := partitionStores(&fakeStores{perAccount: true, active: true, store: store}, partition)
+	es := &fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx-" + urn: {{
+		AggregateID: urn, EventType: "Resource.Created", SequenceNo: 1,
+		Payload: map[string]any{"TypeSlug": "product", "AccountID": "acct-tomas",
+			"Data": map[string]any{"@id": urn, "name": "Lamp"}},
+	}}}}
+	proj := newOxigraphProjector(es, stores, &kgTypeRepo{rt: makeRT("product", `{"@vocab":"https://schema.org/"}`)}, noopLogger{})
+	env := domain.EventEnvelope[any]{AggregateID: urn, EventType: "Resource.Published",
+		TransactionID: "tx-" + urn, SequenceNo: 1, Payload: map[string]any{"AccountID": "acct-tomas"}}
+	if err := proj.handle(ctx, env); err != nil {
+		t.Fatalf("project the moved account's event: %v", err)
+	}
+	if len(store.addCalls) == 0 && len(store.loadedFormats) == 0 {
+		t.Fatal("the new cell skipped the moved account's event: nothing was written to its graph")
+	}
+}
+
 func TestTheGraphSubscriberIsNamedForItsCell(t *testing.T) {
 	if got := OxigraphGroupName(""); got != "oxigraph" {
 		t.Errorf("unpartitioned group = %q, want oxigraph", got)
