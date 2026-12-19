@@ -17,12 +17,14 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
@@ -613,5 +615,71 @@ func TestACellRefusesToTruncateStoresThatClearEverything(t *testing.T) {
 	stores := &truncatingStores{fakeStores: fakeStores{perAccount: true, active: true}, accounts: []string{"acct-maya"}}
 	if err := partitionStores(stores, allAccounts{}).Truncate(ctx); err != nil || !stores.truncated {
 		t.Fatalf("with no cell Truncate = %v, truncated %v; want every store cleared", err, stores.truncated)
+	}
+}
+
+// movingBusyLeases answers ErrLeaseBusy to the first claim and runs whileBusy
+// then, as if another process moved an account while the claim waited out a
+// busy database.
+type movingBusyLeases struct {
+	*memLeases
+	mu        sync.Mutex
+	busy      bool
+	whileBusy func()
+}
+
+func (m *movingBusyLeases) Claim(ctx context.Context, c repositories.LeaseClaim) (bool, error) {
+	m.mu.Lock()
+	if !m.busy {
+		m.busy = true
+		m.mu.Unlock()
+		m.whileBusy()
+		return false, fmt.Errorf("claim: %w", repositories.ErrLeaseBusy)
+	}
+	m.mu.Unlock()
+	return m.memLeases.Claim(ctx, c)
+}
+
+// The claim waits out a busy database for up to the lease TTL. An account
+// that moves to another cell during that wait is not run here: the cell asks
+// once more with the lease held, ends the lease as not succeeded (so the
+// window's work is still to do for the cell that holds the account now), and
+// reports the account as skipped, not failed.
+func TestAnAccountThatMovesAwayWhileItsClaimWaitsIsSkipped(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-a": "n4h7k2qd"})
+	leases := &movingBusyLeases{memLeases: newMemLeases(), whileBusy: func() {
+		if _, err := cells.Move(context.Background(), "acct-a", "q8z3m5vw"); err != nil {
+			t.Error(err)
+		}
+	}}
+	runner := NewJobRunner(leases, &fenceReader{accounts: []string{"acct-a"}},
+		&errorLog{}, "p1", "n4h7k2qd", time.Minute).
+		WithPartition(NewRecordedCellPartition("n4h7k2qd", cells, time.Hour))
+	ran := false
+	window := JobOptions{Since: time.Now().Add(-time.Hour)}
+	run, err := runner.ForEachAccount(context.Background(), "pull", window,
+		func(context.Context, string) error { ran = true; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran {
+		t.Fatal("the work ran for an account that moved to another cell while its claim waited")
+	}
+	if len(run.Skipped) != 1 || run.Skipped[0] != "acct-a" || len(run.Failed) != 0 || len(run.Ran) != 0 {
+		t.Fatalf("run = %+v, want acct-a skipped, and nothing failed or run", run)
+	}
+	row := leases.rows["pull/acct-a"]
+	if row == nil || row.Outcome != repositories.LeaseFailed || row.FinishedAt == nil {
+		t.Fatalf("lease = %+v, want it ended as not succeeded", row)
+	}
+	// The window's work is still to do: the cell that holds the account now
+	// can claim it.
+	other := NewJobRunner(leases, &fenceReader{accounts: []string{"acct-a"}},
+		&errorLog{}, "p2", "q8z3m5vw", time.Minute).
+		WithPartition(NewRecordedCellPartition("q8z3m5vw", cells, 0))
+	run, err = other.ForEachAccount(context.Background(), "pull", window,
+		func(context.Context, string) error { return nil })
+	if err != nil || len(run.Ran) != 1 {
+		t.Fatalf("the cell that holds the account now: run = %+v, %v; want it run there", run, err)
 	}
 }

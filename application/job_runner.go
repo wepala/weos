@@ -97,7 +97,8 @@ type JobRun struct {
 	Failed map[string]error
 	// Skipped lists the accounts whose lease another process held, whose
 	// work of this window was already done, or (on a cell) that moved to
-	// another cell after the run listed them.
+	// another cell after the run listed them, up to the moment the lease was
+	// taken. A moved account's lease, when taken, is ended as not succeeded.
 	Skipped []string
 }
 
@@ -304,7 +305,7 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 		// The list above was read before the first account's work began; an
 		// account can move to another cell while an earlier account's job
 		// runs. Ask again just before the claim, and skip one this cell no
-		// longer holds.
+		// longer holds. The leased work below asks a last time.
 		held, err := r.stillOnThisCell(ctx, account)
 		if err != nil {
 			run.Failed[account] = err
@@ -319,10 +320,22 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 			continue
 		}
 		ran, runErr := r.WithLease(ctx, job, account, account, opts, func(ctx context.Context) error {
+			// The claim can wait out a busy database for up to the lease TTL,
+			// and the account can move to another cell meanwhile. Ask once
+			// more with the lease held, just before the work. A moved account
+			// ends the lease as not succeeded, so the window's work is still
+			// to do for the cell that holds it now.
+			held, err := r.stillOnThisCell(ctx, account)
+			if err != nil {
+				return err
+			}
+			if !held {
+				return errAccountLeftThisCell
+			}
 			return fn(WithWriteRail(SystemForAccount(ctx, account, ""), job), account)
 		})
 		switch {
-		case !ran && runErr == nil:
+		case !ran && runErr == nil, errors.Is(runErr, errAccountLeftThisCell):
 			run.Skipped = append(run.Skipped, account)
 		case runErr != nil:
 			run.Failed[account] = runErr
@@ -526,6 +539,11 @@ func runGuarded(ctx context.Context, fn func(ctx context.Context) error) (err er
 }
 
 var errJobPanicked = errors.New("the job panicked")
+
+// errAccountLeftThisCell ends a job's lease when the account moved to another
+// cell between the claim and the work. It is recorded on the lease as a run
+// that did not succeed, and ForEachAccount reports the account as skipped.
+var errAccountLeftThisCell = errors.New("the account moved to another cell before its work began; the cell that holds it runs it")
 
 // WithPartition keeps ForEachAccount to the accounts the partition holds.
 func (r *JobRunner) WithPartition(p AccountPartition) *JobRunner {
