@@ -292,8 +292,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	//
 	// A handler that resolves the account itself, from a credential it
 	// validates, asks the same question after it has resolved the account and
-	// before it writes anything: a sign-in (password, assertion, the OAuth
-	// callback) asks signInCellCheck, which records an account with no cell
+	// before it writes anything: a sign-in (password, assertion, both OAuth
+	// callbacks) asks signInCellCheck, which records an account with no cell
 	// on this one first; a token exchange and an invite accept ask
 	// accountCellCheck. All three are nil with no partition.
 	var cellCheck, cellSessionCheck echo.MiddlewareFunc
@@ -314,8 +314,10 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	api.GET("/health", handlers.HealthHandler)
 
 	// Auth routes (pericarp built-in handlers wrapped for Echo)
+	// On a cell the callback checks the account a sign-in resolved before
+	// pericarp creates its session (withCallbackCellCheck).
 	authHandlers := authhttp.NewAuthHandlers(authhttp.HandlerConfig{
-		AuthService:    authService,
+		AuthService:    withCallbackCellCheck(authService, signInCellCheck),
 		SessionManager: sessionManager,
 		Credentials:    credentialRepo,
 		RedirectURI: authhttp.RedirectURIConfig{
@@ -353,7 +355,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// Wrapped so the callback handles Apple's form_post (POST) and appends
 	// ?new_account=1 for first-time signups. Registered for both GET (Google,
 	// NetSuite) and POST (Apple). See authCallbackHandler.
-	callback := authCallbackHandler(authHandlers.Callback)
+	callback := authCallbackHandler(authHandlers.Callback, signInCellCheck, logger)
 	api.GET("/auth/callback", callback)
 	api.POST("/auth/callback", callback)
 	// Provider discovery for the sign-in screen. Reads the registry
