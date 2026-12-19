@@ -822,12 +822,16 @@ func (c Config) ValidateSharedInstanceAdmin() error {
 // would write every account into it. Per-account stores, or no graph at all,
 // pass.
 //
-// It also refuses a cell with the account fence off (ACCOUNT_MODE off or
-// unset): a cell's request check admits only its own accounts, but a read
-// inside an unfenced repository is filtered by creator and grants, not by
-// account, so a person who belongs to accounts on two cells could read the
-// other cell's records. Whether the fence is armed is known only once the
-// store is open; the account partition checks that when the cell starts.
+// It also refuses a cell with any ACCOUNT_MODE other than shared, because a
+// cell holds many accounts by definition. With the account fence off
+// (ACCOUNT_MODE off or unset) a cell's request check admits only its own
+// accounts, but a read inside an unfenced repository is filtered by creator
+// and grants, not by account, so a person who belongs to accounts on two
+// cells could read the other cell's records. ACCOUNT_MODE=single is for an
+// instance with one account: the resource, person and organization commands
+// write for that account and never check the cell. Whether the fence is
+// armed is known only once the store is open; the account partition checks
+// that when the cell starts.
 //
 // And it refuses a cell with sign-in (AuthEnabled) whose JWT_SIGNING_KEY is
 // unset or "auto": each cell would make its own key, so an access token
@@ -843,8 +847,8 @@ func (c Config) ValidateCell() error {
 	if c.Oxigraph.Active() && !c.Oxigraph.PerAccount() {
 		return ErrCellNeedsPerAccountGraph
 	}
-	if c.EffectiveAccountMode() == AccountModeOff {
-		return ErrCellNeedsAccountFence
+	if mode := c.EffectiveAccountMode(); mode != AccountModeShared {
+		return fmt.Errorf("%w (CELL_ID=%s, ACCOUNT_MODE=%s)", ErrCellNeedsSharedAccountMode, c.CellID, mode)
 	}
 	if c.AuthEnabled() {
 		if key := strings.TrimSpace(c.OAuth.JWTSigningKey); key == "" || key == "auto" {

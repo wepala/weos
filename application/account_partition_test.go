@@ -155,20 +155,48 @@ func cellFence(t *testing.T, mode string, ownerless int) *AccountFence {
 	return fence
 }
 
-// A cell needs the account fence on and armed, or a read inside it is not
-// fenced by account. The partition provider refuses a cell whose fence is
-// off, and one whose fence is not armed when the application starts. With no
-// CELL_ID the fence is not asked about.
+// A cell needs ACCOUNT_MODE=shared and an armed account fence, or a read
+// inside it is not fenced by account, or a write goes to an instance's one
+// account with no check of the cell. The partition provider refuses a cell
+// whose fence is off or single, and one whose fence is not armed when the
+// application starts. With no CELL_ID the fence is not asked about.
 func TestACellNeedsAnArmedAccountFence(t *testing.T) {
 	cells := newMemCells(nil)
 	cell := config.Default()
 	cell.CellID = "n4h7k2qd"
 	cell.Oxigraph.AccountStorePath = "/var/lib/weos/accounts"
 
-	t.Run("fence off", func(t *testing.T) {
+	for _, mode := range []string{config.AccountModeOff, config.AccountModeSingle} {
+		t.Run("fence "+mode, func(t *testing.T) {
+			cfg := cell
+			cfg.AccountMode = mode
+			p, err := ProvideAccountPartition(cfg, cells, cellFence(t, mode, 0), nil)
+			if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) || p != nil {
+				t.Fatalf("partition = %v, err = %v; want ErrCellNeedsSharedAccountMode", p, err)
+			}
+			for _, words := range []string{"CELL_ID", "ACCOUNT_MODE=" + mode, "a cell must run ACCOUNT_MODE=shared"} {
+				if !strings.Contains(err.Error(), words) {
+					t.Errorf("the refusal %q does not say %q", err, words)
+				}
+			}
+		})
+	}
+	// The config says shared but the fence built for it says single: the
+	// fence's own mode is what the cell runs, so it is refused too.
+	t.Run("config shared, fence single", func(t *testing.T) {
 		cfg := cell
-		if p, err := ProvideAccountPartition(cfg, cells, cellFence(t, config.AccountModeOff, 0), nil); !errors.Is(err, config.ErrCellNeedsAccountFence) || p != nil {
-			t.Fatalf("partition = %v, err = %v; want ErrCellNeedsAccountFence", p, err)
+		cfg.AccountMode = config.AccountModeShared
+		p, err := ProvideAccountPartition(cfg, cells, cellFence(t, config.AccountModeSingle, 0), nil)
+		if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) || p != nil {
+			t.Fatalf("partition = %v, err = %v; want ErrCellNeedsSharedAccountMode", p, err)
+		}
+	})
+	t.Run("no fence", func(t *testing.T) {
+		cfg := cell
+		cfg.AccountMode = config.AccountModeShared
+		p, err := ProvideAccountPartition(cfg, cells, nil, nil)
+		if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) || p != nil {
+			t.Fatalf("partition = %v, err = %v; want ErrCellNeedsSharedAccountMode", p, err)
 		}
 	})
 	t.Run("fence on but not armed, at start", func(t *testing.T) {

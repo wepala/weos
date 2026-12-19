@@ -45,10 +45,10 @@ type AccountPartition interface {
 }
 
 // ProvideAccountPartition picks the strategy from CELL_ID. A cell whose
-// knowledge graph is a single store, or whose account fence is off, is
+// knowledge graph is a single store, or whose ACCOUNT_MODE is not shared, is
 // refused (config.ValidateCell), so every process that would run as a cell, a
 // server or a worker, fails to start rather than project, or read, every
-// account.
+// account, or write for an instance's one account with no check of the cell.
 //
 // A cell also refuses to start while its account fence is not armed
 // (config.ErrCellFenceNotArmed): records with no account remain, so a read is
@@ -65,8 +65,8 @@ func ProvideAccountPartition(
 	if err := cfg.ValidateCell(); err != nil {
 		return nil, err
 	}
-	if fence == nil || fence.Mode() == config.AccountModeOff {
-		return nil, config.ErrCellNeedsAccountFence
+	if mode := fence.Mode(); mode != config.AccountModeShared {
+		return nil, fmt.Errorf("%w (CELL_ID=%s, ACCOUNT_MODE=%s)", config.ErrCellNeedsSharedAccountMode, cfg.CellID, mode)
 	}
 	refuseUnarmed := func() error {
 		if !fence.Armed() {

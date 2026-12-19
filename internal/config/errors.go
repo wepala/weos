@@ -42,13 +42,18 @@ var (
 		"set OXIGRAPH_ACCOUNT_STORE_PATH, or unset OXIGRAPH_STORE_PATH and OXIGRAPH_URL " +
 		"(a single-store graph cannot be partitioned between cells)")
 
-	// ErrCellNeedsAccountFence is returned when CELL_ID is set with
-	// ACCOUNT_MODE off (or unset). A cell serves only its own accounts, but
-	// with the account fence off a read is filtered by creator and grants,
-	// not by account, so a person who belongs to accounts on two cells
-	// could read the other cell's records here.
-	ErrCellNeedsAccountFence = errors.New("CELL_ID needs the account fence: set ACCOUNT_MODE=shared " +
-		"(with ACCOUNT_MODE off, reads are not fenced by account, so a cell could answer another cell's records)")
+	// ErrCellNeedsSharedAccountMode is returned when CELL_ID is set with any
+	// ACCOUNT_MODE other than shared. A cell holds many accounts by
+	// definition. With the account fence off (ACCOUNT_MODE off or unset) a
+	// read is filtered by creator and grants, not by account, so a person who
+	// belongs to accounts on two cells could read the other cell's records
+	// here. ACCOUNT_MODE=single is for an instance with one account: a
+	// command-line write with no account is stored under that account, with
+	// no check of the cell.
+	ErrCellNeedsSharedAccountMode = errors.New("CELL_ID needs ACCOUNT_MODE=shared: a cell holds many accounts, " +
+		"so a cell must run ACCOUNT_MODE=shared (with ACCOUNT_MODE off, reads are not fenced by account; with " +
+		"ACCOUNT_MODE=single, a write with no account is stored under the instance's one account, with no check " +
+		"of the cell)")
 
 	// ErrCellFenceNotArmed is returned when a cell (CELL_ID) starts with an
 	// account fence (ACCOUNT_MODE) that is not armed: records that name no

@@ -309,29 +309,41 @@ func TestCell_ServeRefusesASingleStoreGraph(t *testing.T) {
 	}
 }
 
-// A cell needs the account fence on and armed. Serve refuses a cell with
-// ACCOUNT_MODE off before anything starts, and refuses to start one whose
-// store holds a record with no account, so its reads would not be fenced by
-// account. Both refusals name the settings.
+// A cell needs ACCOUNT_MODE=shared and an armed account fence. Serve refuses
+// a cell with ACCOUNT_MODE off, unset or single before anything starts, and
+// refuses to start one whose store holds a record with no account, so its
+// reads would not be fenced by account. Both refusals name the settings.
 func TestCell_ServeRefusesACellWithoutAnArmedAccountFence(t *testing.T) {
-	t.Run("ACCOUNT_MODE off", func(t *testing.T) {
-		cfg := config.Default()
-		cfg.CellID = thisCell
-		dir := t.TempDir()
-		cfg.DatabaseDSN = filepath.Join(dir, "weos.db")
-		cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
-		cfg.LogLevel = "error"
-		_, app, err := buildServer(cfg)
-		if err == nil {
-			if app != nil {
-				_ = app.Stop(t.Context())
+	for _, mode := range []string{"", config.AccountModeOff, config.AccountModeSingle} {
+		name := "ACCOUNT_MODE " + mode
+		if mode == "" {
+			name = "ACCOUNT_MODE unset"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.CellID = thisCell
+			cfg.AccountMode = mode
+			dir := t.TempDir()
+			cfg.DatabaseDSN = filepath.Join(dir, "weos.db")
+			cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
+			cfg.LogLevel = "error"
+			_, app, err := buildServer(cfg)
+			if err == nil {
+				if app != nil {
+					_ = app.Stop(t.Context())
+				}
+				t.Fatalf("a cell with ACCOUNT_MODE %q started; want serve to refuse", mode)
 			}
-			t.Fatal("a cell with ACCOUNT_MODE off started; want serve to refuse")
-		}
-		if !errors.Is(err, config.ErrCellNeedsAccountFence) {
-			t.Fatalf("the refusal %v is not config.ErrCellNeedsAccountFence", err)
-		}
-	})
+			if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) {
+				t.Fatalf("the refusal %v is not config.ErrCellNeedsSharedAccountMode", err)
+			}
+			for _, words := range []string{"CELL_ID", "ACCOUNT_MODE", "a cell must run ACCOUNT_MODE=shared"} {
+				if !strings.Contains(err.Error(), words) {
+					t.Errorf("the refusal %q does not say %q", err, words)
+				}
+			}
+		})
+	}
 	t.Run("fence not armed", func(t *testing.T) {
 		dir := t.TempDir()
 		dsn := filepath.Join(dir, "weos.db")

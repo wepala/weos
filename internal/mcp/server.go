@@ -376,8 +376,10 @@ func Run(enabledServices []string, opts ...RunOption) error {
 // on a cell (CELL_ID), refuses an account this cell does not hold: one another
 // cell holds, and one with no cell record, which an operator command never
 // records (application.RefuseOperatorAccountOffCell). Without it a session
-// on the wrong cell would write for an account another cell serves. With no
-// CELL_ID it is the account fence's answer alone.
+// on the wrong cell would write for an account another cell serves. A cell
+// runs only ACCOUNT_MODE=shared (config.ValidateCell refuses the partition
+// before this is reached), so on a cell the account is always the one
+// --account names. With no CELL_ID it is the account fence's answer alone.
 func sessionAccountOnThisCell(
 	ctx context.Context, fence *application.AccountFence, partition application.AccountPartition, named string,
 ) (string, error) {

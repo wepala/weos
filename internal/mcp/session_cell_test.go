@@ -140,17 +140,6 @@ func TestStdioSessionRunsForAnAccountThisCellHolds(t *testing.T) {
 	}
 }
 
-// `weos mcp` with no --account resolves the instance's one account in
-// ACCOUNT_MODE=single; that account is checked the same way.
-func TestStdioSessionRefusesTheSoleAccountWhenAnotherCellHoldsIt(t *testing.T) {
-	fence := application.NewAccountFence(config.AccountModeSingle, memberAccounts{ids: []string{"acct-there"}}, nil, nil)
-	partition := application.NewRecordedCellPartition(sessionThisCell, sessionCells(t), time.Hour)
-	_, err := sessionAccountOnThisCell(context.Background(), fence, partition, "")
-	if !errors.Is(err, application.ErrAccountOnAnotherCell) {
-		t.Fatalf("err = %v, want ErrAccountOnAnotherCell", err)
-	}
-}
-
 // With no --account on a shared instance the session names no account, so
 // there is nothing to check (its writes are refused by the account guard).
 func TestStdioSessionWithNoAccountChecksNoCell(t *testing.T) {
@@ -212,5 +201,26 @@ func TestRunRefusesAnotherCellsAccountBeforeTheTransportStarts(t *testing.T) {
 	err = Run(nil, WithAccount("acct-there"))
 	if !errors.Is(err, application.ErrAccountOnAnotherCell) {
 		t.Fatalf("Run = %v, want ErrAccountOnAnotherCell before the transport starts", err)
+	}
+}
+
+// A cell runs only ACCOUNT_MODE=shared, so the stdio session never resolves
+// an instance's one account on a cell: Run with CELL_ID set and
+// ACCOUNT_MODE=single (or off) is refused before the transport starts, with
+// the error that says a cell must run ACCOUNT_MODE=shared.
+func TestRunRefusesACellThatIsNotShared(t *testing.T) {
+	for _, mode := range []string{config.AccountModeSingle, config.AccountModeOff} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("DATABASE_DSN", filepath.Join(t.TempDir(), "cell.db"))
+			t.Setenv("CELL_ID", sessionThisCell)
+			t.Setenv("ACCOUNT_MODE", mode)
+			for _, name := range []string{"OXIGRAPH_URL", "OXIGRAPH_STORE_PATH", "OXIGRAPH_ACCOUNT_STORE_PATH"} {
+				t.Setenv(name, "")
+			}
+			err := Run(nil)
+			if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) {
+				t.Fatalf("Run = %v, want ErrCellNeedsSharedAccountMode before the transport starts", err)
+			}
+		})
 	}
 }

@@ -667,21 +667,25 @@ func TestValidateCell(t *testing.T) {
 	}
 }
 
-// A cell needs the account fence on: with ACCOUNT_MODE off (or unset) a read
-// is not fenced by account, so the cell is refused, and the refusal names
-// CELL_ID and ACCOUNT_MODE. single and shared pass, and with no CELL_ID the
-// mode is not checked.
-func TestValidateCellNeedsTheAccountFence(t *testing.T) {
+// A cell holds many accounts, so it runs ACCOUNT_MODE=shared and no other
+// mode: off (or unset) does not fence a read by account, and single writes for
+// the instance's one account with no check of the cell. Both are refused, and
+// the refusal names CELL_ID and ACCOUNT_MODE and says a cell must run
+// ACCOUNT_MODE=shared. shared passes, and with no CELL_ID the mode is not
+// checked.
+func TestValidateCellNeedsSharedAccountMode(t *testing.T) {
 	for _, tc := range []struct {
 		cell, mode string
 		refused    bool
 	}{
 		{"cell-a", "", true},
 		{"cell-a", AccountModeOff, true},
-		{"cell-a", AccountModeSingle, false},
+		{"cell-a", AccountModeSingle, true},
 		{"cell-a", AccountModeShared, false},
 		{"", "", false},
 		{"", AccountModeOff, false},
+		{"", AccountModeSingle, false},
+		{"", AccountModeShared, false},
 	} {
 		cfg := Default()
 		cfg.CellID, cfg.AccountMode = tc.cell, tc.mode
@@ -692,13 +696,14 @@ func TestValidateCellNeedsTheAccountFence(t *testing.T) {
 			}
 			continue
 		}
-		if !errors.Is(err, ErrCellNeedsAccountFence) {
-			t.Errorf("cell %q mode %q: err = %v, want ErrCellNeedsAccountFence", tc.cell, tc.mode, err)
+		if !errors.Is(err, ErrCellNeedsSharedAccountMode) {
+			t.Errorf("cell %q mode %q: err = %v, want ErrCellNeedsSharedAccountMode", tc.cell, tc.mode, err)
 			continue
 		}
-		for _, name := range []string{"CELL_ID", "ACCOUNT_MODE"} {
-			if !strings.Contains(err.Error(), name) {
-				t.Errorf("the refusal %q does not name %s", err, name)
+		for _, words := range []string{"CELL_ID", "ACCOUNT_MODE", "a cell must run ACCOUNT_MODE=shared",
+			"ACCOUNT_MODE=" + cfg.EffectiveAccountMode()} {
+			if !strings.Contains(err.Error(), words) {
+				t.Errorf("the refusal %q does not say %q", err, words)
 			}
 		}
 	}
