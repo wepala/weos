@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -616,6 +617,49 @@ func TestValidateSharedInstanceAdmin(t *testing.T) {
 				t.Fatalf("err = %v, want ErrInstanceAdminAccountRequired", err)
 			}
 			if !tc.refused && err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// A cell needs per-account graph stores: a single store (a path or a URL)
+// keeps no account apart, so it is refused, and per-account stores or no graph
+// at all pass. With no CELL_ID nothing is checked.
+func TestValidateCell(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cell    string
+		graph   func(*OxigraphConfig)
+		refused bool
+	}{
+		{"cell, embedded single store", "cell-a", func(o *OxigraphConfig) { o.Path = "/var/lib/weos/graph" }, true},
+		{"cell, remote single store", "cell-a", func(o *OxigraphConfig) { o.URL, o.Enabled = "http://graph:7878", true }, true},
+		{"cell, per-account stores", "cell-a", func(o *OxigraphConfig) { o.AccountStorePath = "/var/lib/weos/accounts" }, false},
+		{"cell, per-account stores beside a path", "cell-a", func(o *OxigraphConfig) {
+			o.AccountStorePath, o.Path = "/var/lib/weos/accounts", "/var/lib/weos/graph"
+		}, false},
+		{"cell, URL set but disabled", "cell-a", func(o *OxigraphConfig) { o.URL = "http://graph:7878" }, false},
+		{"cell, no graph", "cell-a", func(*OxigraphConfig) {}, false},
+		{"no cell, single store", "", func(o *OxigraphConfig) { o.URL, o.Enabled = "http://graph:7878", true }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.CellID = tc.cell
+			tc.graph(&cfg.Oxigraph)
+			err := cfg.ValidateCell()
+			if tc.refused {
+				if !errors.Is(err, ErrCellNeedsPerAccountGraph) {
+					t.Fatalf("err = %v, want ErrCellNeedsPerAccountGraph", err)
+				}
+				for _, name := range []string{"CELL_ID", "OXIGRAPH_ACCOUNT_STORE_PATH", "OXIGRAPH_STORE_PATH", "OXIGRAPH_URL"} {
+					if !strings.Contains(err.Error(), name) {
+						t.Errorf("the refusal %q does not name %s", err, name)
+					}
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("err = %v, want nil", err)
 			}
 		})

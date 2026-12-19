@@ -39,12 +39,18 @@ type AccountPartition interface {
 	Holds(ctx context.Context, accountID string) (bool, error)
 }
 
-// ProvideAccountPartition picks the strategy from CELL_ID.
-func ProvideAccountPartition(cfg config.Config, cells repositories.AccountCells) AccountPartition {
+// ProvideAccountPartition picks the strategy from CELL_ID. A cell whose
+// knowledge graph is a single store is refused (config.ValidateCell), so every
+// process that would run as a cell, a server or a worker, fails to start
+// rather than project every account.
+func ProvideAccountPartition(cfg config.Config, cells repositories.AccountCells) (AccountPartition, error) {
 	if cfg.CellID == "" {
-		return allAccounts{}
+		return allAccounts{}, nil
 	}
-	return NewRecordedCellPartition(cfg.CellID, cells, partitionCacheTTL)
+	if err := cfg.ValidateCell(); err != nil {
+		return nil, err
+	}
+	return NewRecordedCellPartition(cfg.CellID, cells, partitionCacheTTL), nil
 }
 
 // partitionCacheTTL bounds how long a cell trusts what the record said about
@@ -141,6 +147,10 @@ func partitionStores(stores repositories.KnowledgeGraphStores, partition Account
 	return partitionedStores{KnowledgeGraphStores: stores, partition: partition}
 }
 
+// ForAccount answers a store that keeps nothing for an account this cell does
+// not hold. A cell always has per-account stores or none (config.ValidateCell
+// refuses a single store), so with no per-account stores there is nothing to
+// partition and the call passes through.
 func (s partitionedStores) ForAccount(ctx context.Context, accountID string) (repositories.KnowledgeGraphStore, error) {
 	if s.PerAccount() {
 		holds, err := s.partition.Holds(ctx, accountID)

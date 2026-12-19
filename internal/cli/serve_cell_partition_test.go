@@ -18,9 +18,11 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -223,5 +225,35 @@ func TestCell_OAuthAuthorizeIssuesNoCodeForAForeignSession(t *testing.T) {
 	if ownGot.status != http.StatusFound || !strings.Contains(ownGot.header.Get("Location"), "code=") {
 		t.Fatalf("GET /oauth/authorize for the cell's own account answered %d (Location %q), want a code",
 			ownGot.status, ownGot.header.Get("Location"))
+	}
+}
+
+// A cell needs per-account graph stores, so serve refuses to start one whose
+// graph is a single store, and the refusal names the settings to change.
+func TestCell_ServeRefusesASingleStoreGraph(t *testing.T) {
+	for name, configure := range map[string]func(*config.Config){
+		"OXIGRAPH_STORE_PATH": func(c *config.Config) { c.Oxigraph.Path = filepath.Join(t.TempDir(), "graph") },
+		"OXIGRAPH_URL":        func(c *config.Config) { c.Oxigraph.URL, c.Oxigraph.Enabled = "http://127.0.0.1:9", true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.CellID = thisCell
+			configure(&cfg)
+			dir := t.TempDir()
+			cfg.DatabaseDSN = filepath.Join(dir, "weos.db")
+			cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
+			cfg.LogLevel = "error"
+
+			_, app, err := buildServer(cfg)
+			if err == nil {
+				if app != nil {
+					_ = app.Stop(t.Context())
+				}
+				t.Fatal("a cell with a single-store graph started; want serve to refuse")
+			}
+			if !errors.Is(err, config.ErrCellNeedsPerAccountGraph) {
+				t.Fatalf("the refusal %v is not config.ErrCellNeedsPerAccountGraph", err)
+			}
+		})
 	}
 }

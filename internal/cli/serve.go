@@ -153,6 +153,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	if err := appCfg.ValidateSharedInstanceAdmin(); err != nil {
 		return nil, nil, err
 	}
+	// A cell (CELL_ID) needs the per-account knowledge graph. The partition's
+	// provider refuses it too, for every other process that runs as a cell;
+	// here it is refused before anything starts.
+	if err := appCfg.ValidateCell(); err != nil {
+		return nil, nil, err
+	}
 	var resourceTypeService application.ResourceTypeService
 	var resourceService application.ResourceService
 	var kgService application.KnowledgeGraphService

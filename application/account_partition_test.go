@@ -16,10 +16,13 @@ package application
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wepala/weos/v3/internal/config"
 )
 
 // memCells is an in-memory account -> cell record.
@@ -93,6 +96,34 @@ func TestAnInstanceWithNoCellHoldsEveryAccount(t *testing.T) {
 	}
 	if ok, _ := p.Holds(context.Background(), "acct-anything"); !ok {
 		t.Fatal("an unpartitioned instance must hold every account")
+	}
+}
+
+// A cell with a single-store graph is refused where the partition is built,
+// so a worker that runs as the cell fails to start as serve does. Per-account
+// stores start, and so does a single store with no CELL_ID.
+func TestACellWithASingleStoreGraphIsRefused(t *testing.T) {
+	cells := newMemCells(nil)
+	for name, configure := range map[string]func(*config.Config){
+		"embedded path": func(c *config.Config) { c.Oxigraph.Path = "/var/lib/weos/graph" },
+		"remote URL":    func(c *config.Config) { c.Oxigraph.URL, c.Oxigraph.Enabled = "http://graph:7878", true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.CellID = "n4h7k2qd"
+			configure(&cfg)
+			if p, err := ProvideAccountPartition(cfg, cells); !errors.Is(err, config.ErrCellNeedsPerAccountGraph) || p != nil {
+				t.Fatalf("partition = %v, err = %v; want the cell refused with ErrCellNeedsPerAccountGraph", p, err)
+			}
+			cfg.Oxigraph.AccountStorePath = "/var/lib/weos/accounts"
+			if p, err := ProvideAccountPartition(cfg, cells); err != nil || p.Cell() != "n4h7k2qd" {
+				t.Fatalf("per-account stores: partition = %v, err = %v; want the cell", p, err)
+			}
+			cfg.CellID, cfg.Oxigraph.AccountStorePath = "", ""
+			if p, err := ProvideAccountPartition(cfg, cells); err != nil || p.Cell() != "" {
+				t.Fatalf("no cell: partition = %v, err = %v; want every account", p, err)
+			}
+		})
 	}
 }
 

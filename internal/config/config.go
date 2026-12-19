@@ -813,6 +813,23 @@ func (c Config) ValidateSharedInstanceAdmin() error {
 	return nil
 }
 
+// ValidateCell refuses a cell (CELL_ID) whose knowledge graph is a single
+// store (OXIGRAPH_STORE_PATH or OXIGRAPH_URL, with no
+// OXIGRAPH_ACCOUNT_STORE_PATH). A cell projects only the accounts recorded on
+// it, and the projector can tell an event's account apart only when each
+// account has its own store; a single store drops the account, so every cell
+// would write every account into it. Per-account stores, or no graph at all,
+// pass. With CELL_ID unset nothing is checked.
+func (c Config) ValidateCell() error {
+	if c.CellID == "" {
+		return nil
+	}
+	if c.Oxigraph.Active() && !c.Oxigraph.PerAccount() {
+		return ErrCellNeedsPerAccountGraph
+	}
+	return nil
+}
+
 // Validate checks that the configuration is valid.
 // Returns an error if any required fields are missing or invalid.
 func (c *Config) Validate() error {
