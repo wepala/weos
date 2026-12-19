@@ -26,6 +26,7 @@ import (
 	authentities "github.com/akeemphilbert/pericarp/pkg/auth/domain/entities"
 	authmodels "github.com/akeemphilbert/pericarp/pkg/auth/infrastructure/models"
 	"github.com/glebarez/sqlite"
+	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	gormlib "gorm.io/gorm"
 
 	"github.com/wepala/weos/v3/application"
@@ -220,6 +221,86 @@ func TestRunRefusesACellThatIsNotShared(t *testing.T) {
 			err := Run(nil)
 			if !errors.Is(err, config.ErrCellNeedsSharedAccountMode) {
 				t.Fatalf("Run = %v, want ErrCellNeedsSharedAccountMode before the transport starts", err)
+			}
+		})
+	}
+}
+
+// stdioSessionOn connects a client to server over an in-memory transport,
+// rooted the way Run roots the stdio session: the local transport, writing for
+// account.
+func stdioSessionOn(t *testing.T, server *gomcp.Server, account string) *gomcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithCancel(application.SystemForAccount(stdioSession(), account, ""))
+	t.Cleanup(cancel)
+	clientTransport, serverTransport := gomcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+		t.Fatalf("connect the server: %v", err)
+	}
+	session, err := gomcp.NewClient(&gomcp.Implementation{Name: "test", Version: "0"}, nil).
+		Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("connect the client: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+// A stdio session stays open across a move. Its account is checked before
+// every tool call, not only at start: once "weos account move-cell" moves the
+// account to another cell, the session's next call is refused with a message
+// that names the account and the cell that holds it now, and the tool does
+// not run. The check reads the record past the partition's hour-long cache.
+func TestStdioSessionRefusesToolCallsOnceItsAccountMovesAway(t *testing.T) {
+	cells := sessionCells(t)
+	partition := application.NewRecordedCellPartition(sessionThisCell, cells, time.Hour)
+	server := whoamiServer()
+	guardStdioSession(server, sharedFence(), partition, "acct-here")
+	session := stdioSessionOn(t, server, "acct-here")
+
+	if _, res := whoami(t, session); res.IsError {
+		t.Fatalf("a call for the account this cell holds was refused: %q", resultText(res))
+	}
+	if held, err := partition.Holds(context.Background(), "acct-here"); err != nil || !held {
+		t.Fatalf("Holds(acct-here) = %v, %v, want the cache to say true", held, err)
+	}
+	if _, err := cells.Move(context.Background(), "acct-here", sessionOtherCell); err != nil {
+		t.Fatal(err)
+	}
+	_, res := whoami(t, session)
+	if !res.IsError {
+		t.Fatal("a call made after the session's account moved to another cell ran")
+	}
+	for _, words := range []string{"acct-here", "held by cell " + sessionOtherCell} {
+		if !strings.Contains(resultText(res), words) {
+			t.Errorf("the refusal %q does not say %q", resultText(res), words)
+		}
+	}
+
+	// Moved back, the same open session works again.
+	if _, err := cells.Move(context.Background(), "acct-here", sessionThisCell); err != nil {
+		t.Fatal(err)
+	}
+	if _, res := whoami(t, session); res.IsError {
+		t.Fatalf("a call after the account moved back was refused: %q", resultText(res))
+	}
+}
+
+// With no cell, or with no session account, the per-call check is not mounted,
+// and tool calls run as before.
+func TestStdioSessionWithNoCellChecksNoCallsAgainstACell(t *testing.T) {
+	for name, tc := range map[string]struct {
+		partition application.AccountPartition
+		account   string
+	}{
+		"no partition":       {nil, "acct-here"},
+		"no session account": {application.NewRecordedCellPartition(sessionThisCell, sessionCells(t), 0), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := whoamiServer()
+			guardStdioSession(server, nil, tc.partition, tc.account)
+			if _, res := whoami(t, stdioSessionOn(t, server, tc.account)); res.IsError {
+				t.Fatalf("a call was refused: %q", resultText(res))
 			}
 		})
 	}

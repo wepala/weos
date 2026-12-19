@@ -347,9 +347,10 @@ func Run(enabledServices []string, opts ...RunOption) error {
 		Gates:               gates,
 	})
 	// A tool call that resolves no account is refused before any tool runs,
-	// on an instance that fences by account (caller.go). Added after the
-	// configurers, so it runs before theirs.
-	server.AddReceivingMiddleware(AccountGuard(accountFence))
+	// on an instance that fences by account (caller.go), and so is a call
+	// made after the session's account left this cell. Added after the
+	// configurers, so they run before theirs.
+	guardStdioSession(server, accountFence, partition, sessionAccount)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -391,6 +392,42 @@ func sessionAccountOnThisCell(
 		return "", fmt.Errorf("the MCP session's account: %w", err)
 	}
 	return account, nil
+}
+
+// guardStdioSession adds the stdio session's guards to server: AccountGuard,
+// then, on a cell with a session account, SessionCellGuard. go-sdk runs the
+// middleware added last first, so the cell check runs before AccountGuard.
+func guardStdioSession(server *mcp.Server, fence AccountFenceState, partition application.AccountPartition, account string) {
+	server.AddReceivingMiddleware(AccountGuard(fence))
+	if account != "" && partition != nil && partition.Cell() != "" {
+		server.AddReceivingMiddleware(SessionCellGuard(partition, account))
+	}
+}
+
+// SessionCellGuard refuses each tool call of a stdio session whose account
+// this cell no longer holds. The session's account is checked once when it
+// starts (sessionAccountOnThisCell), but a session can stay open for hours,
+// and "weos account move-cell" can move the account to another cell while it
+// is open. So the check runs again before every tools/call, with the same
+// rule: application.RefuseOperatorAccountOffCell reads the record with no
+// cache, refuses an account another cell holds and an account with no cell
+// record, and records nothing. A record that cannot be read refuses the call
+// too. The refusal is a tool result that names the account and the cell that
+// holds it, so the operator knows where to run the session.
+//
+// Other methods (initialize, tools/list) pass: they act for no account.
+func SessionCellGuard(partition application.AccountPartition, account string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method != methodCallTool {
+				return next(ctx, method, req)
+			}
+			if err := application.RefuseOperatorAccountOffCell(ctx, partition, account); err != nil {
+				return refusal("This session can no longer act for its account on this cell: " + err.Error()), nil
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 // isCleanShutdown reports whether err is the normal end of a stdio MCP session
