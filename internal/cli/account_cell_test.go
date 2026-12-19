@@ -75,3 +75,54 @@ func TestSeedCellRecordsEveryAccountEvenOneWithNoMembers(t *testing.T) {
 		}
 	}
 }
+
+// A move changes only the record. The new cell's graph subscriber skipped the
+// account's events and nothing replays them on its own, so the command says
+// how the account's graph gets there: a copy made only after the old cell
+// drained, or a replay on the new cell. The help states the whole procedure.
+func TestMoveCellSaysHowTheAccountsGraphReachesTheNewCell(t *testing.T) {
+	db, err := gormlib.Open(sqlite.Open(filepath.Join(t.TempDir(), "move.db")), &gormlib.Config{})
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	if err := db.AutoMigrate(&models.AccountCell{}); err != nil {
+		t.Fatalf("migrate the store: %v", err)
+	}
+	cells := weosgorm.ProvideAccountCellRepository(db)
+	ctx := context.Background()
+	if _, err := cells.Record(ctx, "acct-harbor", "n4h7k2qd"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := moveCell(ctx, &out, cells, "acct-harbor", "q8z3m5vw"); err != nil {
+		t.Fatalf("moveCell: %v", err)
+	}
+	if cell, found, err := cells.CellOf(ctx, "acct-harbor"); err != nil || !found || cell != "q8z3m5vw" {
+		t.Fatalf("CellOf(acct-harbor) = %q, %v, %v; want q8z3m5vw", cell, found, err)
+	}
+	for _, words := range []string{
+		"moved account acct-harbor from cell n4h7k2qd to cell q8z3m5vw",
+		"not on cell q8z3m5vw yet",
+		"writes to the account stopped",
+		"no parked events",
+		"weos worker checkpoint reset oxigraph@q8z3m5vw",
+		"no --truncate",
+	} {
+		if !strings.Contains(out.String(), words) {
+			t.Errorf("move-cell said %q; it does not say %q", out.String(), words)
+		}
+	}
+	help := strings.Join(strings.Fields(accountMoveCellCmd.Long), " ")
+	for _, words := range []string{
+		"Stop every write to the account",
+		"Read the event feed's head after the stop",
+		"Resolve every parked event of the account",
+		"A graph copied before steps 1 to 3 are done can lack events for good",
+		"weos worker checkpoint reset oxigraph@<new cell>",
+	} {
+		if !strings.Contains(help, words) {
+			t.Errorf("the help of move-cell does not say %q", words)
+		}
+	}
+}

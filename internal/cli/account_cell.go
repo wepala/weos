@@ -54,15 +54,39 @@ var accountMoveCellCmd = &cobra.Command{
 	Short: "Record an account on another cell",
 	Long: `Changes the cell the account -> cell record (account_cells) names for one account.
 
-This is core's half of a move. The operator does the rest, in order: hold the
-account, copy its graph directory to the new cell, run this command, point the
-router in front of the cells at the new cell, then release the account. The
-cell the account left refuses its next request with 421, and the router sends
-the request on to the new cell.
+This is core's half of a move. The cell the account left refuses its next
+request with 421, and the router in front of the cells sends the request on to
+the new cell. The rest is the operator's.
 
-The new cell's knowledge-graph subscriber skipped the account's events while it
-was on another cell. Copy the graph directory, or rebuild the new cell's graph
-(weos worker checkpoint reset oxigraph@<cell>), before the account is released.`,
+The new cell's knowledge-graph subscriber (oxigraph@<new cell>) skipped the
+account's events while another cell held it, and its checkpoint is already past
+them. After this command the old cell skips the account's new events too. So
+the account's graph reaches the new cell in one of two ways, and nothing else
+puts the skipped events there:
+
+A. Copy the graph, in this order:
+   1. Stop every write to the account: hold it at the router, and let no job
+      or operator command write for it.
+   2. Read the event feed's head after the stop. Wait until the old cell's
+      graph subscriber (oxigraph@<old cell>) has a checkpoint at or past that
+      head (the cell's log reports each subscriber's lag as "worker:
+      checkpoint lag").
+   3. Resolve every parked event of the account on the old cell's graph
+      subscriber ("weos worker parked list", then replay or fix each one).
+   4. Copy the account's graph directory from the old cell's store root to the
+      new cell's. A graph directory is not consistent while it is open, so
+      copy it while the old cell has it closed.
+   5. Run this command, point the router at the new cell, release the account.
+   A graph copied before steps 1 to 3 are done can lack events for good.
+
+B. Replay on the new cell. Run this command, then on the new cell (CELL_ID set
+   to it) run "weos worker checkpoint reset oxigraph@<new cell>", without
+   --truncate: it is safe while the cell serves. The subscriber replays the
+   whole event history and projects the account's events, because the record
+   now names the new cell. Release the account once that subscriber's lag is
+   back to 0 in the cell's log. The replay re-applies every account's history
+   on that cell, so it costs a full pass, and while it runs a graph query on
+   that cell can see older states of its other accounts.`,
 	Args:         cobra.ExactArgs(2),
 	RunE:         runAccountMoveCell,
 	SilenceUsage: true,
@@ -140,8 +164,23 @@ func moveCell(ctx context.Context, out io.Writer, cells repositories.AccountCell
 	if from == "" {
 		from = "(none recorded)"
 	}
-	_, err = fmt.Fprintf(out, "moved account %s from cell %s to cell %s\n", account, from, cell)
+	_, err = fmt.Fprintf(out, "moved account %s from cell %s to cell %s\n%s", account, from, cell,
+		moveCellGraphNotice(cell))
 	return err
+}
+
+// moveCellGraphNotice tells the operator how the moved account's graph gets
+// to the new cell: the new cell skipped its events, and nothing replays them
+// on its own. See the command's help for the whole procedure.
+func moveCellGraphNotice(cell string) string {
+	group := application.OxigraphGroupName(cell)
+	return fmt.Sprintf(`the account's graph is not on cell %[1]s yet: its subscriber %[2]s skipped the account's events.
+before you release the account, do one of:
+  A. copy the graph: only after writes to the account stopped, the old cell's graph subscriber reached
+     a head read after the stop, and the account has no parked events there
+  B. replay on cell %[1]s (CELL_ID=%[1]s): weos worker checkpoint reset %[2]s   (no --truncate), then wait for its lag to reach 0
+see "weos account move-cell --help"
+`, cell, group)
 }
 
 func stopQuietly(app *fx.App) {
