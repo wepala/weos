@@ -76,6 +76,17 @@ func (m *memCells) RecordUnrecorded(ctx context.Context, ids []string, cell stri
 	return n, nil
 }
 
+func (m *memCells) Accounts(context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.cells))
+	for a := range m.cells {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 func (m *memCells) AccountsOn(_ context.Context, cell string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

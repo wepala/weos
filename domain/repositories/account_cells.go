@@ -36,4 +36,7 @@ type AccountCells interface {
 	RecordUnrecorded(ctx context.Context, accountIDs []string, cellID string) (int, error)
 	// AccountsOn answers the accounts recorded on the cell, in id order.
 	AccountsOn(ctx context.Context, cellID string) ([]string, error)
+	// Accounts answers every account of the instance, in id order, from the
+	// accounts table: with or without members, recorded on a cell or not.
+	Accounts(ctx context.Context) ([]string, error)
 }

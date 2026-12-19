@@ -32,8 +32,9 @@ import (
 var accountSeedCellCmd = &cobra.Command{
 	Use:   "seed-cell <cell-id>",
 	Short: "Record every account that has no cell yet on one cell (run it again freely)",
-	Long: `Records, on the cell named, every account of the instance that the account -> cell
-record (account_cells) does not hold yet. It is the one-time seed that puts the
+	Long: `Records, on the cell named, every account of the instance (every row of the
+accounts table, with or without members) that the account -> cell record
+(account_cells) does not hold yet. It is the one-time seed that puts the
 accounts placed before cells existed onto the first cell, and it is safe to run
 again: an account already recorded keeps its cell, so a second run, or a run
 after a roll, records nothing new.
@@ -72,38 +73,38 @@ func init() {
 	accountCmd.AddCommand(accountMoveCellCmd)
 }
 
-// cellStore builds the two tables the cell commands write, through the
-// application module so a fresh database is migrated first.
-func cellStore(appCfg config.Config) (repositories.AccountCells, repositories.AccountFenceReader, *fx.App, error) {
+// cellStore builds the account -> cell record the cell commands write,
+// through the application module so a fresh database is migrated first.
+func cellStore(appCfg config.Config) (repositories.AccountCells, *fx.App, error) {
 	var cells repositories.AccountCells
-	var accounts repositories.AccountFenceReader
 	app := fx.New(fx.NopLogger,
 		application.Module(appCfg, presets.NewDefaultRegistry()),
-		fx.Populate(&cells, &accounts))
+		fx.Populate(&cells))
 	if err := app.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("could not open the account -> cell record: %w", err)
+		return nil, nil, fmt.Errorf("could not open the account -> cell record: %w", err)
 	}
-	return cells, accounts, app, nil
+	return cells, app, nil
 }
 
 func runAccountSeedCell(cmd *cobra.Command, args []string) error {
 	if err := requireExplicitDSN("account seed-cell"); err != nil {
 		return err
 	}
-	cells, accounts, app, err := cellStore(GetConfig().Config)
+	cells, app, err := cellStore(GetConfig().Config)
 	if err != nil {
 		return err
 	}
 	defer stopQuietly(app)
-	return seedCell(cmd.Context(), cmd.OutOrStdout(), cells, accounts, strings.TrimSpace(args[0]))
+	return seedCell(cmd.Context(), cmd.OutOrStdout(), cells, strings.TrimSpace(args[0]))
 }
 
-func seedCell(ctx context.Context, out io.Writer, cells repositories.AccountCells,
-	accounts repositories.AccountFenceReader, cell string) error {
+// seedCell records every account of the instance (the accounts table, so an
+// account with no members is recorded too) that has no cell yet on cell.
+func seedCell(ctx context.Context, out io.Writer, cells repositories.AccountCells, cell string) error {
 	if cell == "" {
 		return fmt.Errorf("seed-cell: name the cell")
 	}
-	ids, err := accounts.AccountsWithMembers(ctx)
+	ids, err := cells.Accounts(ctx)
 	if err != nil {
 		return fmt.Errorf("seed-cell: list the accounts: %w", err)
 	}
@@ -120,7 +121,7 @@ func runAccountMoveCell(cmd *cobra.Command, args []string) error {
 	if err := requireExplicitDSN("account move-cell"); err != nil {
 		return err
 	}
-	cells, _, app, err := cellStore(GetConfig().Config)
+	cells, app, err := cellStore(GetConfig().Config)
 	if err != nil {
 		return err
 	}

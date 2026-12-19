@@ -117,3 +117,17 @@ func (r *AccountCellRepository) AccountsOn(ctx context.Context, cellID string) (
 	}
 	return ids, nil
 }
+
+// Accounts answers every account of the instance from the accounts table,
+// whether or not it has members; none when the table does not exist yet.
+func (r *AccountCellRepository) Accounts(ctx context.Context) ([]string, error) {
+	if !r.db.Migrator().HasTable("accounts") {
+		return nil, nil
+	}
+	var ids []string
+	err := r.db.WithContext(ctx).Table("accounts").Where("id <> ''").Order("id").Pluck("id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list the instance's accounts: %w", err)
+	}
+	return ids, nil
+}
