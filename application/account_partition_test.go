@@ -219,16 +219,45 @@ func TestACellHoldsOnlyTheAccountsTheRecordNamesOnIt(t *testing.T) {
 	cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd", "acct-tomas": "q8z3m5vw"})
 	p := NewRecordedCellPartition("n4h7k2qd", cells, 0)
 	cases := map[string]bool{
-		"acct-maya":    true,
-		"acct-tomas":   false, // on the other cell
-		"acct-nobody":  false, // on no cell: refused, never served
-		"":             true,  // a request with no account is left to authentication
-		LocalAccountID: true,
+		"acct-maya":       true,
+		"acct-tomas":      false, // on the other cell
+		"acct-nobody":     false, // on no cell: refused, never served
+		"":                true,  // a request with no account is left to authentication
+		LocalAccountID:    true,
+		InstanceAccountID: true, // the instance's records are on every cell
 	}
 	for account, want := range cases {
 		got, err := p.Holds(context.Background(), account)
 		if err != nil || got != want {
 			t.Errorf("Holds(%q) = %v, %v; want %v", account, got, err, want)
+		}
+	}
+}
+
+// The records that belong to the instance carry InstanceAccountID, which no
+// cell record names. Every cell projects them into its graph; none treats
+// them as another cell's and skips them.
+func TestEveryCellProjectsTheInstancesRecords(t *testing.T) {
+	ctx := context.Background()
+	for _, cell := range []string{"n4h7k2qd", "q8z3m5vw"} {
+		cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd"})
+		store := &fakeKGStore{active: true}
+		stores := partitionStores(&fakeStores{perAccount: true, active: true, store: store},
+			NewRecordedCellPartition(cell, cells, time.Minute))
+		const urn = "urn:product:catalog"
+		es := &fakeEventStore{tx: map[string][]domain.EventEnvelope[any]{"tx-" + urn: {{
+			AggregateID: urn, EventType: "Resource.Created", SequenceNo: 1,
+			Payload: map[string]any{"TypeSlug": "product", "AccountID": InstanceAccountID,
+				"Data": map[string]any{"@id": urn, "name": "Catalog"}},
+		}}}}
+		proj := newOxigraphProjector(es, stores, &kgTypeRepo{rt: makeRT("product", `{"@vocab":"https://schema.org/"}`)}, noopLogger{})
+		env := domain.EventEnvelope[any]{AggregateID: urn, EventType: "Resource.Published",
+			TransactionID: "tx-" + urn, SequenceNo: 1, Payload: map[string]any{"AccountID": InstanceAccountID}}
+		if err := proj.handle(ctx, env); err != nil {
+			t.Fatalf("cell %s: project the instance's record: %v", cell, err)
+		}
+		if len(store.addCalls) == 0 && len(store.loadedFormats) == 0 {
+			t.Errorf("cell %s skipped the instance's record: nothing was written to the graph", cell)
 		}
 	}
 }

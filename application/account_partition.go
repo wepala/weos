@@ -37,8 +37,9 @@ type AccountPartition interface {
 	// Cell is this process's cell id; "" when the instance is not
 	// partitioned.
 	Cell() string
-	// Holds says whether the account is on this cell. The empty account and
-	// the instance's own local account are on every cell.
+	// Holds says whether the account is on this cell. The empty account, the
+	// instance's own local account and the instance's records
+	// (InstanceAccountID) are on every cell.
 	Holds(ctx context.Context, accountID string) (bool, error)
 }
 
@@ -118,7 +119,7 @@ func NewRecordedCellPartition(cell string, cells repositories.AccountCells, ttl 
 func (r *recordedCell) Cell() string { return r.cell }
 
 func (r *recordedCell) Holds(ctx context.Context, accountID string) (bool, error) {
-	if accountID == "" || accountID == LocalAccountID {
+	if onEveryCell(accountID) {
 		return true, nil
 	}
 	now := r.now()
@@ -139,6 +140,15 @@ func (r *recordedCell) Holds(ctx context.Context, accountID string) (bool, error
 		r.mu.Unlock()
 	}
 	return holds, nil
+}
+
+// onEveryCell says whether accountID names no account that a cell record
+// could hold: the empty account, the instance's own local account, and the
+// owner of the records that belong to the instance (InstanceAccountID). The
+// account -> cell record never names these, and every cell serves and
+// projects them, so they are never treated as another cell's.
+func onEveryCell(accountID string) bool {
+	return accountID == "" || accountID == LocalAccountID || accountID == InstanceAccountID
 }
 
 // Forget drops what the cache holds for the account, so the next question
