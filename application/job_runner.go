@@ -95,8 +95,9 @@ type JobRun struct {
 	// its lease could not be claimed for a reason other than a busy database
 	// (a claim error is only in the log and here, not on the lease).
 	Failed map[string]error
-	// Skipped lists the accounts whose lease another process held, or whose
-	// work of this window was already done.
+	// Skipped lists the accounts whose lease another process held, whose
+	// work of this window was already done, or (on a cell) that moved to
+	// another cell after the run listed them.
 	Skipped []string
 }
 
@@ -299,6 +300,23 @@ func (r *JobRunner) ForEachAccount(ctx context.Context, job string, opts JobOpti
 	for _, account := range accounts {
 		if err := ctx.Err(); err != nil {
 			return run, err
+		}
+		// The list above was read before the first account's work began; an
+		// account can move to another cell while an earlier account's job
+		// runs. Ask again just before the claim, and skip one this cell no
+		// longer holds.
+		held, err := r.stillOnThisCell(ctx, account)
+		if err != nil {
+			run.Failed[account] = err
+			if r.logger != nil {
+				r.logger.Error(ctx, "job: could not read whether this cell still holds the account; its run is not started",
+					"job", job, "account", account, "error", err)
+			}
+			continue
+		}
+		if !held {
+			run.Skipped = append(run.Skipped, account)
+			continue
 		}
 		ran, runErr := r.WithLease(ctx, job, account, account, opts, func(ctx context.Context) error {
 			return fn(WithWriteRail(SystemForAccount(ctx, account, ""), job), account)
@@ -513,6 +531,19 @@ var errJobPanicked = errors.New("the job panicked")
 func (r *JobRunner) WithPartition(p AccountPartition) *JobRunner {
 	r.partition = p
 	return r
+}
+
+// stillOnThisCell says whether this cell holds the account now; always true
+// when the instance is not partitioned.
+func (r *JobRunner) stillOnThisCell(ctx context.Context, account string) (bool, error) {
+	if r.partition == nil || r.partition.Cell() == "" {
+		return true, nil
+	}
+	held, err := r.partition.Holds(ctx, account)
+	if err != nil {
+		return false, fmt.Errorf("read whether this cell holds the account: %w", err)
+	}
+	return held, nil
 }
 
 // onThisCell keeps the accounts this cell holds; every account when the

@@ -205,3 +205,36 @@ func TestAnUnpartitionedRunnerRunsForEveryAccount(t *testing.T) {
 		t.Fatalf("ran for %d accounts, want 2", n)
 	}
 }
+
+// An account that moves to another cell while an earlier account's job runs
+// is not run here: the cell asks again just before each claim, and reports
+// the account as skipped.
+func TestAnAccountThatMovesAwayDuringARunIsSkipped(t *testing.T) {
+	cells := newMemCells(map[string]string{"acct-a": "n4h7k2qd", "acct-b": "n4h7k2qd", "acct-c": "n4h7k2qd"})
+	runner := NewJobRunner(newMemLeases(), &fenceReader{accounts: []string{"acct-a", "acct-b", "acct-c"}},
+		&errorLog{}, "p1", "n4h7k2qd", time.Minute).
+		WithPartition(NewRecordedCellPartition("n4h7k2qd", cells, 0))
+	var seen []string
+	run, err := runner.ForEachAccount(context.Background(), "pull", JobOptions{},
+		func(ctx context.Context, account string) error {
+			seen = append(seen, account)
+			if account == "acct-a" {
+				if _, err := cells.Move(ctx, "acct-b", "q8z3m5vw"); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != "acct-a" || seen[1] != "acct-c" {
+		t.Fatalf("ran for %v, want [acct-a acct-c]: acct-b moved away before its turn", seen)
+	}
+	if len(run.Skipped) != 1 || run.Skipped[0] != "acct-b" {
+		t.Fatalf("skipped = %v, want [acct-b]", run.Skipped)
+	}
+	if len(run.Failed) != 0 {
+		t.Fatalf("failed = %v, want none", run.Failed)
+	}
+}
