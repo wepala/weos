@@ -103,7 +103,9 @@ func (h *PasswordAuthHandler) renews() bool {
 //
 // On a cell (CELL_ID, the handler's Cell check) a refresh token for an account
 // another cell holds is refused with 421 naming the account, before anything
-// is revoked, rotated or issued.
+// is revoked, rotated or issued. An account with no cell record is recorded on
+// this cell only once the renewal has validated, so a refused renewal never
+// chooses an account's cell.
 func (h *PasswordAuthHandler) Refresh(c echo.Context) error {
 	c.Response().Header().Set("Cache-Control", "no-store")
 	ctx := c.Request().Context()
@@ -126,13 +128,13 @@ func (h *PasswordAuthHandler) Refresh(c echo.Context) error {
 	if err != nil || !weosoauth.IsNativeRefreshToken(stored) {
 		return refuseRenewal(c, CodeInvalidRefreshToken)
 	}
-	// A cell renews only a session of an account it holds (CELL_ID). The check
-	// comes before anything below can revoke, rotate or issue, so a refused
-	// renewal leaves the token and its family as they were, for the cell that
-	// holds the account. A renewal is a sign-in's, so an account with no cell
-	// record is recorded on this cell (the repair, one warning); one another
-	// cell holds is never moved.
-	if refused, err := apimw.RefuseMisdirected(c, h.cfg.Cell, stored.AccountID, h.cfg.Logger); refused {
+	// A cell renews only a session of an account it holds (CELL_ID). An
+	// account another cell holds is refused here, before anything below can
+	// revoke, rotate or issue, so the token and its family are left as they
+	// were, for the cell that holds the account. This check writes nothing:
+	// an account with no cell record passes, and is recorded only once the
+	// renewal has validated, below.
+	if refused, err := apimw.RefuseRecordedElsewhere(c, h.cfg.Cell, stored.AccountID, h.cfg.Logger); refused {
 		return err
 	}
 	// presented is the row the refresh token names. stored is the row every
@@ -207,6 +209,14 @@ func (h *PasswordAuthHandler) Refresh(c echo.Context) error {
 		return refuseRenewal(c, standing.refusal)
 	}
 	account, agent, erasurePending := standing.account, standing.agent, standing.erasurePending
+
+	// The renewal is valid. A renewal is a sign-in's, so an account with no
+	// cell record is recorded on this cell now (the repair, one warning),
+	// before anything is issued or rotated; one another cell recorded since
+	// the check above is refused, and never moved.
+	if refused, err := apimw.RefuseMisdirected(c, h.cfg.Cell, stored.AccountID, h.cfg.Logger); refused {
+		return err
+	}
 
 	// AccountAlreadyVerified is safe here for the reason it is safe at sign-in:
 	// the membership and the account's state were read from the store in this

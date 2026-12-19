@@ -27,12 +27,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/domain/entities"
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/models"
 	"github.com/wepala/weos/v3/internal/config"
+	weosoauth "github.com/wepala/weos/v3/internal/oauth"
 
 	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
 	"github.com/glebarez/sqlite"
@@ -569,5 +571,35 @@ func TestCell_ANativeRenewalChecksTheTokensAccountBeforeItRotates(t *testing.T) 
 	c.requireCellOf(t, signIn.accountID, thisCell)
 	if after := len(logs.mentioning("this cell recorded it at sign-in")); after != before+1 {
 		t.Fatalf("the repair logged %d warning(s), want 1:\n%s", after-before, logs.text())
+	}
+}
+
+// A renewal that is refused never chooses an account's cell: the account a
+// refresh token names is recorded on this cell only once the renewal has
+// validated. An expired refresh token for an account with no record is
+// refused, and the account is left with no record and no warning.
+func TestCell_ARefusedRenewalLeavesAnUnrecordedAccountUnrecorded(t *testing.T) {
+	door := newBootDoor(t)
+	logs := &bootLogCapture{}
+	c, _ := bootCell(t, connectorConfig(door), fx.Decorate(func(entities.Logger) entities.Logger { return logs }))
+	signIn := signInNativelyThroughTheDoor(t, c.srv, door, bootOwnerEmail, bootOwnerSubject, bootOwnerName)
+
+	c.unrecord(t, signIn.accountID)
+	if err := c.db.Exec("UPDATE oauth_refresh_tokens SET expires_at = ? WHERE token_hash = ?",
+		time.Now().Add(-time.Minute), weosoauth.HashToken(signIn.refreshToken)).Error; err != nil {
+		t.Fatalf("expire the refresh token: %v", err)
+	}
+	before := len(logs.mentioning("this cell recorded it at sign-in"))
+	got := renewNativeSession(t, c.srv, signIn.refreshToken)
+	if got.status != http.StatusUnauthorized {
+		// The body is not printed: a renewal that was not refused holds tokens.
+		t.Fatalf("POST /api/auth/refresh with an expired token answered %d code %q, want 401",
+			got.status, refusalCode(got.body))
+	}
+	if cell, found, err := c.cells.CellOf(context.Background(), signIn.accountID); err != nil || found {
+		t.Fatalf("a refused renewal recorded the account on %q (found %v, err %v), want no record", cell, found, err)
+	}
+	if after := len(logs.mentioning("this cell recorded it at sign-in")); after != before {
+		t.Fatalf("a refused renewal logged the repair %d time(s), want none:\n%s", after-before, logs.text())
 	}
 }

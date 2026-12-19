@@ -127,6 +127,40 @@ func RefuseMisdirected(c echo.Context, cell CellHolds, account string, logger en
 	return refuseForeignAccount(c, cell, account, logger)
 }
 
+// RefuseRecordedElsewhere is RefuseMisdirected for a handler that has not yet
+// validated the credential that named the account: it refuses only an account
+// another cell holds, and it never records an account. When cell can answer
+// without recording (application.SignInCell.HoldsWithoutRecording), an
+// account with no record passes, so the handler can record it once the
+// credential is valid, with RefuseMisdirected. Any other cell is asked as it
+// is; a partition never records. A nil cell, or an empty account, never
+// refuses.
+func RefuseRecordedElsewhere(c echo.Context, cell CellHolds, account string, logger entities.Logger) (bool, error) {
+	if cell == nil {
+		return false, nil
+	}
+	if p, ok := cell.(holdsWithoutRecording); ok {
+		cell = withoutRecording{CellHolds: cell, p: p}
+	}
+	return refuseForeignAccount(c, cell, account, logger)
+}
+
+// holdsWithoutRecording is a cell check that can answer without recording an
+// account that has no cell.
+type holdsWithoutRecording interface {
+	HoldsWithoutRecording(ctx context.Context, accountID string) (bool, error)
+}
+
+// withoutRecording asks a cell's HoldsWithoutRecording in place of its Holds.
+type withoutRecording struct {
+	CellHolds
+	p holdsWithoutRecording
+}
+
+func (w withoutRecording) Holds(ctx context.Context, accountID string) (bool, error) {
+	return w.p.HoldsWithoutRecording(ctx, accountID)
+}
+
 // refuseForeignAccount writes the cell's refusal when account is not on this
 // cell, and reports whether it refused. The refusal names the account
 // (MisdirectedAccountHeader) and is logged at error level, so an account no

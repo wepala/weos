@@ -88,3 +88,27 @@ func (s *SignInCell) Holds(ctx context.Context, accountID string) (bool, error) 
 	}
 	return true, nil
 }
+
+// HoldsWithoutRecording is Holds without the repair: it never writes. An
+// account another cell holds is not on this cell; an account this cell holds
+// is, and so is an account with no record at all, which a sign-in that
+// succeeds may still record here. A handler asks it before it has validated
+// the credential, so a refusal can come before anything is spent, and asks
+// Holds once the credential is valid: a credential that is refused (expired,
+// revoked, or for a person no longer in the account) never chooses an
+// account's cell.
+func (s *SignInCell) HoldsWithoutRecording(ctx context.Context, accountID string) (bool, error) {
+	cell := s.Cell()
+	if cell == "" {
+		return true, nil
+	}
+	held, err := s.partition.Holds(ctx, accountID)
+	if err != nil || held {
+		return held, err
+	}
+	recordedOn, found, err := s.cells.CellOf(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return !found || recordedOn == cell, nil
+}

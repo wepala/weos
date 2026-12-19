@@ -73,3 +73,33 @@ func TestASignInWithNoCellRecordsNothing(t *testing.T) {
 		t.Fatal("an instance with no cell recorded an account")
 	}
 }
+
+// The check a handler asks before it has validated a credential writes
+// nothing: it refuses only an account another cell holds, lets an account
+// with no record pass, and leaves that account unrecorded.
+func TestTheSignInCheckBeforeValidationRecordsNothing(t *testing.T) {
+	ctx := context.Background()
+	cells := newMemCells(map[string]string{"acct-maya": "n4h7k2qd", "acct-tomas": "q8z3m5vw"})
+	logs := &signInLogs{}
+	check := ProvideSignInCell(NewRecordedCellPartition("n4h7k2qd", cells, time.Minute), cells, logs)
+
+	for account, want := range map[string]bool{"acct-maya": true, "acct-tomas": false, "acct-leila": true} {
+		if got, err := check.HoldsWithoutRecording(ctx, account); err != nil || got != want {
+			t.Errorf("HoldsWithoutRecording(%s) = %v, %v; want %v", account, got, err, want)
+		}
+	}
+	if _, found, _ := cells.CellOf(ctx, "acct-leila"); found {
+		t.Fatal("the check before validation recorded an account with no cell")
+	}
+	if cell, _, _ := cells.CellOf(ctx, "acct-tomas"); cell != "q8z3m5vw" {
+		t.Fatalf("the check before validation moved acct-tomas to %q", cell)
+	}
+	if w := linesAt(logs, "warn"); len(w) != 0 {
+		t.Fatalf("the check before validation warned: %v", logs.all())
+	}
+
+	noCell := ProvideSignInCell(allAccounts{}, cells, logs)
+	if got, err := noCell.HoldsWithoutRecording(ctx, "acct-tomas"); err != nil || !got {
+		t.Fatalf("with no cell HoldsWithoutRecording = %v, %v; want true", got, err)
+	}
+}
