@@ -42,6 +42,22 @@ var (
 		"set OXIGRAPH_ACCOUNT_STORE_PATH, or unset OXIGRAPH_STORE_PATH and OXIGRAPH_URL " +
 		"(a single-store graph cannot be partitioned between cells)")
 
+	// ErrCellNeedsAccountFence is returned when CELL_ID is set with
+	// ACCOUNT_MODE off (or unset). A cell serves only its own accounts, but
+	// with the account fence off a read is filtered by creator and grants,
+	// not by account, so a person who belongs to accounts on two cells
+	// could read the other cell's records here.
+	ErrCellNeedsAccountFence = errors.New("CELL_ID needs the account fence: set ACCOUNT_MODE=shared " +
+		"(with ACCOUNT_MODE off, reads are not fenced by account, so a cell could answer another cell's records)")
+
+	// ErrCellFenceNotArmed is returned when a cell (CELL_ID) starts with an
+	// account fence (ACCOUNT_MODE) that is not armed: records that name no
+	// account remain, or they could not be counted, so reads are not fenced
+	// by account yet.
+	ErrCellFenceNotArmed = errors.New("CELL_ID needs an armed account fence: ACCOUNT_MODE is on, but records " +
+		"with no account remain (or could not be counted), so reads are not fenced by account; give them an owner " +
+		"with `weos maintenance assign-owner` (run it without CELL_ID), then start the cell again")
+
 	// ErrInvalidLogLevel is returned when LogLevel has an invalid value.
 	ErrInvalidLogLevel = errors.New("invalid log level, must be one of: debug, info, warn, error")
 )

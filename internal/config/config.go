@@ -819,13 +819,25 @@ func (c Config) ValidateSharedInstanceAdmin() error {
 // it, and the projector can tell an event's account apart only when each
 // account has its own store; a single store drops the account, so every cell
 // would write every account into it. Per-account stores, or no graph at all,
-// pass. With CELL_ID unset nothing is checked.
+// pass.
+//
+// It also refuses a cell with the account fence off (ACCOUNT_MODE off or
+// unset): a cell's request check admits only its own accounts, but a read
+// inside an unfenced repository is filtered by creator and grants, not by
+// account, so a person who belongs to accounts on two cells could read the
+// other cell's records. Whether the fence is armed is known only once the
+// store is open; the account partition checks that when the cell starts.
+//
+// With CELL_ID unset nothing is checked.
 func (c Config) ValidateCell() error {
 	if c.CellID == "" {
 		return nil
 	}
 	if c.Oxigraph.Active() && !c.Oxigraph.PerAccount() {
 		return ErrCellNeedsPerAccountGraph
+	}
+	if c.EffectiveAccountMode() == AccountModeOff {
+		return ErrCellNeedsAccountFence
 	}
 	return nil
 }

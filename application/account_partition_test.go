@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/wepala/weos/v3/internal/config"
 
 	"github.com/akeemphilbert/pericarp/pkg/eventsourcing/domain"
+	"go.uber.org/fx/fxtest"
 )
 
 // memCells is an in-memory account -> cell record.
@@ -124,20 +126,93 @@ func TestACellWithASingleStoreGraphIsRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.CellID = "n4h7k2qd"
+			cfg.AccountMode = config.AccountModeShared
+			fence := cellFence(t, config.AccountModeShared, 0)
 			configure(&cfg)
-			if p, err := ProvideAccountPartition(cfg, cells); !errors.Is(err, config.ErrCellNeedsPerAccountGraph) || p != nil {
+			if p, err := ProvideAccountPartition(cfg, cells, fence, nil); !errors.Is(err, config.ErrCellNeedsPerAccountGraph) || p != nil {
 				t.Fatalf("partition = %v, err = %v; want the cell refused with ErrCellNeedsPerAccountGraph", p, err)
 			}
 			cfg.Oxigraph.AccountStorePath = "/var/lib/weos/accounts"
-			if p, err := ProvideAccountPartition(cfg, cells); err != nil || p.Cell() != "n4h7k2qd" {
+			if p, err := ProvideAccountPartition(cfg, cells, fence, nil); err != nil || p.Cell() != "n4h7k2qd" {
 				t.Fatalf("per-account stores: partition = %v, err = %v; want the cell", p, err)
 			}
 			cfg.CellID, cfg.Oxigraph.AccountStorePath = "", ""
-			if p, err := ProvideAccountPartition(cfg, cells); err != nil || p.Cell() != "" {
+			if p, err := ProvideAccountPartition(cfg, cells, fence, nil); err != nil || p.Cell() != "" {
 				t.Fatalf("no cell: partition = %v, err = %v; want every account", p, err)
 			}
 		})
 	}
+}
+
+// cellFence is a fence in mode that has counted ownerless records with no
+// account: armed when there are none and the mode is not off.
+func cellFence(t *testing.T, mode string, ownerless int) *AccountFence {
+	t.Helper()
+	fence := NewAccountFence(mode, &fenceReader{ownerless: ownerless}, &errorLog{}, nil)
+	if _, err := fence.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return fence
+}
+
+// A cell needs the account fence on and armed, or a read inside it is not
+// fenced by account. The partition provider refuses a cell whose fence is
+// off, and one whose fence is not armed when the application starts. With no
+// CELL_ID the fence is not asked about.
+func TestACellNeedsAnArmedAccountFence(t *testing.T) {
+	cells := newMemCells(nil)
+	cell := config.Default()
+	cell.CellID = "n4h7k2qd"
+	cell.Oxigraph.AccountStorePath = "/var/lib/weos/accounts"
+
+	t.Run("fence off", func(t *testing.T) {
+		cfg := cell
+		if p, err := ProvideAccountPartition(cfg, cells, cellFence(t, config.AccountModeOff, 0), nil); !errors.Is(err, config.ErrCellNeedsAccountFence) || p != nil {
+			t.Fatalf("partition = %v, err = %v; want ErrCellNeedsAccountFence", p, err)
+		}
+	})
+	t.Run("fence on but not armed, at start", func(t *testing.T) {
+		cfg := cell
+		cfg.AccountMode = config.AccountModeShared
+		lc := fxtest.NewLifecycle(t)
+		p, err := ProvideAccountPartition(cfg, cells, cellFence(t, config.AccountModeShared, 3), lc)
+		if err != nil || p == nil {
+			t.Fatalf("partition = %v, err = %v; want it built, refused at start", p, err)
+		}
+		err = lc.Start(context.Background())
+		if !errors.Is(err, config.ErrCellFenceNotArmed) {
+			t.Fatalf("start err = %v, want ErrCellFenceNotArmed", err)
+		}
+		for _, name := range []string{"CELL_ID", "ACCOUNT_MODE", "n4h7k2qd"} {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("the refusal %q does not name %s", err, name)
+			}
+		}
+	})
+	t.Run("fence on and armed", func(t *testing.T) {
+		cfg := cell
+		cfg.AccountMode = config.AccountModeShared
+		lc := fxtest.NewLifecycle(t)
+		p, err := ProvideAccountPartition(cfg, cells, cellFence(t, config.AccountModeShared, 0), lc)
+		if err != nil || p.Cell() != "n4h7k2qd" {
+			t.Fatalf("partition = %v, err = %v; want the cell", p, err)
+		}
+		if err := lc.Start(context.Background()); err != nil {
+			t.Fatalf("start err = %v, want nil", err)
+		}
+		_ = lc.Stop(context.Background())
+	})
+	t.Run("no cell, fence off and unarmed", func(t *testing.T) {
+		lc := fxtest.NewLifecycle(t)
+		p, err := ProvideAccountPartition(config.Default(), cells, cellFence(t, config.AccountModeOff, 3), lc)
+		if err != nil || p.Cell() != "" {
+			t.Fatalf("partition = %v, err = %v; want every account", p, err)
+		}
+		if err := lc.Start(context.Background()); err != nil {
+			t.Fatalf("start err = %v, want nil", err)
+		}
+		_ = lc.Stop(context.Background())
+	})
 }
 
 func TestACellHoldsOnlyTheAccountsTheRecordNamesOnIt(t *testing.T) {

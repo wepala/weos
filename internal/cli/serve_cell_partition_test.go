@@ -28,10 +28,13 @@ import (
 
 	"github.com/wepala/weos/v3/application"
 	"github.com/wepala/weos/v3/domain/repositories"
+	"github.com/wepala/weos/v3/infrastructure/models"
 	"github.com/wepala/weos/v3/internal/config"
 
 	authapp "github.com/akeemphilbert/pericarp/pkg/auth/application"
+	"github.com/glebarez/sqlite"
 	"go.uber.org/fx"
+	gormlib "gorm.io/gorm"
 )
 
 // These tests boot serve as a cell (CELL_ID) and check that every route
@@ -56,10 +59,19 @@ type cellServe struct {
 	auth      authapp.AuthenticationService
 }
 
-// bootCell boots serve for cfg as the cell thisCell.
+// cellInstanceAdmin is the account that runs a test cell's instance: a cell
+// runs ACCOUNT_MODE=shared, which with a sign-in names one.
+const cellInstanceAdmin = "acct-instance-admin"
+
+// bootCell boots serve for cfg as the cell thisCell, with the account fence
+// on (ACCOUNT_MODE=shared), as a cell needs.
 func bootCell(t *testing.T, cfg config.Config) (*cellServe, func(method, path, body string, cookies []*http.Cookie) serveAnswer) {
 	t.Helper()
 	cfg.CellID = thisCell
+	cfg.AccountMode = config.AccountModeShared
+	if cfg.InstanceAdminAccountID == "" {
+		cfg.InstanceAdminAccountID = cellInstanceAdmin
+	}
 	c := &cellServe{}
 	c.srv = bootServe(t, cfg, fx.Populate(&c.cells, &c.partition, &c.auth))
 	call := func(method, path, body string, cookies []*http.Cookie) serveAnswer {
@@ -256,4 +268,68 @@ func TestCell_ServeRefusesASingleStoreGraph(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A cell needs the account fence on and armed. Serve refuses a cell with
+// ACCOUNT_MODE off before anything starts, and refuses to start one whose
+// store holds a record with no account, so its reads would not be fenced by
+// account. Both refusals name the settings.
+func TestCell_ServeRefusesACellWithoutAnArmedAccountFence(t *testing.T) {
+	t.Run("ACCOUNT_MODE off", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.CellID = thisCell
+		dir := t.TempDir()
+		cfg.DatabaseDSN = filepath.Join(dir, "weos.db")
+		cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
+		cfg.LogLevel = "error"
+		_, app, err := buildServer(cfg)
+		if err == nil {
+			if app != nil {
+				_ = app.Stop(t.Context())
+			}
+			t.Fatal("a cell with ACCOUNT_MODE off started; want serve to refuse")
+		}
+		if !errors.Is(err, config.ErrCellNeedsAccountFence) {
+			t.Fatalf("the refusal %v is not config.ErrCellNeedsAccountFence", err)
+		}
+	})
+	t.Run("fence not armed", func(t *testing.T) {
+		dir := t.TempDir()
+		dsn := filepath.Join(dir, "weos.db")
+		db, err := gormlib.Open(sqlite.Open(dsn), &gormlib.Config{})
+		if err != nil {
+			t.Fatalf("open the store: %v", err)
+		}
+		if err := db.AutoMigrate(&models.Resource{}); err != nil {
+			t.Fatalf("migrate the store: %v", err)
+		}
+		if err := db.Create(&models.Resource{ID: "urn:note:left-over", TypeSlug: "note", Data: `{}`,
+			Status: "active"}).Error; err != nil {
+			t.Fatalf("seed a record with no account: %v", err)
+		}
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		cfg := config.Default()
+		cfg.CellID = thisCell
+		cfg.AccountMode = config.AccountModeShared
+		cfg.DatabaseDSN = dsn
+		cfg.Storage.LocalPath = filepath.Join(dir, "uploads")
+		cfg.LogLevel = "error"
+		_, app, err := buildServer(cfg)
+		if err == nil {
+			if app != nil {
+				_ = app.Stop(t.Context())
+			}
+			t.Fatal("a cell whose account fence is not armed started; want serve to refuse")
+		}
+		if !errors.Is(err, config.ErrCellFenceNotArmed) {
+			t.Fatalf("the refusal %v is not config.ErrCellFenceNotArmed", err)
+		}
+		for _, name := range []string{"CELL_ID", "ACCOUNT_MODE"} {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("the refusal %q does not name %s", err, name)
+			}
+		}
+	})
 }

@@ -16,8 +16,11 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
+
+	"go.uber.org/fx"
 
 	"github.com/wepala/weos/v3/domain/repositories"
 	"github.com/wepala/weos/v3/infrastructure/graph"
@@ -40,15 +43,41 @@ type AccountPartition interface {
 }
 
 // ProvideAccountPartition picks the strategy from CELL_ID. A cell whose
-// knowledge graph is a single store is refused (config.ValidateCell), so every
-// process that would run as a cell, a server or a worker, fails to start
-// rather than project every account.
-func ProvideAccountPartition(cfg config.Config, cells repositories.AccountCells) (AccountPartition, error) {
+// knowledge graph is a single store, or whose account fence is off, is
+// refused (config.ValidateCell), so every process that would run as a cell, a
+// server or a worker, fails to start rather than project, or read, every
+// account.
+//
+// A cell also refuses to start while its account fence is not armed
+// (config.ErrCellFenceNotArmed): records with no account remain, so a read is
+// not fenced by account. The fence counts them when the application starts,
+// so the check is a start hook, appended after the fence's own (the fence is
+// built first, as this provider's dependency). With no lifecycle (a caller
+// that builds the partition by hand) it is checked here and now.
+func ProvideAccountPartition(
+	cfg config.Config, cells repositories.AccountCells, fence *AccountFence, lc fx.Lifecycle,
+) (AccountPartition, error) {
 	if cfg.CellID == "" {
 		return allAccounts{}, nil
 	}
 	if err := cfg.ValidateCell(); err != nil {
 		return nil, err
+	}
+	if fence == nil || fence.Mode() == config.AccountModeOff {
+		return nil, config.ErrCellNeedsAccountFence
+	}
+	refuseUnarmed := func() error {
+		if !fence.Armed() {
+			return fmt.Errorf("%w (cell %s, ACCOUNT_MODE=%s)", config.ErrCellFenceNotArmed, cfg.CellID, fence.Mode())
+		}
+		return nil
+	}
+	if lc == nil {
+		if err := refuseUnarmed(); err != nil {
+			return nil, err
+		}
+	} else {
+		lc.Append(fx.Hook{OnStart: func(context.Context) error { return refuseUnarmed() }})
 	}
 	return NewRecordedCellPartition(cfg.CellID, cells, partitionCacheTTL), nil
 }

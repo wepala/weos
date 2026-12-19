@@ -646,6 +646,7 @@ func TestValidateCell(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Default()
 			cfg.CellID = tc.cell
+			cfg.AccountMode = AccountModeShared
 			tc.graph(&cfg.Oxigraph)
 			err := cfg.ValidateCell()
 			if tc.refused {
@@ -663,6 +664,43 @@ func TestValidateCell(t *testing.T) {
 				t.Fatalf("err = %v, want nil", err)
 			}
 		})
+	}
+}
+
+// A cell needs the account fence on: with ACCOUNT_MODE off (or unset) a read
+// is not fenced by account, so the cell is refused, and the refusal names
+// CELL_ID and ACCOUNT_MODE. single and shared pass, and with no CELL_ID the
+// mode is not checked.
+func TestValidateCellNeedsTheAccountFence(t *testing.T) {
+	for _, tc := range []struct {
+		cell, mode string
+		refused    bool
+	}{
+		{"cell-a", "", true},
+		{"cell-a", AccountModeOff, true},
+		{"cell-a", AccountModeSingle, false},
+		{"cell-a", AccountModeShared, false},
+		{"", "", false},
+		{"", AccountModeOff, false},
+	} {
+		cfg := Default()
+		cfg.CellID, cfg.AccountMode = tc.cell, tc.mode
+		err := cfg.ValidateCell()
+		if !tc.refused {
+			if err != nil {
+				t.Errorf("cell %q mode %q: err = %v, want nil", tc.cell, tc.mode, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrCellNeedsAccountFence) {
+			t.Errorf("cell %q mode %q: err = %v, want ErrCellNeedsAccountFence", tc.cell, tc.mode, err)
+			continue
+		}
+		for _, name := range []string{"CELL_ID", "ACCOUNT_MODE"} {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("the refusal %q does not name %s", err, name)
+			}
+		}
 	}
 }
 
