@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/wepala/weos/v3/application"
@@ -35,7 +37,8 @@ import (
 // route's own authentication resolved — is on another cell, and serves the
 // cell's own account. The routes are the ones a pre-routing guess missed: a
 // group whose session is read by OptionalAuth (/api/features, invite accept),
-// and a SoftAuth group in dev mode.
+// a SoftAuth group in dev mode, and /oauth/authorize, which the OAuth
+// dispatcher runs before routing.
 
 const (
 	thisCell  = "cell-a"
@@ -122,6 +125,7 @@ func doorCell(t *testing.T) (*bootDoor, config.Config) {
 	cfg := config.Default()
 	cfg.SessionSecret = bootOwnSecret
 	cfg.TrustedIssuer = door.settings()
+	cfg.OAuth.DynamicRegistration = true
 	return door, cfg
 }
 
@@ -182,5 +186,42 @@ func TestCell_SoftAuthRoutesCheckTheDevAccount(t *testing.T) {
 	c.moveAway(t, account.GetID())
 	for _, path := range []string{"/api/resource-types", "/api/features", "/api/auth/me"} {
 		requireMisdirected(t, "GET "+path, call(http.MethodGet, path, "", nil), account.GetID())
+	}
+}
+
+func TestCell_OAuthAuthorizeIssuesNoCodeForAForeignSession(t *testing.T) {
+	door, cfg := doorCell(t)
+	c, call := bootCell(t, cfg)
+
+	const redirect = "http://127.0.0.1:9/callback"
+	reg := call(http.MethodPost, "/oauth/register",
+		`{"client_name":"Cell probe","redirect_uris":["`+redirect+`"],"token_endpoint_auth_method":"none"}`, nil)
+	var client struct {
+		ClientID string `json:"client_id"`
+	}
+	if reg.status != http.StatusCreated || json.Unmarshal([]byte(reg.body), &client) != nil || client.ClientID == "" {
+		t.Fatalf("POST /oauth/register answered %d %s, want 201 with a client id", reg.status, reg.body)
+	}
+	q := url.Values{
+		"client_id": {client.ClientID}, "redirect_uri": {redirect}, "response_type": {"code"},
+		"code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"},
+		"state": {"s1"},
+	}
+	authorize := "/oauth/authorize?" + q.Encode()
+
+	own, _ := signInAtTheDoor(t, call, door, bootOwnerEmail, "108234567890", "Dana Whitfield")
+	foreign, foreignAccount := signInAtTheDoor(t, call, door, "tomas.reyes@harborlegal.example", "108234567891", "Tomas Reyes")
+	c.moveAway(t, foreignAccount)
+
+	got := call(http.MethodGet, authorize, "", foreign)
+	requireMisdirected(t, "GET /oauth/authorize", got, foreignAccount)
+	if loc := got.header.Get("Location"); strings.Contains(loc, "code=") {
+		t.Fatalf("GET /oauth/authorize for a foreign session redirected to %s, want no code", loc)
+	}
+
+	ownGot := call(http.MethodGet, authorize, "", own)
+	if ownGot.status != http.StatusFound || !strings.Contains(ownGot.header.Get("Location"), "code=") {
+		t.Fatalf("GET /oauth/authorize for the cell's own account answered %d (Location %q), want a code",
+			ownGot.status, ownGot.header.Get("Location"))
 	}
 }

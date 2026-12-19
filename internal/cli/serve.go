@@ -542,6 +542,12 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			appCfg.OAuthEnabled(), appCfg.OAuth.AllowedEmails)
 		cbHandler := weosoauth.Callback(authService, sessionStore, codeRepo, accountRepo, logger, baseURL, appCfg.OAuth.AllowedEmails)
 		tokHandler := weosoauth.Token(jwtService, codeRepo, refreshRepo, agentRepo, accountRepo, logger)
+		// On a cell, authorize issues a code only for a session whose account
+		// the cell holds. It is dispatched here, before routing, so the
+		// group checks below never see it.
+		if cellSessionCheck != nil {
+			authzHandler = cellSessionCheck(authzHandler)
+		}
 
 		e.Pre(func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c echo.Context) error {
