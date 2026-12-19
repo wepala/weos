@@ -200,6 +200,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	var accountFence *application.AccountFence
 	var partition application.AccountPartition
 	var signInCell *application.SignInCell
+	var inviteTokens authapp.InviteTokenService
 
 	registry := presets.NewDefaultRegistry()
 
@@ -242,7 +243,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		fx.Populate(&notificationService),
 		fx.Populate(&erasureService, &erasureLocks, &memberQuery, &memberDirectory, &resourceRepo),
 		fx.Populate(&accountFence),
-		fx.Populate(&partition, &signInCell),
+		fx.Populate(&partition, &signInCell, &inviteTokens),
 	}
 	fxOpts = append(fxOpts, extra...)
 	app := fx.New(fxOpts...)
@@ -293,8 +294,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// validates, asks the same question after it has resolved the account and
 	// before it writes anything: a sign-in (password, assertion, the OAuth
 	// callback) asks signInCellCheck, which records an account with no cell
-	// on this one first; a token exchange asks accountCellCheck. Both are nil
-	// with no partition.
+	// on this one first; a token exchange and an invite accept ask
+	// accountCellCheck. All three are nil with no partition.
 	var cellCheck, cellSessionCheck echo.MiddlewareFunc
 	var signInCellCheck, accountCellCheck apimw.CellHolds
 	if partition != nil && partition.Cell() != "" {
@@ -774,6 +775,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		AccountRepo:    accountRepo,
 		CredentialRepo: credentialRepo,
 		Logger:         logger,
+		Cell:           accountCellCheck,
+		InviteTokens:   inviteTokens,
 	})
 	protected.POST("/invites", inviteHandler.Create)
 	protected.GET("/invites", inviteHandler.List)
@@ -796,10 +799,14 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// runs anonymously and uses the request-body email. SoftAuth is NOT used
 	// here because it defaults to admin@weos.dev, which would force the
 	// fail-closed session-email path for every accept request.
+	//
+	// On a cell the handler checks the account the invite joins, not the
+	// caller's session account (InviteHandlerConfig.Cell): the session only
+	// supplies the email, and the membership the accept writes is the
+	// invite's account's.
 	acceptGroup := api.Group("")
 	if sessionStack {
 		acceptGroup.Use(echo.WrapMiddleware(apimw.OptionalAuth(sessionManager, authService)))
-		useOnCell(acceptGroup, cellCheck)
 	}
 	acceptGroup.POST("/invites/accept", inviteHandler.Accept)
 

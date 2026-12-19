@@ -187,13 +187,10 @@ func TestCell_OptionalAuthRoutesCheckTheSessionsAccount(t *testing.T) {
 	c.moveAway(t, foreignAccount)
 
 	requireMisdirected(t, "GET /api/features", call(http.MethodGet, "/api/features", "", foreign), foreignAccount)
-	requireMisdirected(t, "POST /api/invites/accept",
-		call(http.MethodPost, "/api/invites/accept", `{"token":"inv-unknown"}`, foreign), foreignAccount)
 
 	if got := call(http.MethodGet, "/api/features", "", own); got.status != http.StatusOK {
 		t.Fatalf("GET /api/features for the cell's own account answered %d %s, want 200", got.status, got.body)
 	}
-	requireServed(t, "POST /api/invites/accept", call(http.MethodPost, "/api/invites/accept", `{"token":"inv-unknown"}`, own))
 	if got := call(http.MethodGet, "/api/features", "", nil); got.status != http.StatusOK {
 		t.Fatalf("GET /api/features with no session answered %d %s, want 200", got.status, got.body)
 	}
@@ -443,4 +440,48 @@ func TestCell_TheTokenEndpointRefusesAnotherCellsAccountBeforeItWrites(t *testin
 	requireMisdirected(t, "POST /oauth/token (refresh)", refreshConnector(t, c.srv, grant), rosa.accountID)
 	c.moveHere(t, rosa.accountID)
 	decodeTokenAnswer(t, refreshConnector(t, c.srv, grant), "the refresh after the refusal")
+}
+
+// Invite accept checks the account the invite joins, not the caller's session
+// account. An invite into an account another cell holds gets 421 naming that
+// account and joins nobody; a person signed in to an account on another cell
+// may accept an invite into an account this cell holds.
+func TestCell_InviteAcceptChecksTheInvitesAccount(t *testing.T) {
+	door, cfg := doorCell(t)
+	c, call := bootCell(t, cfg)
+	owner, dana := signInAtTheDoor(t, call, door, bootOwnerEmail, "108234567890", "Dana Whitfield")
+	tomasCookies, tomas := signInAtTheDoor(t, call, door, "tomas.reyes@harborlegal.example", "108234567891", "Tomas Reyes")
+
+	invite := func(email string) string {
+		t.Helper()
+		got := call(http.MethodPost, "/api/invites", `{"email":"`+email+`","role":"member"}`, owner)
+		var body struct {
+			Data struct {
+				Token string `json:"token"`
+			} `json:"data"`
+		}
+		if got.status != http.StatusCreated && got.status != http.StatusOK || json.Unmarshal([]byte(got.body), &body) != nil || body.Data.Token == "" {
+			t.Fatalf("POST /api/invites for %s answered %d %s, want an invite with a token", email, got.status, got.body)
+		}
+		return body.Data.Token
+	}
+	forTomas := invite("tomas.reyes@harborlegal.example")
+	forLeila := invite("leila.haddad@harborlegal.example")
+
+	c.moveAway(t, tomas)
+	accepted := call(http.MethodPost, "/api/invites/accept", `{"token":"`+forTomas+`"}`, tomasCookies)
+	requireServed(t, "POST /api/invites/accept into this cell's account", accepted)
+	if accepted.status != http.StatusOK {
+		t.Fatalf("POST /api/invites/accept into this cell's account answered %d %s, want 200", accepted.status, accepted.body)
+	}
+
+	c.moveAway(t, dana)
+	refused := call(http.MethodPost, "/api/invites/accept",
+		`{"token":"`+forLeila+`","email":"leila.haddad@harborlegal.example"}`, nil)
+	requireMisdirected(t, "POST /api/invites/accept into another cell's account", refused, dana)
+	var pending int64
+	if err := c.db.Table("invites").Where("email = ? AND status = ?", "leila.haddad@harborlegal.example", "pending").
+		Count(&pending).Error; err != nil || pending != 1 {
+		t.Fatalf("the refused accept changed the invite: %d pending (%v), want 1", pending, err)
+	}
 }
