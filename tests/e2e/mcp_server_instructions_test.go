@@ -305,7 +305,7 @@ func (w *instructionsWorld) givenNone() error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = res.Body.Close() }()
+	defer func() { _ = res.Body.Close() }() // the body is read in full below; closing only frees the connection
 	raw, err := io.ReadAll(res.Body)
 	if err != nil {
 		return err

@@ -145,6 +145,6 @@ func (w *mcpOverHTTPWorld) close() {
 	}
 	w.teardown()
 	if w.tmpDir != "" {
-		_ = os.RemoveAll(w.tmpDir)
+		_ = os.RemoveAll(w.tmpDir) // a leftover temp directory changes no result
 	}
 }
