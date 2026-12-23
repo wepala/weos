@@ -74,7 +74,13 @@ var (
 // TestMain removes the directory the binary was built into. Without it every
 // run leaves an ~85 MB copy behind, which is invisible on an ephemeral CI
 // runner and accumulates on a developer's machine.
+//
+// It also lets this binary stand in for a downstream one: see
+// runAsDownstreamMCPServer.
 func TestMain(m *testing.M) {
+	if handled, code := runAsDownstreamMCPServer(); handled {
+		os.Exit(code)
+	}
 	code := m.Run()
 	if buildDir != "" {
 		_ = os.RemoveAll(buildDir)

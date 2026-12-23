@@ -177,7 +177,7 @@ func newServerWithGates(
 		Name:    "weos",
 		Title:   "WeOS MCP Server",
 		Version: version.Version(),
-	}, nil)
+	}, serverOptions())
 
 	// The gate index is built here and shared with every registrar and with
 	// the downstream configurers, so a tool added anywhere can declare its

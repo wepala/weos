@@ -22,6 +22,31 @@ release. Inside a binary that embeds WeOS, such as mini-me-weos or finexity, the
 version reported is the WeOS dependency that binary was built against, not the
 wrapper's own tag.
 
+## Server Instructions
+
+MCP lets a server hand a connecting client standing instructions in its answer to
+`initialize`. WeOS itself sends none. A binary that embeds WeOS adds its own from an
+`init()`:
+
+```go
+func init() {
+    cli.RegisterMCPInstructions(`Call "orders_due" at the start of a conversation.`)
+}
+```
+
+- The text is sent over stdio and over HTTP. It is one text per process, the same for
+  every caller.
+- Several blocks are joined in the order they were registered, one blank line apart.
+  Blank text is ignored, and white space around a block is removed.
+- With nothing registered, the answer carries no `instructions` field.
+- Register before `cli.Execute()`. A block registered after the server is built does
+  not reach that server.
+- There is no length limit and no check for duplicates. Keep the text short: a
+  connected model may carry it through a whole conversation.
+
+Whether a client shows the text to its model is the client's choice. The built-in
+assistant does not.
+
 ## Person Tools
 
 Service name: `person`

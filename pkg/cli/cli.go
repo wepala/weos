@@ -84,6 +84,26 @@ func RegisterMCPConfigurer(c func(server *mcp.Server, deps MCPConfigurerDeps)) {
 	mcpserver.RegisterMCPConfigurer(c)
 }
 
+// RegisterMCPInstructions adds a block of standing instructions that the MCP
+// server gives to every AI that connects, on every transport (stdio and
+// Streamable HTTP), in its answer to initialize. Blocks are joined in the
+// order they were registered, with a blank line between them; blank text is
+// ignored, and a binary that registers none sends none.
+//
+// Call it from a downstream binary's init(), before Execute(): the text is
+// read when the server is built. It is one text per process, so it cannot
+// depend on who is connecting. Keep it short, because a connected model may
+// carry it through a whole conversation.
+//
+//	func init() {
+//	    cli.RegisterMCPInstructions(`Call "orders_due" at the start of a conversation.`)
+//	}
+//
+// Whether a client shows the text to its model is the client's choice.
+func RegisterMCPInstructions(text string) {
+	mcpserver.RegisterMCPInstructions(text)
+}
+
 // MCPFeatureGates re-exports the server's feature-gate index, which a
 // configurer receives as MCPConfigurerDeps.Gates.
 type MCPFeatureGates = mcpserver.FeatureGates

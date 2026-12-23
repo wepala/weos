@@ -1,4 +1,4 @@
-@wip @story-pv20o7-1
+@story-pv20o7-1
 Feature: An MCP server tells every connecting AI how to use it
   As a service built on WeOS
   I want to hand my MCP server standing instructions
