@@ -157,6 +157,9 @@ type accountScopedWorld struct {
 	// has been read and before the app is built — for what no environment
 	// variable sets, such as running the background workers in-process.
 	configure func(cfg *config.Config)
+	// registry lets another suite boot with presets of its own beside the
+	// default ones. Nil boots with the default registry.
+	registry func() (*application.PresetRegistry, error)
 }
 
 func initAccountScopedSessionScenario(sc *godog.ScenarioContext) {
@@ -297,9 +300,16 @@ func (w *accountScopedWorld) boot(registration bool) error {
 		w.configure(&cfg)
 	}
 
+	registry := presets.NewDefaultRegistry()
+	if w.registry != nil {
+		var err error
+		if registry, err = w.registry(); err != nil {
+			return fmt.Errorf("could not build the preset registry: %w", err)
+		}
+	}
 	options := []fx.Option{
 		fx.NopLogger,
-		application.Module(cfg, presets.NewDefaultRegistry()),
+		application.Module(cfg, registry),
 		fx.Provide(weosoauth.ProvideJWTService),
 		fx.Populate(&w.authService, &w.credRepo, &w.agentRepo, &w.accountRepo),
 		fx.Populate(&w.sessionManager, &w.sessionStore, &w.authzChecker, &w.logger),

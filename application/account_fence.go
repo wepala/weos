@@ -66,6 +66,7 @@ const (
 	AccountScopeInstance = "instance"
 	// AccountScopeMember declares a type member-private: inside the account
 	// fence a record is read by its creator, or a member holding a read grant.
+	// A role in the account does not open it (AccountFence.closedToRoles).
 	AccountScopeMember = "member"
 	// AccountScopeAccount declares a type account-shared: every member and
 	// agent of the account reads its records.
@@ -393,6 +394,20 @@ func (f *AccountFence) SharedInAccount(typeSlug string) bool {
 		return true
 	}
 	return f.visibility == config.AccountVisibilityAccount
+}
+
+// closedToRoles reports whether a role in the account opens nothing of record:
+// the fence is armed, the record's type is declared member-private, and the
+// record names a creator. An owner or admin of the account is then answered as
+// any other member is: they read the record on its creator's grant alone
+// (checkMemberAccess), and do not list, grant or revoke the permissions on it
+// (canManagePermissions). Both ask here, because either one alone leaves a way
+// to the record: a role that may still grant grants itself the read.
+//
+// Who changes or deletes a record by role does not depend on this. A record
+// with no creator is nobody's in particular, so the account's owner keeps it.
+func (f *AccountFence) closedToRoles(record *entities.Resource) bool {
+	return f.Armed() && f.scopes[record.TypeSlug()] == AccountScopeMember && record.CreatedBy() != ""
 }
 
 // AccountSharing states SharedInAccount for every type at once

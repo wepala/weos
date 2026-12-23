@@ -50,7 +50,9 @@ type PresetResourceType struct {
 	// reads them, and only the instance's admin changes them.
 	// AccountScopeMember declares the type member-private: inside the account
 	// fence only the record's creator, or a member holding a read grant, reads
-	// it, whatever ACCOUNT_VISIBILITY says. AccountScopeAccount declares it
+	// it, whatever ACCOUNT_VISIBILITY says. The account's owners and admins are
+	// no exception: they neither read it nor manage the permissions on it,
+	// though they still change and delete it. AccountScopeAccount declares it
 	// account-shared: every member and agent of the account reads it.
 	AccountScope string
 }

@@ -99,7 +99,9 @@ func (s *resourcePermissionService) granteeInAccount(
 // The role is read in the record's account, never in the caller's own: every
 // person owns their personal account, so a role read there let anyone who knew
 // a record's id grant themselves read on it (wm-9hth6j). A notification is its
-// recipient's alone, so an owner or admin of its account does not manage it.
+// recipient's alone, so an owner or admin of its account does not manage it;
+// nor do they manage a member-private record of somebody else's, or they could
+// grant themselves the read the fence refuses them (AccountFence.closedToRoles).
 // The creator is checked before the role, so a membership read that fails
 // refuses only a caller who is not the creator.
 // A record with no account has no account to hold a role in: its creator
@@ -122,6 +124,9 @@ func (s *resourcePermissionService) canManagePermissions(
 	// does not refuse the person who made the record.
 	if resource.CreatedBy() != "" && resource.CreatedBy() == identity.AgentID {
 		return nil
+	}
+	if s.fence.closedToRoles(resource) {
+		return entities.ErrAccessDenied
 	}
 	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
 		role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)

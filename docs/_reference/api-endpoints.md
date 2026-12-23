@@ -229,6 +229,8 @@ page.
 
 Once the account fence is armed (`ACCOUNT_MODE` `single` or `shared`, and no record names no account), a grant never carries a read across accounts. So `POST` refuses a grantee who is not a member of the record's account, and any grant on a record the instance owns, with `422` and the code `grantee_not_in_account`. Off mode, and an instance whose fence is not armed yet, accept the grant as before.
 
+The permissions on a record are managed by its creator and by the owners and admins of its account. Once the fence is armed, a record of a type declared member-private is the exception: only its creator manages them, and an owner or admin of the account gets `403`. A record of such a type that names no creator is still managed by the account's owners and admins.
+
 ## Error Responses
 
 | Status | Meaning |

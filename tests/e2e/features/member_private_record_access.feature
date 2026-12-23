@@ -1,4 +1,4 @@
-@wip @story-pv20o7-1
+@story-pv20o7-1
 Feature: A member-private record stays its creator's, whoever runs the account
   As someone whose records a WeOS service declared member-private
   I want nobody else in my account to read one of them, however senior their role

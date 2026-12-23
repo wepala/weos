@@ -442,7 +442,8 @@ func visibilityScopeFromContext(ctx context.Context) *repositories.VisibilitySco
 // Known divergence from checkInstanceAccess: the account-admin/owner
 // bypass is NOT applied here — an admin querying the knowledge graph
 // won't see colleague resources via the graph that they would see via
-// GetByID. This is the strict-but-safe direction (we never EXPOSE more
+// GetByID (a member-private one is closed to them there too, once the fence
+// is armed). This is the strict-but-safe direction (we never EXPOSE more
 // than we should). Reconciling requires reverse-looking-up admin
 // accounts for the agent, which the current AccountRepository surface
 // doesn't expose; revisit when that becomes available.
@@ -607,7 +608,8 @@ func checkInstanceAdmin(
 
 // checkMemberAccess is the per-member rule: an owner or admin of the record's
 // account, its creator, a holder of a grant, or anyone for a record with no
-// creator.
+// creator. A role does not open a read of a member-private record its fence
+// closes to roles (AccountFence.closedToRoles).
 func (s *resourceService) checkMemberAccess(
 	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
 ) error {
@@ -615,7 +617,11 @@ func (s *resourceService) checkMemberAccess(
 	// A notification is its recipient's alone and is never reached this way:
 	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
 	// of that account must still not read a member's notification.
-	if entity.AccountID() != "" && entity.TypeSlug() != NotificationTypeSlug {
+	// Nor is a read of a member-private record. A change to one still is: who
+	// changes or deletes a record by role is the same for every type.
+	roleOpens := entity.TypeSlug() != NotificationTypeSlug &&
+		(action != "read" || !s.fence.closedToRoles(entity))
+	if entity.AccountID() != "" && roleOpens {
 		role, _ := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
 		if role == "admin" || role == "owner" {
 			return nil
