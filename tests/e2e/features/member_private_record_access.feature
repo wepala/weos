@@ -22,8 +22,9 @@ Feature: A member-private record stays its creator's, whoever runs the account
 
   Four limits are asserted as carefully as the rule, because a change that went further than this
   would take reads away from services that rely on them. The creator still reads their own record.
-  A member the creator granted a read still reads it, the owner included — the creator's grant is
-  the one key that opens it. Who may change or delete a record by role does not move: an owner who
+  A member the creator granted a read still reads it, the owner included — and once impersonation
+  is switched off, which account_impersonation_switch.feature specifies, the creator's grant is the
+  one key that opens it. Who may change or delete a record by role does not move: an owner who
   renames or removes a member's record is answered exactly as before. And a record naming no
   creator, or a type declaring no member privacy, or an instance whose fence is not armed, all keep
   the read they have today.
