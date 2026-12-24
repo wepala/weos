@@ -16,11 +16,13 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"iter"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	appagents "github.com/wepala/weos/v3/application/agents"
@@ -99,6 +101,48 @@ func TestInstructions_ALateBlockReachesOnlyServersBuiltLater(t *testing.T) {
 	}
 	if got := initializeResult(t, later).Instructions; got != "first\n\nlate" {
 		t.Errorf("the server built after it gives %q, want both blocks", got)
+	}
+}
+
+// A late block reaches nobody who connects to the server that is running, so
+// the registration says so. One made in time says nothing.
+func TestInstructions_ALateBlockIsWarnedAbout(t *testing.T) {
+	withCleanInstructions(t)
+	var out bytes.Buffer
+	was := instructionsLog
+	instructionsLog = slog.New(slog.NewTextHandler(&out, nil))
+	t.Cleanup(func() { instructionsLog = was })
+
+	RegisterMCPInstructions("in time")
+	fullServer(t)
+	RegisterMCPInstructions("  ") // registers nothing, so nothing is late
+	if out.Len() != 0 {
+		t.Fatalf("a block registered in time was warned about: %s", out.String())
+	}
+	RegisterMCPInstructions("late")
+	if got := out.String(); strings.Count(got, "level=WARN") != 1 || !strings.Contains(got, "RegisterMCPInstructions") {
+		t.Fatalf("want one warning naming RegisterMCPInstructions, got: %q", got)
+	}
+}
+
+// Run with -race: a registration off the init path may meet a server being
+// built.
+func TestInstructions_RegisteringWhileAServerIsBuiltIsSafe(t *testing.T) {
+	withCleanInstructions(t)
+	was := instructionsLog
+	instructionsLog = slog.New(slog.DiscardHandler)
+	t.Cleanup(func() { instructionsLog = was })
+
+	const blocks = 8
+	var wg sync.WaitGroup
+	for range blocks {
+		wg.Add(2)
+		go func() { defer wg.Done(); RegisterMCPInstructions("x") }()
+		go func() { defer wg.Done(); serverOptions() }()
+	}
+	wg.Wait()
+	if got := strings.Count(serverOptions().Instructions, "x"); got != blocks {
+		t.Fatalf("%d blocks are held, want %d", got, blocks)
 	}
 }
 

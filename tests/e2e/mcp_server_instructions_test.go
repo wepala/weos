@@ -121,7 +121,7 @@ func initMCPInstructionsScenario(sc *godog.ScenarioContext) {
 	})
 	sc.After(func(ctx context.Context, _ *godog.Scenario, _ error) (context.Context, error) {
 		if w.stdio != nil {
-			_ = w.stdio.Close() // ends the child process
+			_ = w.stdio.Close() // ends the child process; the scenario is judged by now, so an error changes no result
 		}
 		w.close()
 		restore()

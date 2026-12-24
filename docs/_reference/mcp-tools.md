@@ -40,7 +40,10 @@ func init() {
   Blank text is ignored, and white space around a block is removed.
 - With nothing registered, the answer carries no `instructions` field.
 - Register before `cli.Execute()`. A block registered after the server is built does
-  not reach that server.
+  not reach that server, and logs one warning.
+- Put nothing sensitive in the text. On an instance with neither OAuth nor a trusted
+  issuer, a password-only one included, `/api/mcp` answers `initialize` before anybody
+  signs in, so any client that can reach it can read the text.
 - There is no length limit and no check for duplicates. Keep the text short: a
   connected model may carry it through a whole conversation.
 

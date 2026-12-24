@@ -16,7 +16,10 @@
 package mcp
 
 import (
+	"log/slog"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -29,24 +32,49 @@ import (
 //
 // The text is one per process. It is settled when a server is built, so it is
 // the same for every caller and never reads the database. A block registered
-// after that reaches only the servers built later, as a configurer does.
+// after that reaches only the servers built later, as a configurer does, and is
+// warned about: a binary builds one server, so in practice it reaches nobody.
+//
+// The text is not a secret. Where /api/mcp runs SoftAuth (no OAuth and no
+// trusted issuer), an anonymous initialize is answered, and carries it.
 //
 // WeOS sets no limit on the text's length and does not look for duplicates: a
 // block registered twice is given twice, as the binary registered it. Every
 // connected model may carry the text through a whole conversation, so a
 // service should keep it short.
 
-// instructionBlocks holds the blocks registered by downstream binaries, in
-// the order they were registered.
-var instructionBlocks []string
+var (
+	// instructionsMu guards the two below. Registration belongs in an init(),
+	// but nothing stops a binary registering while a server is built.
+	instructionsMu sync.Mutex
+	// instructionBlocks holds the blocks registered by downstream binaries, in
+	// the order they were registered.
+	instructionBlocks []string
+	// instructionsRead is set once a server has been built with the blocks.
+	instructionsRead bool
+)
+
+// instructionsLog is an explicit stderr logger, as the stdio server's
+// configurers get: a downstream binary can point slog.Default() at stdout,
+// which carries the stdio protocol stream.
+var instructionsLog = slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 // RegisterMCPInstructions appends a block of standing instructions that every
 // MCP server this process builds gives to a connecting client. Call it from an
 // init() in the downstream binary. White space around the text is removed, so
-// two blocks are always one blank line apart; blank text is ignored.
+// two blocks are always one blank line apart; blank text is ignored. A block
+// that arrives after a server was built logs one warning.
 func RegisterMCPInstructions(text string) {
-	if text = strings.TrimSpace(text); text != "" {
-		instructionBlocks = append(instructionBlocks, text)
+	if text = strings.TrimSpace(text); text == "" {
+		return
+	}
+	instructionsMu.Lock()
+	instructionBlocks = append(instructionBlocks, text)
+	late := instructionsRead
+	instructionsMu.Unlock()
+	if late {
+		instructionsLog.Warn("MCP instructions registered after the MCP server was built: clients of that server " +
+			"are not given them; call RegisterMCPInstructions from an init(), before Execute()")
 	}
 }
 
@@ -55,15 +83,24 @@ func RegisterMCPInstructions(text string) {
 // share one process; this package is internal, so no downstream binary can
 // reach it.
 func ClearMCPInstructions() (restore func()) {
-	saved := instructionBlocks
-	instructionBlocks = nil
-	return func() { instructionBlocks = saved }
+	instructionsMu.Lock()
+	defer instructionsMu.Unlock()
+	blocks, read := instructionBlocks, instructionsRead
+	instructionBlocks, instructionsRead = nil, false
+	return func() {
+		instructionsMu.Lock()
+		defer instructionsMu.Unlock()
+		instructionBlocks, instructionsRead = blocks, read
+	}
 }
 
 // serverOptions returns the options every server is built with: the registered
 // instructions, or nil when there are none, which leaves the server as it is
 // without this extension point.
 func serverOptions() *mcp.ServerOptions {
+	instructionsMu.Lock()
+	defer instructionsMu.Unlock()
+	instructionsRead = true
 	if len(instructionBlocks) == 0 {
 		return nil
 	}
