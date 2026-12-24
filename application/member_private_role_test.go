@@ -16,6 +16,7 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -104,8 +105,10 @@ func TestMemberPrivate_ARoleManagesNoOtherMembersPermissionsOnceTheFenceIsArmed(
 			for _, who := range []string{"mara", "ana"} {
 				grants := &managedGrants{}
 				for route, err := range manageAll(managingService(fence, jos, grants), as(who, "acct-mara"), jos.GetID(), who) {
-					if fence.Armed() && !errors.Is(err, entities.ErrAccessDenied) {
-						t.Errorf("armed, %s: %s on jo's diary = %v, want ErrAccessDenied", route, who, err)
+					// The read's answer: a refusal that differed would confirm the
+					// record the read says is not there.
+					if fence.Armed() && (!errors.Is(err, repositories.ErrNotFound) || errors.Is(err, entities.ErrAccessDenied)) {
+						t.Errorf("armed, %s: %s on jo's diary = %v, want ErrNotFound", route, who, err)
 					}
 					if !fence.Armed() && err != nil {
 						t.Errorf("unarmed, %s: %s on jo's diary = %v, want allowed as before", route, who, err)
@@ -124,6 +127,50 @@ func TestMemberPrivate_ARoleManagesNoOtherMembersPermissionsOnceTheFenceIsArmed(
 			for route, err := range manageAll(managingService(fence, ownerless, &managedGrants{}), as("mara", "acct-mara"), ownerless.GetID(), "jo") {
 				if err != nil {
 					t.Errorf("%s: mara on a diary that names no creator = %v, want allowed", route, err)
+				}
+			}
+		})
+	}
+}
+
+// unreadableGrants cannot answer whether anybody holds a grant.
+type unreadableGrants struct {
+	repositories.ResourcePermissionRepository
+	err error
+}
+
+func (g unreadableGrants) HasPermission(context.Context, string, string, string) (bool, error) {
+	return false, g.err
+}
+
+// wm-frkgtg. A grant is the only way an owner reads a member-private record,
+// so a lookup that fails is a fault to surface: it is not the refusal, or the
+// "not found", that a person without the grant gets. The record's creator
+// needs neither lookup.
+func TestMemberAccess_ALookupThatFailsIsAFaultAndNotARefusal(t *testing.T) {
+	failure := errors.New("the database is away")
+	for name, fence := range privateFenceStates(t) {
+		t.Run(name, func(t *testing.T) {
+			noGrants := &resourceService{
+				fence: fence, accountRepo: fakeAccounts{roles: managingMembers}, permRepo: unreadableGrants{err: failure},
+			}
+			noRoles := &resourceService{
+				fence: fence, accountRepo: fakeAccounts{err: failure}, permRepo: grantRepo{},
+			}
+			for lookup, tc := range map[string]struct {
+				svc                   *resourceService
+				typeSlug, who, action string
+			}{
+				"a grant": {noGrants, "diary", "sam", "read"},
+				"a role":  {noRoles, "note", "mara", "modify"},
+			} {
+				record := ownedResource(t, "urn:x:jo", tc.typeSlug, "jo", "acct-mara")
+				err := tc.svc.checkInstanceAccess(as(tc.who, "acct-mara"), record, tc.action)
+				if !errors.Is(err, failure) || errors.Is(err, entities.ErrAccessDenied) || errors.Is(err, repositories.ErrNotFound) {
+					t.Errorf("reading %s fails: %v, want the failure itself", lookup, err)
+				}
+				if err := tc.svc.checkInstanceAccess(as("jo", "acct-mara"), record, tc.action); err != nil {
+					t.Errorf("reading %s fails, and jo opens her own record = %v, want allowed", lookup, err)
 				}
 			}
 		})

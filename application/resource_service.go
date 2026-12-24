@@ -606,13 +606,22 @@ func checkInstanceAdmin(
 	return nil
 }
 
-// checkMemberAccess is the per-member rule: an owner or admin of the record's
-// account, its creator, a holder of a grant, or anyone for a record with no
+// checkMemberAccess is the per-member rule: the record's creator, an owner or
+// admin of its account, a holder of a grant, or anyone for a record with no
 // creator. A role does not open a read of a member-private record its fence
 // closes to roles (AccountFence.closedToRoles).
+//
+// The creator is checked first: it needs no query, so a lookup that fails does
+// not refuse the person who made the record. For anybody else a role or a
+// grant that cannot be read is a fault to surface, never a refusal: a person
+// who holds a grant would be told their record does not exist, with nothing
+// logged.
 func (s *resourceService) checkMemberAccess(
 	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
 ) error {
+	if entity.CreatedBy() == identity.AgentID {
+		return nil
+	}
 	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
 	// A notification is its recipient's alone and is never reached this way:
 	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
@@ -622,17 +631,20 @@ func (s *resourceService) checkMemberAccess(
 	roleOpens := entity.TypeSlug() != NotificationTypeSlug &&
 		(action != "read" || !s.fence.closedToRoles(entity))
 	if entity.AccountID() != "" && roleOpens {
-		role, _ := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
+		role, err := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
+		if err != nil {
+			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, entity.AccountID(), err)
+		}
 		if role == "admin" || role == "owner" {
 			return nil
 		}
 	}
-	// Creator access
-	if entity.CreatedBy() == identity.AgentID {
-		return nil
+	// Explicit permission grant, whoever made it: see closedToRoles.
+	has, err := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action)
+	if err != nil {
+		return fmt.Errorf("read the grant of %s on %s: %w", identity.AgentID, entity.GetID(), err)
 	}
-	// Explicit permission grant
-	if has, _ := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action); has {
+	if has {
 		return nil
 	}
 	// Backward compatibility: pre-migration resources with no owner. Once

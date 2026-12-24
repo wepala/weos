@@ -233,7 +233,13 @@ With `ACCOUNT_IMPERSONATION=off` nobody may. `POST /api/admin/impersonate` answe
 
 Once the account fence is armed (`ACCOUNT_MODE` `single` or `shared`, and no record names no account), a grant never carries a read across accounts. So `POST` refuses a grantee who is not a member of the record's account, and any grant on a record the instance owns, with `422` and the code `grantee_not_in_account`. Off mode, and an instance whose fence is not armed yet, accept the grant as before.
 
-The permissions on a record are managed by its creator and by the owners and admins of its account. Once the fence is armed, a record of a type declared member-private is the exception: only its creator manages them, and an owner or admin of the account gets `403`. A record of such a type that names no creator is still managed by the account's owners and admins.
+The permissions on a record are managed by its creator and by the owners and admins of its account. Once the fence is armed, a record of a type declared member-private is the exception:
+
+- Only its creator manages them. Anybody else, the account's owners and admins included, gets `404`, the answer a read of the record gives them.
+- A grant made before the fence armed, or before this rule, keeps opening the record, whoever made it. The creator can list the grants and revoke one.
+- The account's owners and admins still change and delete the record.
+- A record that names no creator stays open to the account's owners and admins: they read it and manage its permissions. Adopting old records (`weos maintenance assign-owner --sole-account`) gives them an account and not a creator, so a record that named no creator before still names none.
+- **When a creator leaves the account**, nobody is left who can grant a read of their member-private records. The account's owners and admins can delete them, and cannot read them without a grant made earlier. Have the member grant the read, or export what the account must keep, before you remove them.
 
 ## Error Responses
 

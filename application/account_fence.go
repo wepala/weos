@@ -400,10 +400,15 @@ func (f *AccountFence) SharedInAccount(typeSlug string) bool {
 // closedToRoles reports whether a role in the account opens nothing of record:
 // the fence is armed, the record's type is declared member-private, and the
 // record names a creator. An owner or admin of the account is then answered as
-// any other member is: they read the record on its creator's grant alone
+// any other member is: they read the record on a grant alone
 // (checkMemberAccess), and do not list, grant or revoke the permissions on it
 // (canManagePermissions). Both ask here, because either one alone leaves a way
 // to the record: a role that may still grant grants itself the read.
+//
+// From then on only the creator makes a grant, but one that exists already
+// keeps opening the record whoever made it — one an owner gave themselves
+// before the fence armed, say, or before this rule — until the creator revokes
+// it.
 //
 // Who changes or deletes a record by role does not depend on this. A record
 // with no creator is nobody's in particular, so the account's owner keeps it.

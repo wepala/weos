@@ -102,6 +102,8 @@ func (s *resourcePermissionService) granteeInAccount(
 // recipient's alone, so an owner or admin of its account does not manage it;
 // nor do they manage a member-private record of somebody else's, or they could
 // grant themselves the read the fence refuses them (AccountFence.closedToRoles).
+// Everybody but its creator is told such a record is not found, as the read
+// tells them.
 // The creator is checked before the role, so a membership read that fails
 // refuses only a caller who is not the creator.
 // A record with no account has no account to hold a role in: its creator
@@ -126,7 +128,9 @@ func (s *resourcePermissionService) canManagePermissions(
 		return nil
 	}
 	if s.fence.closedToRoles(resource) {
-		return entities.ErrAccessDenied
+		// The read's own answer (checkInstanceAccess). A 403 here would confirm
+		// the record that the read says is not there.
+		return fmt.Errorf("resource %q: %w", resource.GetID(), repositories.ErrNotFound)
 	}
 	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
 		role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
