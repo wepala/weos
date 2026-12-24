@@ -157,6 +157,13 @@ type Config struct {
 	// It changes nothing while ACCOUNT_MODE is off or the fence is not armed.
 	AccountVisibility string
 
+	// AccountImpersonation (ACCOUNT_IMPERSONATION) says whether an owner or
+	// admin of an account may act as a member of it: "on" (the default) or
+	// "off", which refuses every start and ends an impersonation under way. It
+	// holds under every ACCOUNT_MODE, armed fence or not. Read it through
+	// ImpersonationOff.
+	AccountImpersonation string
+
 	// CellID (CELL_ID) names the cell this process is, on an instance whose
 	// accounts are partitioned across processes (cells) that share one
 	// database. Empty — every product's default — means no partition: the
@@ -761,6 +768,30 @@ const (
 	AccountVisibilityAccount = "account"
 )
 
+// The values of ACCOUNT_IMPERSONATION: whether an owner or admin of an account
+// may act as a member of it.
+const (
+	// AccountImpersonationOn is the default, so a service that never sets
+	// ACCOUNT_IMPERSONATION is unchanged.
+	AccountImpersonationOn = "on"
+	// AccountImpersonationOff lets nobody act as anybody else.
+	AccountImpersonationOff = "off"
+)
+
+// EffectiveAccountImpersonation is AccountImpersonation with the empty value
+// read as "on".
+func (c Config) EffectiveAccountImpersonation() string {
+	if c.AccountImpersonation == "" {
+		return AccountImpersonationOn
+	}
+	return c.AccountImpersonation
+}
+
+// ImpersonationOff reports whether the instance switches impersonation off.
+func (c Config) ImpersonationOff() bool {
+	return c.EffectiveAccountImpersonation() == AccountImpersonationOff
+}
+
 // EffectiveAccountVisibility is AccountVisibility with the empty value read as
 // "member".
 func (c Config) EffectiveAccountVisibility() string {
@@ -778,10 +809,12 @@ func (c Config) EffectiveAccountMode() string {
 	return c.AccountMode
 }
 
-// ValidateAccountMode refuses an ACCOUNT_MODE, or an ACCOUNT_VISIBILITY, that
-// is not one of the defined values. The start path calls it on its own (the account fence's provider)
-// because nothing on that path calls Validate: an unknown mode must stop the
-// start rather than be read as one of the others.
+// ValidateAccountMode refuses an ACCOUNT_MODE, an ACCOUNT_VISIBILITY or an
+// ACCOUNT_IMPERSONATION that is not one of the defined values. The start path
+// calls it on its own (the account fence's provider) because nothing on that
+// path calls Validate: an unknown value must stop the start rather than be read
+// as one of the others. A mistyped "off" read as "on" would leave impersonation
+// open on a service that meant to close it.
 func (c Config) ValidateAccountMode() error {
 	switch c.AccountMode {
 	case "", AccountModeOff, AccountModeSingle, AccountModeShared:
@@ -790,9 +823,14 @@ func (c Config) ValidateAccountMode() error {
 	}
 	switch c.AccountVisibility {
 	case "", AccountVisibilityMember, AccountVisibilityAccount:
-		return nil
 	default:
 		return fmt.Errorf("%w (got %q)", ErrInvalidAccountVisibility, c.AccountVisibility)
+	}
+	switch c.AccountImpersonation {
+	case "", AccountImpersonationOn, AccountImpersonationOff:
+		return nil
+	default:
+		return fmt.Errorf("%w (got %q)", ErrInvalidAccountImpersonation, c.AccountImpersonation)
 	}
 }
 
@@ -1186,6 +1224,9 @@ func (c *Config) LoadFromEnvironment() {
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_VISIBILITY"))); v != "" {
 		c.AccountVisibility = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_IMPERSONATION"))); v != "" {
+		c.AccountImpersonation = v
 	}
 	if v := strings.TrimSpace(os.Getenv("CELL_ID")); v != "" {
 		c.CellID = v

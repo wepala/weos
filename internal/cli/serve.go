@@ -334,16 +334,27 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		FrontendURL:     appCfg.OAuth.FrontendURL,
 		Logger:          logger,
 	})
+	// ACCOUNT_IMPERSONATION. Every mount of apimw.Impersonation and both
+	// handlers that judge a held impersonation take it. The start says which
+	// value is in effect and whether it was chosen, under every ACCOUNT_MODE.
+	impersonationOff := appCfg.ImpersonationOff()
+	impersonationSource := "ACCOUNT_IMPERSONATION"
+	if appCfg.AccountImpersonation == "" {
+		impersonationSource = "default"
+	}
+	logger.Info(context.Background(), "impersonation of an account's members by its owners and admins",
+		"accountImpersonation", appCfg.EffectiveAccountImpersonation(), "source", impersonationSource)
 	impersonationHandler := handlers.NewImpersonationHandler(handlers.ImpersonationHandlerConfig{
-		Store:          sessionStore,
-		AccountRepo:    accountRepo,
-		AgentRepo:      agentRepo,
-		CredRepo:       credentialRepo,
-		Members:        memberQuery,
-		SessionManager: sessionManager,
-		AuthService:    authService,
-		ErasureLocks:   erasureLocks,
-		Logger:         logger,
+		Store:            sessionStore,
+		AccountRepo:      accountRepo,
+		AgentRepo:        agentRepo,
+		CredRepo:         credentialRepo,
+		Members:          memberQuery,
+		SessionManager:   sessionManager,
+		AuthService:      authService,
+		ErasureLocks:     erasureLocks,
+		ImpersonationOff: impersonationOff,
+		Logger:           logger,
 	})
 
 	// Wrapped so a provider this instance cannot begin a sign-in with returns
@@ -639,7 +650,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		protected.Use(apimw.ErasureGuard(sessionManager, erasureLocks, logger, apimw.DeferToBearer()))
 		protected.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks,
 			apimw.RefuseConnectorTokens()))
-		protected.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		protected.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger, impersonationOff))
 		useOnCell(protected, cellCheck)
 		protected.Use(apimw.AuthorizeResource(authzChecker, accountRepo, logger))
 	} else {
@@ -657,14 +668,15 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// as a session scoped to one is. A connector's token is refused, as on the
 	// protected group (wm-8i8ln).
 	accountHandler := handlers.NewAccountHandler(handlers.AccountHandlerConfig{
-		Erasure:        erasureService,
-		Accounts:       accountRepo,
-		Resources:      resourceRepo,
-		ResourceTypes:  resourceTypeService,
-		SessionManager: sessionManager,
-		Store:          sessionStore,
-		SecureCookies:  secureCookies,
-		Logger:         logger,
+		Erasure:          erasureService,
+		Accounts:         accountRepo,
+		Resources:        resourceRepo,
+		ResourceTypes:    resourceTypeService,
+		SessionManager:   sessionManager,
+		Store:            sessionStore,
+		ImpersonationOff: impersonationOff,
+		SecureCookies:    secureCookies,
+		Logger:           logger,
 	})
 	protected.GET("/account/export", accountHandler.Export)
 	accountGroup := api.Group("")
@@ -844,7 +856,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	featuresGroup := api.Group("")
 	if sessionStack {
 		featuresGroup.Use(echo.WrapMiddleware(apimw.OptionalAuth(sessionManager, authService)))
-		featuresGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		featuresGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger, impersonationOff))
 	} else {
 		featuresGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))
 	}
@@ -914,7 +926,7 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		sessionAuth := authhttp.RequireAuth(sessionManager, authService)
 		mcpGroup.Use(apimw.ErasureGuard(sessionManager, erasureLocks, logger, apimw.DeferToBearer()))
 		mcpGroup.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks))
-		mcpGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger))
+		mcpGroup.Use(apimw.Impersonation(sessionStore, accountRepo, erasureLocks, logger, impersonationOff))
 		useOnCell(mcpGroup, cellCheck)
 	} else {
 		mcpGroup.Use(apimw.SoftAuth(credentialRepo, agentRepo, accountRepo, logger))

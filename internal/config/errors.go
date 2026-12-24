@@ -28,6 +28,10 @@ var (
 	// invalid value.
 	ErrInvalidAccountVisibility = errors.New("invalid ACCOUNT_VISIBILITY, must be one of: member, account")
 
+	// ErrInvalidAccountImpersonation is returned when AccountImpersonation has
+	// an invalid value.
+	ErrInvalidAccountImpersonation = errors.New("invalid ACCOUNT_IMPERSONATION, must be one of: on, off")
+
 	// ErrInstanceAdminAccountRequired is returned when ACCOUNT_MODE=shared
 	// runs with sign-in on and INSTANCE_ADMIN_ACCOUNT unset (wm-fhaf6h).
 	ErrInstanceAdminAccountRequired = errors.New("ACCOUNT_MODE=shared with sign-in needs INSTANCE_ADMIN_ACCOUNT: " +

@@ -94,7 +94,7 @@ func impersonateFrom(t *testing.T, caller, acting, startedIn string, book accoun
 		got.seen = auth.AgentFromCtx(c.Request().Context())
 		got.impersonator = ImpersonatorFromCtx(c.Request().Context())
 		return c.String(http.StatusOK, "served")
-	}, signedIn, Impersonation(store, book, locks, logger))
+	}, signedIn, Impersonation(store, book, locks, logger, false))
 
 	// Mint the impersonation cookie the way the start route does.
 	rec := httptest.NewRecorder()
@@ -247,7 +247,7 @@ func TestImpersonation_FailsClosedWhenTheRolesCannotBeRead(t *testing.T) {
 	e.GET("/api/thing", func(c echo.Context) error {
 		reached = true
 		return c.String(http.StatusOK, "served")
-	}, signedIn, Impersonation(store, unreadableRoles{harborBook(t, nil)}, lockSet{}, nopLogger{}))
+	}, signedIn, Impersonation(store, unreadableRoles{harborBook(t, nil)}, lockSet{}, nopLogger{}, false))
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -295,9 +295,14 @@ func TestMayImpersonate(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := MayImpersonate(context.Background(), book, c.account, c.caller, c.target)
+			got, err := MayImpersonate(context.Background(), book, false, c.account, c.caller, c.target)
 			if err != nil || got != c.want {
 				t.Fatalf("MayImpersonate = %v, %v; want %v", got, err, c.want)
+			}
+			// Switched off, nobody may, and no role is read to say so.
+			got, err = MayImpersonate(context.Background(), unreadableRoles{book}, true, c.account, c.caller, c.target)
+			if err != nil || got {
+				t.Fatalf("switched off, MayImpersonate = %v, %v; want false", got, err)
 			}
 		})
 	}

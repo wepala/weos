@@ -184,7 +184,7 @@ curl -H "X-Dev-Agent: viewer@example.com" \
 The authorization flow for API requests:
 
 1. **SoftAuth middleware** (dev mode) or **RequireAuth** (production) identifies the user
-2. **Impersonation middleware** swaps identity if an admin is impersonating
+2. **Impersonation middleware** swaps identity if an admin is impersonating (never with `ACCOUNT_IMPERSONATION=off`)
 3. **AuthorizeResource middleware** checks Casbin policies:
    - Maps HTTP method to ODRL action (GET → read, POST/PUT → modify, DELETE → delete)
    - Checks if the user's role has the action for the resource type

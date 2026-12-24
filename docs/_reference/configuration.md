@@ -30,6 +30,7 @@ WeOS configuration is loaded in layers, with each step overriding the previous.
 | `OAuth.GoogleClientSecret` | string | `""` | `GOOGLE_CLIENT_SECRET` | Google OAuth client secret |
 | `OAuth.FrontendURL` | string | `""` | `FRONTEND_URL` | Frontend URL for OAuth redirects |
 | `AccountVisibility` | string | `""` (`member`) | `ACCOUNT_VISIBILITY` | Who inside one account reads another member's records once the read fence is armed: `member` or `account` (see [Environment Variables]({% link _reference/environment-variables.md %})) |
+| `AccountImpersonation` | string | `""` (`on`) | `ACCOUNT_IMPERSONATION` | Whether an owner or admin of an account may act as a member of it: `on` or `off` (see [Environment Variables]({% link _reference/environment-variables.md %})) |
 | `InstanceAdminAccountID` | string | `""` | `INSTANCE_ADMIN_ACCOUNT` | Account whose owners and admins, acting in it, may change resource types and install presets over HTTP. Unset: any signed-in account may, except that `ACCOUNT_MODE=shared` with sign-in refuses to start (see [Environment Variables]({% link _reference/environment-variables.md %})) |
 | `LLM.GeminiAPIKey` | string | `""` | `GEMINI_API_KEY` | Google Gemini API key |
 | `LLM.GeminiModel` | string | `"gemini-3.8-flash"` | `GEMINI_MODEL` | Gemini model ID |

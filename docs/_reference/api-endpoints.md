@@ -219,6 +219,10 @@ page.
 | POST | `/api/admin/stop-impersonation` | Stop impersonating | |
 | GET | `/api/admin/impersonation-status` | Check impersonation status | |
 
+An owner or admin may impersonate a member of the account they act in. An impersonation is judged on every request; one that no longer passes is refused with `403` and the code `impersonation_target_not_member`, and its cookie is cleared, so the next request is the caller's own.
+
+With `ACCOUNT_IMPERSONATION=off` nobody may. `POST /api/admin/impersonate` answers every signed-in caller `403` with the code `impersonation_disabled`, before it looks at their role or at the person named, and sets no cookie. An impersonation already under way is refused at its next request as one that no longer passes. Stopping one still works. See [Environment Variables]({% link _reference/environment-variables.md %}).
+
 ## Resource Permissions
 
 | Method | Path | Description | Request Body |

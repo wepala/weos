@@ -19,10 +19,15 @@
  * The server refuses an impersonation with 403 and the code below in two
  * places: when it is started for a person who is not a member of the caller's
  * account, and on any later request whose impersonation no longer holds — the
- * person left the account, the caller's role changed, or the caller now acts
- * in another account. In the second case the server has already ended the
+ * person left the account, the caller's role changed, the caller now acts in
+ * another account, or the instance has switched impersonation off
+ * (ACCOUNT_IMPERSONATION=off). In the second case the server has already ended the
  * impersonation, so the admin treats the code on any request as "the
  * impersonation ended".
+ *
+ * A start on an instance that has switched impersonation off is refused with
+ * another code, impersonation_disabled. Nothing ends then, and the person is
+ * told what the server says.
  *
  * Kept free of Nuxt and Vue imports so Node's test runner can load it
  * directly (tests/unit).

@@ -134,6 +134,9 @@ type accountScopedWorld struct {
 	logger              entities.Logger
 
 	registrationEnabled bool
+	// impersonationOff is the running instance's ACCOUNT_IMPERSONATION=off, as
+	// boot read it. A suite that mounts more routes gives it to the handlers.
+	impersonationOff bool
 
 	// inviteToken is what the last staged invitation handed back. A scenario
 	// only ever says "accepts the invitation", so the token stays in here.
@@ -299,6 +302,7 @@ func (w *accountScopedWorld) boot(registration bool) error {
 	if w.configure != nil {
 		w.configure(&cfg)
 	}
+	w.impersonationOff = cfg.ImpersonationOff()
 
 	registry := presets.NewDefaultRegistry()
 	if w.registry != nil {
@@ -366,7 +370,7 @@ func (w *accountScopedWorld) boot(registration bool) error {
 	guards := []echo.MiddlewareFunc{
 		apimw.ErasureGuard(w.sessionManager, w.erasureLocks, w.logger),
 		echo.WrapMiddleware(authhttp.RequireAuth(w.sessionManager, w.authService)),
-		apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger),
+		apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger, w.impersonationOff),
 		apimw.AuthorizeResource(w.authzChecker, w.accountRepo, w.logger),
 	}
 	resourceHandler := handlers.NewResourceHandler(w.resourceService, w.resourceTypeService, w.logger)

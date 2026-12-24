@@ -288,3 +288,40 @@ func TestImpersonationAudit_RecordsTheConnectionPeerNotAForwardedAddress(t *test
 		})
 	}
 }
+
+// wm-pv20o7.1. Switched off, the start is refused before the request is read:
+// no store is asked about the caller or the person named, a body that names
+// nobody gets the same answer, and no cookie is written.
+func TestStart_SwitchedOffRefusesBeforeAnythingIsLookedAt(t *testing.T) {
+	h := handlers.NewImpersonationHandler(handlers.ImpersonationHandlerConfig{
+		// Every repository is nil: a lookup would panic.
+		Store:            sessions.NewCookieStore([]byte("test-secret")),
+		Logger:           nopLogger{},
+		ImpersonationOff: true,
+	})
+	start := func(body string, identity *auth.Identity) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/impersonate", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if identity != nil {
+			req = req.WithContext(auth.ContextWithAgent(req.Context(), identity))
+		}
+		rec := httptest.NewRecorder()
+		if err := h.Start(echo.New().NewContext(req, rec)); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		return rec
+	}
+	ops := &auth.Identity{AgentID: "ops", ActiveAccountID: "acct-harbor"}
+	for _, body := range []string{`{"agent_id":"counsel"}`, `{"agent_id":"ops"}`, `{}`, `not json`} {
+		rec := start(body, ops)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"code":"impersonation_disabled"`) {
+			t.Errorf("a start with body %s answered %d %s, want 403 impersonation_disabled", body, rec.Code, rec.Body)
+		}
+		if set := rec.Header().Values("Set-Cookie"); len(set) != 0 {
+			t.Errorf("a refused start wrote a cookie: %v", set)
+		}
+	}
+	if rec := start(`{"agent_id":"counsel"}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("a start with nobody signed in answered %d %s, want 401", rec.Code, rec.Body)
+	}
+}

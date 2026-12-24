@@ -296,7 +296,8 @@ type AccountFenceParams struct {
 // is logged and leaves the fence unarmed; it never stops the start.
 //
 // An ACCOUNT_MODE that is not one of off, single and shared DOES stop the
-// start (config.ErrInvalidAccountMode). Nothing on the start path calls
+// start (config.ErrInvalidAccountMode), and so does an ACCOUNT_VISIBILITY or an
+// ACCOUNT_IMPERSONATION that is not one of its own values. Nothing on the start path calls
 // Config.Validate, and a mistyped "shared" read as anything else would let
 // writes through that the operator asked to refuse.
 func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {

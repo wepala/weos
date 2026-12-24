@@ -80,6 +80,8 @@ type memberPrivateWorld struct {
 	accountMode   string
 	memberPrivate []string
 	account       string
+	// mountAlso lets a suite built on this world mount more routes.
+	mountAlso func(api *echo.Group, guards []echo.MiddlewareFunc)
 
 	// recordID, recordType, recordName and creator describe "that diary".
 	recordID, recordType, recordName, creator string
@@ -87,9 +89,14 @@ type memberPrivateWorld struct {
 	last answer
 }
 
-func initMemberPrivateScenario(sc *godog.ScenarioContext) {
+func newMemberPrivateWorld() *memberPrivateWorld {
 	w := &memberPrivateWorld{mcpOverHTTPWorld: newMCPOverHTTPWorld()}
 	w.extraOptions = append(w.extraOptions, fx.Populate(&w.permissions))
+	return w
+}
+
+func initMemberPrivateScenario(sc *godog.ScenarioContext) {
+	w := newMemberPrivateWorld()
 	sc.After(func(ctx context.Context, _ *godog.Scenario, _ error) (context.Context, error) {
 		w.close()
 		return ctx, nil
@@ -191,6 +198,9 @@ func (w *memberPrivateWorld) start() error {
 		api.POST("/:typeSlug/:id/permissions", perms.Grant, guards...)
 		api.GET("/:typeSlug/:id/permissions", perms.List, guards...)
 		mountErr = w.mountMCP(api, guards)
+		if w.mountAlso != nil {
+			w.mountAlso(api, guards)
+		}
 	}
 	if err := w.boot(false); err != nil {
 		return err

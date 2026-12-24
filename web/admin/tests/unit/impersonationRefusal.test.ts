@@ -51,6 +51,12 @@ test('any other failure keeps the server message, or the fallback when there is 
     impersonationErrorText({ statusCode: 403, data: { error: 'admin role required' } }, 'Failed to start impersonation'),
     'admin role required',
   )
+  const switchedOff = { error: 'impersonation is switched off on this instance', code: 'impersonation_disabled' }
+  assert.equal(
+    impersonationErrorText({ status: 403, data: switchedOff }, 'Failed to start impersonation'),
+    'impersonation is switched off on this instance',
+  )
+  assert.deepEqual(impersonationRefusalOutcome(403, switchedOff, '/api/admin/impersonate', false), { ended: false, notice: null })
   assert.equal(impersonationErrorText(new Error('network'), 'Failed to stop impersonation'), 'Failed to stop impersonation')
   assert.equal(impersonationErrorText(undefined, 'Failed'), 'Failed')
 })

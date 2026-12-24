@@ -1,4 +1,4 @@
-@wip @story-pv20o7-1
+@story-pv20o7-1
 Feature: A service switches impersonation off for the whole instance
   As a service built on WeOS
   I want to take impersonation away from everyone, owners and admins included
