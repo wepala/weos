@@ -130,6 +130,9 @@ func (h *OrganizationHandler) Update(c echo.Context) error {
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
+	if !mayBeShownUpdate(c, h.resourceService, entity) {
+		return c.NoContent(http.StatusNoContent)
+	}
 	return respond(c, http.StatusOK, toOrganizationResponse(entity))
 }
 

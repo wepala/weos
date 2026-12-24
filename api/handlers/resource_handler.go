@@ -353,7 +353,20 @@ func (h *ResourceHandler) Update(c echo.Context) error {
 		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
+	if !mayBeShownUpdate(c, h.resourceService, entity) {
+		return c.NoContent(http.StatusNoContent)
+	}
 	return respondWithResource(c, http.StatusOK, entity)
+}
+
+// mayBeShownUpdate reports whether the caller who changed a record may be shown
+// it. The updated record holds what the request did not send, such as when it
+// was created, and who may change a record may not be who may read it. A read
+// that fails for any reason shows nothing and is not reported: the change was
+// made, and the caller's own read gives its error.
+func mayBeShownUpdate(c echo.Context, records application.ResourceService, updated *entities.Resource) bool {
+	_, err := records.GetByID(c.Request().Context(), updated.GetID())
+	return err == nil
 }
 
 func (h *ResourceHandler) Delete(c echo.Context) error {

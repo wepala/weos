@@ -50,6 +50,13 @@ func init() {
 Whether a client shows the text to its model is the client's choice. The built-in
 assistant does not.
 
+## Update Answers
+
+`person_update`, `organization_update` and `resource_update` answer with the changed record,
+as the matching `_get` tool does, when the caller may read it. A caller who may change the
+record and not read it, such as an account owner changing another member's member-private
+record, gets `{id}` alone. The change was made in both cases.
+
 ## Person Tools
 
 Service name: `person`

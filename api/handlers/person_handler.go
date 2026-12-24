@@ -165,11 +165,7 @@ func (h *PersonHandler) Update(c echo.Context) error {
 	if err != nil {
 		return h.respondUpdateError(c, err)
 	}
-	// The updated person holds what the request did not send, such as the
-	// status the change kept, and who may change a person may not be who may
-	// read them. A read that fails for any reason shows nothing and is not
-	// reported: the change was made, and the caller's own read gives its error.
-	if _, readErr := h.resourceService.GetByID(c.Request().Context(), entity.GetID()); readErr != nil {
+	if !mayBeShownUpdate(c, h.resourceService, entity) {
 		return c.NoContent(http.StatusNoContent)
 	}
 	return respond(c, http.StatusOK, toPersonResponse(entity))
