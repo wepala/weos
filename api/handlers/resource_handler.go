@@ -73,6 +73,9 @@ func (h *ResourceHandler) Create(c echo.Context) error {
 		application.CreateResourceCommand{TypeSlug: typeSlug, Data: json.RawMessage(body)},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
 		}
@@ -109,6 +112,8 @@ func (h *ResourceHandler) Get(c echo.Context) error {
 		switch {
 		case flatErr == nil && row != nil:
 			return respond(c, http.StatusOK, row)
+		case errors.Is(flatErr, entities.ErrAccessUnchecked):
+			return respondInternalError(c)
 		case errors.Is(flatErr, entities.ErrAccessDenied):
 			return respondForbidden(c)
 		case errors.Is(flatErr, repositories.ErrNoActiveAccount):
@@ -131,6 +136,8 @@ func (h *ResourceHandler) Get(c echo.Context) error {
 	entity, err := h.resourceService.GetByID(ctx, id)
 	if err != nil {
 		switch {
+		case errors.Is(err, entities.ErrAccessUnchecked):
+			return respondInternalError(c)
 		case errors.Is(err, entities.ErrAccessDenied):
 			return respondForbidden(c)
 		case errors.Is(err, repositories.ErrNotFound):
@@ -327,6 +334,9 @@ func (h *ResourceHandler) Update(c echo.Context) error {
 		application.UpdateResourceCommand{ID: c.Param("id"), Data: json.RawMessage(body)},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
 		}
@@ -354,6 +364,9 @@ func (h *ResourceHandler) Delete(c echo.Context) error {
 
 	cmd := application.DeleteResourceCommand{ID: c.Param("id")}
 	if err := h.resourceService.Delete(c.Request().Context(), cmd); err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		if errors.Is(err, entities.ErrAccessDenied) {
 			return respondForbidden(c)
 		}

@@ -576,7 +576,7 @@ func (s *resourceService) checkInstanceRecordAccess(
 	if action == "read" {
 		return nil
 	}
-	return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
+	return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity, s.logger)
 }
 
 // checkInstanceAdmin reports whether identity is the instance's owner or admin
@@ -586,6 +586,7 @@ func (s *resourceService) checkInstanceRecordAccess(
 // permissions on one (resourcePermissionService.canManagePermissions).
 func checkInstanceAdmin(
 	ctx context.Context, fence *AccountFence, accounts authrepos.AccountRepository, identity *auth.Identity,
+	logger entities.Logger,
 ) error {
 	account := fence.InstanceAdminAccount()
 	if account == "" {
@@ -598,12 +599,26 @@ func checkInstanceAdmin(
 	}
 	role, err := accounts.FindMemberRole(ctx, account, identity.AgentID)
 	if err != nil {
-		return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
+		return accessUnchecked(ctx, logger, "role", err, "agentID", identity.AgentID, "account", account)
 	}
 	if role != "owner" && role != "admin" {
 		return entities.ErrAccessDenied
 	}
 	return nil
+}
+
+// accessUnchecked logs a lookup of the caller's role or grant that failed, and
+// returns entities.ErrAccessUnchecked in place of err. Every rail hands that
+// error's text to its caller — a route, an MCP tool, a behavior that wraps it
+// — and err names the agent, the account and the driver, so err stays in the
+// log. It is not in the returned error's chain either: a cause that matched
+// "not found" would turn the fault back into one.
+func accessUnchecked(ctx context.Context, logger entities.Logger, lookup string, err error, fields ...any) error {
+	if logger != nil {
+		logger.Error(ctx, "the caller's access to a record could not be checked",
+			append([]any{"lookup", lookup, "error", err}, fields...)...)
+	}
+	return entities.ErrAccessUnchecked
 }
 
 // checkMemberAccess is the per-member rule: the record's creator, an owner or
@@ -613,9 +628,9 @@ func checkInstanceAdmin(
 //
 // The creator is checked first: it needs no query, so a lookup that fails does
 // not refuse the person who made the record. For anybody else a role or a
-// grant that cannot be read is a fault to surface, never a refusal: a person
-// who holds a grant would be told their record does not exist, with nothing
-// logged.
+// grant that cannot be read is a fault to surface (accessUnchecked), never a
+// refusal: a person who holds a grant would be told their record does not
+// exist, with nothing logged.
 func (s *resourceService) checkMemberAccess(
 	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
 ) error {
@@ -633,7 +648,8 @@ func (s *resourceService) checkMemberAccess(
 	if entity.AccountID() != "" && roleOpens {
 		role, err := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
 		if err != nil {
-			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, entity.AccountID(), err)
+			return accessUnchecked(ctx, s.logger, "role", err,
+				"agentID", identity.AgentID, "account", entity.AccountID(), "resource", entity.GetID())
 		}
 		if role == "admin" || role == "owner" {
 			return nil
@@ -642,7 +658,7 @@ func (s *resourceService) checkMemberAccess(
 	// Explicit permission grant, whoever made it: see closedToRoles.
 	has, err := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action)
 	if err != nil {
-		return fmt.Errorf("read the grant of %s on %s: %w", identity.AgentID, entity.GetID(), err)
+		return accessUnchecked(ctx, s.logger, "grant", err, "agentID", identity.AgentID, "resource", entity.GetID())
 	}
 	if has {
 		return nil

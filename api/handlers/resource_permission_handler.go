@@ -139,10 +139,14 @@ func (h *ResourcePermissionHandler) List(c echo.Context) error {
 // respondPermissionLookup answers the refusals every permission route shares:
 // a caller who may not manage the record's permissions (403), a record the
 // read fence hides or that does not exist (404), and a caller that acts in no
-// account once the fence is armed (409 account_required). It reports false
-// for any other error, which the route answers itself.
+// account once the fence is armed (409 account_required) — and the failure
+// they share, a caller whose role or grant could not be read (500, already
+// logged). It reports false for any other error, which the route answers
+// itself.
 func respondPermissionLookup(c echo.Context, err error) (bool, error) {
 	switch {
+	case errors.Is(err, entities.ErrAccessUnchecked):
+		return true, respondInternalError(c)
 	case errors.Is(err, entities.ErrAccessDenied):
 		return true, respondForbidden(c)
 	case errors.Is(err, repositories.ErrNotFound):

@@ -63,6 +63,9 @@ func (h *PersonHandler) Create(c echo.Context) error {
 		application.CreateResourceCommand{TypeSlug: "person", Data: data},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		if errors.Is(err, entities.ErrNoAccount) {
 			return respondNoAccount(c)
 		}
@@ -75,6 +78,9 @@ func (h *PersonHandler) Get(c echo.Context) error {
 	entity, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
 	if errors.Is(err, repositories.ErrNoActiveAccount) {
 		return respondNoActiveAccount(c)
+	}
+	if errors.Is(err, entities.ErrAccessUnchecked) {
+		return respondInternalError(c)
 	}
 	if err != nil {
 		return respondError(c, http.StatusNotFound, "person not found")
@@ -148,6 +154,9 @@ func (h *PersonHandler) Update(c echo.Context) error {
 	} else {
 		existing, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
 		if err != nil {
+			if errors.Is(err, entities.ErrAccessUnchecked) {
+				return respondInternalError(c)
+			}
 			return respondError(c, http.StatusNotFound, "person not found")
 		}
 		existingFields, _ := application.ExtractResourceFields(existing)
@@ -165,6 +174,9 @@ func (h *PersonHandler) Update(c echo.Context) error {
 		application.UpdateResourceCommand{ID: c.Param("id"), Data: data},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return respond(c, http.StatusOK, toPersonResponse(entity))
@@ -173,6 +185,9 @@ func (h *PersonHandler) Update(c echo.Context) error {
 func (h *PersonHandler) Delete(c echo.Context) error {
 	cmd := application.DeleteResourceCommand{ID: c.Param("id")}
 	if err := h.resourceService.Delete(c.Request().Context(), cmd); err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return c.NoContent(http.StatusNoContent)

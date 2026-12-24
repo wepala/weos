@@ -18,6 +18,7 @@ package application
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/wepala/weos/v3/domain/entities"
@@ -133,6 +134,76 @@ func TestMemberPrivate_ARoleManagesNoOtherMembersPermissionsOnceTheFenceIsArmed(
 	}
 }
 
+// wm-euk4hs. The permission routes give the read's own answer: a person who
+// holds a read grant can open the record, so "not found" would be false to
+// them. They are refused as anybody who may not manage it is, and reach no
+// grant. A person without one is told it is not found, as their read is.
+func TestMemberPrivate_AReaderIsForbiddenItsPermissionsAndNotToldItIsMissing(t *testing.T) {
+	for _, name := range []string{"single armed", "shared armed"} {
+		t.Run(name, func(t *testing.T) {
+			fence := privateFenceStates(t)[name]
+			jos := ownedResource(t, "urn:diary:jo", "diary", "jo", "acct-mara")
+			for _, who := range []string{"mara", "ana", "sam"} { // owner, admin, member
+				grants := &managedGrants{readers: map[string]bool{who: true}}
+				for route, err := range manageAll(managingService(fence, jos, grants), as(who, "acct-mara"), jos.GetID(), who) {
+					if !errors.Is(err, entities.ErrAccessDenied) || errors.Is(err, repositories.ErrNotFound) {
+						t.Errorf("%s: %s, who reads jo's diary by a grant = %v, want ErrAccessDenied", route, who, err)
+					}
+				}
+				if len(grants.granted) != 0 || len(grants.revoked) != 0 || grants.listed != 0 {
+					t.Errorf("%s was refused and still reached the grants: %+v", who, grants)
+				}
+			}
+			// Another person's grant says nothing about the caller.
+			grants := &managedGrants{readers: map[string]bool{"sam": true}}
+			for route, err := range manageAll(managingService(fence, jos, grants), as("mara", "acct-mara"), jos.GetID(), "mara") {
+				if !errors.Is(err, repositories.ErrNotFound) || errors.Is(err, entities.ErrAccessDenied) {
+					t.Errorf("%s: mara, who holds no grant = %v, want ErrNotFound", route, err)
+				}
+			}
+			// A grant that cannot be read is neither answer.
+			failure := errors.New("the database is away")
+			log := &errorLog{}
+			svc := managingService(fence, jos, &managedGrants{lookupErr: failure})
+			svc.logger = log
+			for route, err := range manageAll(svc, as("mara", "acct-mara"), jos.GetID(), "mara") {
+				assertUnchecked(t, route+": a grant that cannot be read", err)
+			}
+			assertEachLogged(t, log, 3, failure)
+		})
+	}
+}
+
+// assertUnchecked wants err to say the caller's access could not be checked:
+// not a refusal, not "not found", and with nothing of the lookup's own error,
+// which names the agent, the account and the driver.
+func assertUnchecked(t *testing.T, what string, err error) {
+	t.Helper()
+	if !errors.Is(err, entities.ErrAccessUnchecked) ||
+		errors.Is(err, entities.ErrAccessDenied) || errors.Is(err, repositories.ErrNotFound) {
+		t.Errorf("%s = %v, want ErrAccessUnchecked", what, err)
+		return
+	}
+	for _, leak := range []string{"acct-mara", "mara", "sam", "database"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("%s: the error handed to the caller holds %q: %v", what, leak, err)
+		}
+	}
+}
+
+// assertEachLogged wants one error line per failed lookup, each with its cause.
+func assertEachLogged(t *testing.T, log *errorLog, want int, cause error) {
+	t.Helper()
+	if len(log.lines) != want {
+		t.Errorf("logged %d lines, want %d: %q", len(log.lines), want, log.lines)
+	}
+	for _, line := range log.lines {
+		if !strings.Contains(line, cause.Error()) {
+			t.Errorf("the line %q does not carry the cause", line)
+		}
+	}
+}
+
 // unreadableGrants cannot answer whether anybody holds a grant.
 type unreadableGrants struct {
 	repositories.ResourcePermissionRepository
@@ -145,8 +216,8 @@ func (g unreadableGrants) HasPermission(context.Context, string, string, string)
 
 // wm-frkgtg. A grant is the only way an owner reads a member-private record,
 // so a lookup that fails is a fault to surface: it is not the refusal, or the
-// "not found", that a person without the grant gets. The record's creator
-// needs neither lookup.
+// "not found", that a person without the grant gets. The cause is logged and
+// kept out of the error (wm-s807eb). The record's creator needs neither lookup.
 func TestMemberAccess_ALookupThatFailsIsAFaultAndNotARefusal(t *testing.T) {
 	failure := errors.New("the database is away")
 	for name, fence := range privateFenceStates(t) {
@@ -165,14 +236,39 @@ func TestMemberAccess_ALookupThatFailsIsAFaultAndNotARefusal(t *testing.T) {
 				"a role":  {noRoles, "note", "mara", "modify"},
 			} {
 				record := ownedResource(t, "urn:x:jo", tc.typeSlug, "jo", "acct-mara")
-				err := tc.svc.checkInstanceAccess(as(tc.who, "acct-mara"), record, tc.action)
-				if !errors.Is(err, failure) || errors.Is(err, entities.ErrAccessDenied) || errors.Is(err, repositories.ErrNotFound) {
-					t.Errorf("reading %s fails: %v, want the failure itself", lookup, err)
-				}
+				log := &errorLog{}
+				tc.svc.logger = log
+				assertUnchecked(t, "reading "+lookup+" fails",
+					tc.svc.checkInstanceAccess(as(tc.who, "acct-mara"), record, tc.action))
+				assertEachLogged(t, log, 1, failure)
 				if err := tc.svc.checkInstanceAccess(as("jo", "acct-mara"), record, tc.action); err != nil {
 					t.Errorf("reading %s fails, and jo opens her own record = %v, want allowed", lookup, err)
 				}
 			}
 		})
 	}
+}
+
+// A change to a record the instance owns asks for the caller's role too, in
+// the instance's admin account. A read of that role that fails is the same
+// fault, for the change and for the record's permissions.
+func TestInstanceRecord_ARoleThatCannotBeReadIsAFaultAndNotARefusal(t *testing.T) {
+	failure := errors.New("the database is away")
+	fence := armedFence(t, config.AccountModeShared)
+	fence.instanceAdmin = "acct-mara"
+	setting := ownedResource(t, "urn:settings:site", "settings", "", InstanceAccountID)
+	accounts := exactMembers{err: failure}
+
+	log := &errorLog{}
+	records := &resourceService{fence: fence, accountRepo: accounts, permRepo: grantRepo{}, logger: log}
+	assertUnchecked(t, "a change", records.checkInstanceAccess(as("mara", "acct-mara"), setting, "modify"))
+	assertEachLogged(t, log, 1, failure)
+
+	log = &errorLog{}
+	permissions := managingService(fence, setting, &managedGrants{})
+	permissions.accountRepo, permissions.logger = accounts, log
+	for route, err := range manageAll(permissions, as("mara", "acct-mara"), setting.GetID(), "jo") {
+		assertUnchecked(t, route, err)
+	}
+	assertEachLogged(t, log, 3, failure)
 }
