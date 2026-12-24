@@ -63,6 +63,9 @@ func (h *PersonHandler) Create(c echo.Context) error {
 		application.CreateResourceCommand{TypeSlug: "person", Data: data},
 	)
 	if err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		if errors.Is(err, entities.ErrNoAccount) {
 			return respondNoAccount(c)
 		}
@@ -73,13 +76,21 @@ func (h *PersonHandler) Create(c echo.Context) error {
 
 func (h *PersonHandler) Get(c echo.Context) error {
 	entity, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
+	if err != nil {
+		return respondPersonReadError(c, err)
+	}
+	return respond(c, http.StatusOK, toPersonResponse(entity))
+}
+
+// respondPersonReadError answers a read of one person that failed.
+func respondPersonReadError(c echo.Context, err error) error {
 	if errors.Is(err, repositories.ErrNoActiveAccount) {
 		return respondNoActiveAccount(c)
 	}
-	if err != nil {
-		return respondError(c, http.StatusNotFound, "person not found")
+	if errors.Is(err, entities.ErrAccessUnchecked) {
+		return respondInternalError(c)
 	}
-	return respond(c, http.StatusOK, toPersonResponse(entity))
+	return respondError(c, http.StatusNotFound, "person not found")
 }
 
 var personFieldMap = map[string]string{
@@ -145,34 +156,44 @@ func (h *PersonHandler) Update(c echo.Context) error {
 	}
 	if req.Status != nil {
 		fields["status"] = *req.Status
-	} else {
-		existing, err := h.resourceService.GetByID(c.Request().Context(), c.Param("id"))
-		if err != nil {
-			return respondError(c, http.StatusNotFound, "person not found")
-		}
-		existingFields, _ := application.ExtractResourceFields(existing)
-		status := application.StringField(existingFields, "status")
-		if status == "" {
-			status = existing.Status()
-		}
-		if status != "" {
-			fields["status"] = status
-		}
 	}
 	data, _ := json.Marshal(fields)
 	entity, err := h.resourceService.Update(
 		c.Request().Context(),
-		application.UpdateResourceCommand{ID: c.Param("id"), Data: data},
+		application.UpdateResourceCommand{ID: c.Param("id"), Data: data, KeepStatus: req.Status == nil},
 	)
 	if err != nil {
-		return respondError(c, http.StatusInternalServerError, err.Error())
+		return h.respondUpdateError(c, err)
+	}
+	if !mayBeShownUpdate(c, h.resourceService, entity) {
+		return c.NoContent(http.StatusNoContent)
 	}
 	return respond(c, http.StatusOK, toPersonResponse(entity))
+}
+
+// respondUpdateError answers an update that failed. A caller who may not change
+// the person gets their own read's answer: "not found" when they may not read
+// the person either, since a refusal would confirm the person exists.
+func (h *PersonHandler) respondUpdateError(c echo.Context, err error) error {
+	if errors.Is(err, entities.ErrAccessDenied) {
+		if _, readErr := h.resourceService.GetByID(c.Request().Context(), c.Param("id")); readErr != nil {
+			return respondPersonReadError(c, readErr)
+		}
+		return respondForbidden(c)
+	}
+	if errors.Is(err, entities.ErrAccessUnchecked) || errors.Is(err, repositories.ErrNoActiveAccount) ||
+		errors.Is(err, repositories.ErrNotFound) {
+		return respondPersonReadError(c, err)
+	}
+	return respondError(c, http.StatusInternalServerError, err.Error())
 }
 
 func (h *PersonHandler) Delete(c echo.Context) error {
 	cmd := application.DeleteResourceCommand{ID: c.Param("id")}
 	if err := h.resourceService.Delete(c.Request().Context(), cmd); err != nil {
+		if errors.Is(err, entities.ErrAccessUnchecked) {
+			return respondInternalError(c)
+		}
 		return respondError(c, http.StatusInternalServerError, err.Error())
 	}
 	return c.NoContent(http.StatusNoContent)

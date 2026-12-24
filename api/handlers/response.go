@@ -133,7 +133,8 @@ func respondAccountFilterRefusal(c echo.Context, err error) error {
 }
 
 // respondInternalError answers a failure whose detail is for the log, not
-// the caller, with the generic 500. The caller that returned it logged it.
+// the caller, with the generic 500: entities.ErrAccountFilterUnchecked and
+// entities.ErrAccessUnchecked. The service that returned it logged it.
 func respondInternalError(c echo.Context) error {
 	return respondError(c, http.StatusInternalServerError, "internal server error")
 }

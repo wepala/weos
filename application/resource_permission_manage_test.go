@@ -37,6 +37,13 @@ type managedGrants struct {
 	granted []*entities.ResourcePermission
 	revoked []string
 	listed  int
+	// readers holds a read grant on every record; lookupErr fails the lookup.
+	readers   map[string]bool
+	lookupErr error
+}
+
+func (m *managedGrants) HasPermission(_ context.Context, _, agentID, action string) (bool, error) {
+	return action == "read" && m.readers[agentID], m.lookupErr
 }
 
 func (m *managedGrants) Grant(_ context.Context, p *entities.ResourcePermission) error {
@@ -270,8 +277,9 @@ func TestManagePermissions_AnInstanceRecordInModeOff(t *testing.T) {
 }
 
 // A membership that cannot be read refuses a caller who is not the creator,
-// on every route, with that failure — not a 403 that hides it, and never a
-// caller let through. The creator needs no membership, so she still manages.
+// on every route, with ErrAccessUnchecked and the failure logged — not a 403
+// that hides it, and never a caller let through. The creator needs no
+// membership, so she still manages.
 func TestManagePermissions_AMembershipReadThatFailsRefusesWithTheFailure(t *testing.T) {
 	failure := errors.New("database is closed")
 	for name, fence := range fenceStates(t) {
@@ -280,11 +288,12 @@ func TestManagePermissions_AMembershipReadThatFailsRefusesWithTheFailure(t *test
 			jos := ownedResource(t, "urn:note:jo", "note", "jo", "acct-mara")
 			svc := managingService(fence, jos, grants)
 			svc.accountRepo = exactMembers{roles: permissionMembers, err: failure}
+			log := &errorLog{}
+			svc.logger = log
 			for route, err := range manageAll(svc, as("mara", "acct-mara"), jos.GetID(), "mara") {
-				if !errors.Is(err, failure) || errors.Is(err, entities.ErrAccessDenied) {
-					t.Errorf("%s: a membership read that failed = %v; want that failure", route, err)
-				}
+				assertUnchecked(t, route+": a membership read that failed", err)
 			}
+			assertEachLogged(t, log, 3, failure)
 			if len(grants.granted) != 0 || len(grants.revoked) != 0 || grants.listed != 0 {
 				t.Fatalf("a caller reached the grants when the membership could not be read: granted %+v, revoked %v, listed %d",
 					grants.granted, grants.revoked, grants.listed)

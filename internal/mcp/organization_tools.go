@@ -124,19 +124,20 @@ func registerOrganizationTools(server *mcp.Server, svc application.ResourceServi
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "organization_update",
-		Description: "Update an existing organization.",
-		Annotations: annDestructive(),
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input UpdateOrganizationInput) (*mcp.CallToolResult, OrganizationOutput, error) {
+		Name:         "organization_update",
+		Description:  "Update an existing organization.",
+		Annotations:  annDestructive(),
+		OutputSchema: updateOutputSchema[OrganizationOutput](),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input UpdateOrganizationInput) (*mcp.CallToolResult, any, error) {
 		data, _ := json.Marshal(map[string]any{
 			"name": input.Name, "slug": input.Slug,
 			"description": input.Description, "url": input.URL, "logoURL": input.LogoURL,
 		})
 		entity, err := svc.Update(ctx, application.UpdateResourceCommand{ID: input.ID, Data: data})
 		if err != nil {
-			return nil, OrganizationOutput{}, err
+			return nil, nil, err
 		}
-		return nil, toOrganizationOutput(entity), nil
+		return nil, updateOutput(ctx, svc, entity, toOrganizationOutput), nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{

@@ -43,6 +43,11 @@ const (
 // identity on the instance outside that account (wm-ptcuk).
 const CodeImpersonationTargetNotMember = "impersonation_target_not_member"
 
+// CodeImpersonationDisabled names the refusal to start an impersonation on an
+// instance that switches impersonation off (ACCOUNT_IMPERSONATION=off). Every
+// signed-in caller gets it, whoever they are and whoever they name.
+const CodeImpersonationDisabled = "impersonation_disabled"
+
 type impersonatorKey struct{}
 
 // ImpersonatorFromCtx returns the identity Impersonation replaced — the person
@@ -91,7 +96,14 @@ func IsMember(ctx context.Context, accounts authrepos.AccountRepository, account
 // MayImpersonate reports whether callerID may act as targetID in accountID:
 // the caller holds the owner or admin role there, and the target is a member
 // there. Holding that role in some other account grants nothing here.
-func MayImpersonate(ctx context.Context, accounts authrepos.AccountRepository, accountID, callerID, targetID string) (bool, error) {
+//
+// switchedOff is the instance's ACCOUNT_IMPERSONATION=off, under which nobody
+// may. It is asked here, in the one rule every reader of a held impersonation
+// goes through, so they all agree that one under way has ended.
+func MayImpersonate(ctx context.Context, accounts authrepos.AccountRepository, switchedOff bool, accountID, callerID, targetID string) (bool, error) {
+	if switchedOff {
+		return false, nil
+	}
 	if accountID == "" || callerID == "" || targetID == "" || callerID == targetID {
 		return false, nil
 	}
@@ -116,9 +128,10 @@ const (
 	// as its person, in the account it started in.
 	ImpersonationHolds
 	// ImpersonationStale means the cookie no longer passes: it records no
-	// account, its caller now acts in another account, or the caller's role or
-	// the person's membership there no longer allows it. The request is
-	// refused with RefuseImpersonation, which ends the impersonation.
+	// account, its caller now acts in another account, the caller's role or
+	// the person's membership there no longer allows it, or the instance
+	// switches impersonation off. The request is refused with
+	// RefuseImpersonation, which ends the impersonation.
 	ImpersonationStale
 )
 
@@ -141,13 +154,15 @@ type HeldImpersonation struct {
 //
 // A cookie another person started is expired here, and not held. A cookie the
 // store cannot read is not held either. An error means the caller's account or
-// the roles in it could not be read, and the caller fails closed.
+// the roles in it could not be read, and the caller fails closed. switchedOff
+// is as MayImpersonate takes it.
 func JudgeImpersonation(
 	c echo.Context,
 	store sessions.Store,
 	accountRepo authrepos.AccountRepository,
 	caller *auth.Identity,
 	logger entities.Logger,
+	switchedOff bool,
 ) (HeldImpersonation, error) {
 	ctx := c.Request().Context()
 	sess, err := store.Get(c.Request(), ImpersonationSessionName)
@@ -192,11 +207,16 @@ func JudgeImpersonation(
 			"admin_agent_id", realAgentID, "target_agent_id", impersonatedAgentID, "ip", ConnectionPeer(c.Request()))
 		return stale, nil
 	}
-	allowed, err := MayImpersonate(ctx, accountRepo, startedIn, realAgentID, impersonatedAgentID)
+	allowed, err := MayImpersonate(ctx, accountRepo, switchedOff, startedIn, realAgentID, impersonatedAgentID)
 	if err != nil {
 		logger.Error(ctx, "impersonation: could not read the roles in the caller's account",
 			"account_id", startedIn, "admin_agent_id", realAgentID, "target_agent_id", impersonatedAgentID, "error", err)
 		return HeldImpersonation{}, err
+	}
+	if !allowed && switchedOff {
+		logger.Warn(ctx, "impersonation refused: ACCOUNT_IMPERSONATION=off switches it off on this instance",
+			"account_id", startedIn, "admin_agent_id", realAgentID, "target_agent_id", impersonatedAgentID, "ip", ConnectionPeer(c.Request()))
+		return stale, nil
 	}
 	if !allowed {
 		logger.Warn(ctx, "impersonation refused: the person is not a member of the caller's account, or the caller's role there does not allow it",
@@ -222,6 +242,11 @@ func JudgeImpersonation(
 // cleared and the request refused with CodeImpersonationTargetNotMember,
 // rather than served as either person. JudgeImpersonation makes those checks.
 //
+// switchedOff is the instance's ACCOUNT_IMPERSONATION=off. The middleware is
+// mounted all the same, because it is what ends an impersonation that was under
+// way when the instance switched off: its next request is refused as one that
+// no longer passes, and the ones after it are the caller's own.
+//
 // The account is refused with the code that says why when it is not active,
 // so an impersonation never opens an account locked for deletion or a
 // suspended one (wm-iiasy).
@@ -230,12 +255,13 @@ func Impersonation(
 	accountRepo authrepos.AccountRepository,
 	locks repositories.AccountErasureLocks,
 	logger entities.Logger,
+	switchedOff bool,
 ) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			ctx := c.Request().Context()
 			currentIdentity := auth.AgentFromCtx(ctx)
-			held, err := JudgeImpersonation(c, store, accountRepo, currentIdentity, logger)
+			held, err := JudgeImpersonation(c, store, accountRepo, currentIdentity, logger, switchedOff)
 			if err != nil {
 				return unreadableAccountState(c)
 			}

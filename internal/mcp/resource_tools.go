@@ -179,23 +179,24 @@ func registerResourceTools(
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "resource_update",
-		Description: "Update an existing resource. Data is re-validated against the type's JSON Schema.",
-		Annotations: annDestructive(),
+		Name:         "resource_update",
+		Description:  "Update an existing resource. Data is re-validated against the type's JSON Schema.",
+		Annotations:  annDestructive(),
+		OutputSchema: updateOutputSchema[ResourceOutput](),
 	}, func(
 		ctx context.Context, _ *mcp.CallToolRequest, input UpdateResourceInput,
-	) (*mcp.CallToolResult, ResourceOutput, error) {
+	) (*mcp.CallToolResult, any, error) {
 		dataBytes, err := json.Marshal(input.Data)
 		if err != nil {
-			return nil, ResourceOutput{}, fmt.Errorf("invalid data: %w", err)
+			return nil, nil, fmt.Errorf("invalid data: %w", err)
 		}
 		entity, err := svc.Update(ctx, application.UpdateResourceCommand{
 			ID: input.ID, Data: dataBytes,
 		})
 		if err != nil {
-			return nil, ResourceOutput{}, err
+			return nil, nil, err
 		}
-		return nil, toResourceOutput(entity), nil
+		return nil, updateOutput(ctx, svc, entity, toResourceOutput), nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{

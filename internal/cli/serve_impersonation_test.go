@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -838,5 +839,105 @@ func TestServe_ARefusedStopStillEndsTheImpersonationHeld(t *testing.T) {
 				t.Fatalf("a refused stop that holds no impersonation wrote an impersonation cookie")
 			}
 		})
+	}
+}
+
+// wm-pv20o7.1. ACCOUNT_IMPERSONATION=off, on an instance that mounts every
+// route which judges an impersonation: the protected group, the MCP group, the
+// feature listing, the identity read, the status, the stop and the deletion. A
+// cookie the instance would otherwise honor — an owner's, for a member of
+// their account — acts as the member on none of them, and each one ends it.
+func TestServe_ImpersonationSwitchedOffEndsOneUnderWayOnEveryRoute(t *testing.T) {
+	door := newBootDoor(t)
+	var accounts authrepos.AccountRepository
+	var store sessions.Store
+	cfg := connectorConfig(door)
+	cfg.AccountImpersonation = config.AccountImpersonationOff
+	srv := bootServe(t, cfg, fx.Populate(&accounts, &store))
+	owner := signInThroughTheDoor(t, srv, door, bootOwnerEmail, bootOwnerSubject, bootOwnerName)
+	member := signInThroughTheDoor(t, srv, door, bootMemberEmail, bootMemberSubject, bootMemberName)
+	if err := accounts.SaveMember(context.Background(), owner.accountID, member.agentID, authentities.RoleMember); err != nil {
+		t.Fatalf("add the member to the owner's account: %v", err)
+	}
+	held := withCookies(owner.cookies, mintImpersonationCookie(t, store, member.agentID, owner.agentID, owner.accountID))
+
+	for _, route := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/account/export", ""},
+		{http.MethodGet, "/api/admin/impersonation-status", ""},
+		{http.MethodGet, "/api/features", ""},
+		{http.MethodPost, "/api/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+		{http.MethodDelete, "/api/account", confirmDeletion},
+	} {
+		answer := serveCall(t, srv, route.method, route.path, route.body, held)
+		if answer.status != http.StatusForbidden || errorCode(t, answer) != apimw.CodeImpersonationTargetNotMember {
+			t.Errorf("%s %s answered %d %s, want 403 %s",
+				route.method, route.path, answer.status, answer.body, apimw.CodeImpersonationTargetNotMember)
+		}
+		if !impersonationCleared(answer) {
+			t.Errorf("%s %s left the impersonation cookie in place", route.method, route.path)
+		}
+	}
+
+	me := serveCall(t, srv, http.MethodGet, "/api/auth/me", "", held)
+	if !impersonationCleared(me) {
+		t.Errorf("the identity read left the impersonation cookie in place")
+	}
+	if id, active := meAs(t, srv, held); id != owner.agentID || active {
+		t.Errorf("the identity read answered for %q impersonating=%v, want the owner, not impersonating", id, active)
+	}
+	stopped := serveCall(t, srv, http.MethodPost, "/api/admin/stop-impersonation", "", held)
+	if stopped.status != http.StatusOK || !impersonationCleared(stopped) {
+		t.Errorf("stopping answered %d %s cleared=%v, want 200 and the cookie cleared",
+			stopped.status, stopped.body, impersonationCleared(stopped))
+	}
+
+	// With the cookie gone the owner is served as themselves; the refused
+	// deletion above deleted nothing.
+	if answer, acting := actingAccount(t, srv, owner.cookies); answer.status != http.StatusOK || acting != owner.accountID {
+		t.Errorf("the owner's export answered %d for %q, want their own account", answer.status, acting)
+	}
+	refused := serveCall(t, srv, http.MethodPost, "/api/admin/impersonate",
+		fmt.Sprintf(`{"agent_id":%q}`, member.agentID), owner.cookies)
+	if refused.status != http.StatusForbidden || errorCode(t, refused) != apimw.CodeImpersonationDisabled {
+		t.Errorf("starting an impersonation answered %d %s, want 403 %s", refused.status, refused.body, apimw.CodeImpersonationDisabled)
+	}
+	if impersonationCookieIn(refused.cookies) != nil {
+		t.Errorf("the refused start wrote an impersonation cookie")
+	}
+	// Nobody signed in is told only that, whatever the switch says.
+	anonymous := serveCall(t, srv, http.MethodPost, "/api/admin/impersonate", fmt.Sprintf(`{"agent_id":%q}`, member.agentID), nil)
+	if anonymous.status != http.StatusUnauthorized || strings.Contains(anonymous.body, apimw.CodeImpersonationDisabled) {
+		t.Errorf("a start with nobody signed in answered %d %s, want 401", anonymous.status, anonymous.body)
+	}
+}
+
+// The start says which value is in effect and whether it was set, with
+// ACCOUNT_MODE off as here too: the switch does not depend on it.
+func TestServe_TheStartLogsTheImpersonationSetting(t *testing.T) {
+	for _, tc := range []struct{ value, effective, source string }{
+		{"", "on", "default"},
+		{"on", "on", "ACCOUNT_IMPERSONATION"},
+		{"off", "off", "ACCOUNT_IMPERSONATION"},
+	} {
+		logs, capture := capturedLogs()
+		cfg := config.Default()
+		cfg.AccountImpersonation = tc.value
+		bootServe(t, cfg, capture)
+		want := fmt.Sprintf("accountImpersonation %s source %s", tc.effective, tc.source)
+		lines := logs.mentioning("accountImpersonation")
+		if len(lines) != 1 || !strings.HasPrefix(lines[0], "info:") || !strings.Contains(lines[0], want) {
+			t.Errorf("ACCOUNT_IMPERSONATION=%q: want one info line with %q, got:\n%s", tc.value, want, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// A value that is neither on nor off stops the start.
+func TestServe_AnImpersonationSettingNobodyDefinedStopsTheStart(t *testing.T) {
+	cfg := config.Default()
+	cfg.DatabaseDSN = filepath.Join(t.TempDir(), "weos.db")
+	cfg.AccountImpersonation = "of"
+	_, _, err := buildServer(cfg)
+	if err == nil || !strings.Contains(err.Error(), `invalid ACCOUNT_IMPERSONATION, must be one of: on, off (got "of")`) {
+		t.Fatalf("buildServer = %v, want it refused naming the setting and the value", err)
 	}
 }

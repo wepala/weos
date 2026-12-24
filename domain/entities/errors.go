@@ -36,6 +36,14 @@ var ErrAccountNotWorkedIn = errors.New("the caller is not working in that accoun
 // the agent and the driver, is logged.
 var ErrAccountFilterUnchecked = errors.New("the account this listing names could not be checked")
 
+// ErrAccessUnchecked answers a read, a change or a delete of a record whose
+// caller's right to it could not be checked: the lookup of the caller's role
+// or of their grant failed. It is neither a refusal (ErrAccessDenied) nor
+// "not found": the caller may well hold the right. Its text is all a caller is
+// told. Whoever returns it has logged the lookup's own error, which names the
+// agent, the account and the driver, so a route answers a generic 500.
+var ErrAccessUnchecked = errors.New("the caller's access to this record could not be checked")
+
 // AccountFilterRefusal refuses a listing whose filter names an account other
 // than the one its caller answers for. Kind is ErrNotAccountMember or
 // ErrAccountNotWorkedIn, and errors.Is matches it. Named is the account the

@@ -124,19 +124,20 @@ func registerPersonTools(server *mcp.Server, svc application.ResourceService) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "person_update",
-		Description: "Update an existing person.",
-		Annotations: annDestructive(),
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input UpdatePersonInput) (*mcp.CallToolResult, PersonOutput, error) {
+		Name:         "person_update",
+		Description:  "Update an existing person.",
+		Annotations:  annDestructive(),
+		OutputSchema: updateOutputSchema[PersonOutput](),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input UpdatePersonInput) (*mcp.CallToolResult, any, error) {
 		data, _ := json.Marshal(map[string]any{
 			"givenName": input.GivenName, "familyName": input.FamilyName,
 			"email": input.Email, "avatarURL": input.AvatarURL,
 		})
 		entity, err := svc.Update(ctx, application.UpdateResourceCommand{ID: input.ID, Data: data})
 		if err != nil {
-			return nil, PersonOutput{}, err
+			return nil, nil, err
 		}
-		return nil, toPersonOutput(entity), nil
+		return nil, updateOutput(ctx, svc, entity, toPersonOutput), nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{

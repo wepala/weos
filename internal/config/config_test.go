@@ -592,6 +592,47 @@ func TestValidateAccountMode_RefusesAnAccountVisibilityNobodyDefined(t *testing.
 	}
 }
 
+// The value is read as its two neighbors are: case and surrounding spaces do
+// not matter, and an empty value is an unset one.
+func TestLoadFromEnvironment_AccountImpersonation(t *testing.T) {
+	for _, tc := range []struct {
+		env string
+		off bool
+	}{
+		{"", false},
+		{"  ", false},
+		{"on", false},
+		{"off", true},
+		{" OFF ", true},
+	} {
+		t.Setenv("ACCOUNT_IMPERSONATION", tc.env)
+		cfg := Default()
+		cfg.LoadFromEnvironment()
+		if err := cfg.ValidateAccountMode(); err != nil {
+			t.Fatalf("ACCOUNT_IMPERSONATION=%q: %v", tc.env, err)
+		}
+		if got := cfg.ImpersonationOff(); got != tc.off {
+			t.Errorf("ACCOUNT_IMPERSONATION=%q: off = %v, want %v", tc.env, got, tc.off)
+		}
+	}
+}
+
+func TestValidateAccountMode_RefusesAnImpersonationSettingNobodyDefined(t *testing.T) {
+	for _, value := range []string{"of", "false", "disabled", "0"} {
+		cfg := Default()
+		cfg.AccountImpersonation = value
+		if err := cfg.ValidateAccountMode(); !errors.Is(err, ErrInvalidAccountImpersonation) {
+			t.Errorf("%q: err = %v, want ErrInvalidAccountImpersonation", value, err)
+		}
+	}
+	// A valid visibility does not end the check before the switch is read.
+	cfg := Default()
+	cfg.AccountVisibility, cfg.AccountImpersonation = AccountVisibilityAccount, "of"
+	if err := cfg.Validate(); !errors.Is(err, ErrInvalidAccountImpersonation) {
+		t.Errorf("beside a valid visibility: err = %v, want ErrInvalidAccountImpersonation", err)
+	}
+}
+
 // wm-fhaf6h. Only shared mode with a sign-in needs INSTANCE_ADMIN_ACCOUNT.
 func TestValidateSharedInstanceAdmin(t *testing.T) {
 	for _, tc := range []struct {

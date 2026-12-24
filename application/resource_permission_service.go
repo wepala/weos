@@ -99,7 +99,12 @@ func (s *resourcePermissionService) granteeInAccount(
 // The role is read in the record's account, never in the caller's own: every
 // person owns their personal account, so a role read there let anyone who knew
 // a record's id grant themselves read on it (wm-9hth6j). A notification is its
-// recipient's alone, so an owner or admin of its account does not manage it.
+// recipient's alone, so an owner or admin of its account does not manage it;
+// nor do they manage a member-private record of somebody else's, or they could
+// grant themselves the read the fence refuses them (AccountFence.closedToRoles).
+// They are given the read's own answer: whoever cannot read such a record is
+// told it is not found, and whoever reads it by a grant is refused as a caller
+// who may not manage it.
 // The creator is checked before the role, so a membership read that fails
 // refuses only a caller who is not the creator.
 // A record with no account has no account to hold a role in: its creator
@@ -116,19 +121,34 @@ func (s *resourcePermissionService) canManagePermissions(
 	}
 	account := resource.AccountID()
 	if account == InstanceAccountID && s.fence.Mode() != config.AccountModeOff {
-		return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
+		return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity, s.logger)
 	}
 	// The creator first: it needs no query, and a membership read that fails
 	// does not refuse the person who made the record.
 	if resource.CreatedBy() != "" && resource.CreatedBy() == identity.AgentID {
 		return nil
 	}
+	if s.fence.closedToRoles(resource) {
+		// The read's own answer (checkInstanceAccess). To a caller the read
+		// tells "not found", a 403 would confirm the record is there; to a
+		// holder of a read grant, "not found" would deny a record they have
+		// open (wm-euk4hs).
+		reads, err := s.permRepo.HasPermission(ctx, resource.GetID(), identity.AgentID, "read")
+		if err != nil {
+			return accessUnchecked(ctx, s.logger, "grant", err, "agentID", identity.AgentID, "resource", resource.GetID())
+		}
+		if reads {
+			return entities.ErrAccessDenied
+		}
+		return fmt.Errorf("resource %q: %w", resource.GetID(), repositories.ErrNotFound)
+	}
 	if account != "" && resource.TypeSlug() != NotificationTypeSlug && s.accountRepo != nil {
 		role, err := s.accountRepo.FindMemberRole(ctx, account, identity.AgentID)
 		if err != nil {
 			// A membership that cannot be read refuses: it is a fault to
 			// surface (a 500 at the route), never a role to guess.
-			return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
+			return accessUnchecked(ctx, s.logger, "role", err,
+				"agentID", identity.AgentID, "account", account, "resource", resource.GetID())
 		}
 		if role == "admin" || role == "owner" {
 			return nil

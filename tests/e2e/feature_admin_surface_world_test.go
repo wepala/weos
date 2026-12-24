@@ -262,7 +262,7 @@ func (w *adminWorld) mountAPI() error {
 	protected := api.Group("")
 	protected.Use(apimw.Messages())
 	protected.Use(echo.WrapMiddleware(authhttp.RequireAuth(w.sessionManager, w.authService)))
-	protected.Use(apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger))
+	protected.Use(apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger, false))
 	protected.GET("/persons", personHandler.List)
 	protected.GET("/resource-types", rtHandler.List)
 	protected.PUT("/features/:key/instance", fh.SetInstance)
@@ -274,7 +274,7 @@ func (w *adminWorld) mountAPI() error {
 	featuresGroup := api.Group("")
 	featuresGroup.Use(apimw.Messages())
 	featuresGroup.Use(echo.WrapMiddleware(apimw.OptionalAuth(w.sessionManager, w.authService)))
-	featuresGroup.Use(apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger))
+	featuresGroup.Use(apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger, false))
 	featuresGroup.GET("/features", fh.List)
 
 	// 3. mcpGroup — LAST, so it keeps ownership of unmatched /api paths.

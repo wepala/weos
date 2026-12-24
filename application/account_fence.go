@@ -66,6 +66,7 @@ const (
 	AccountScopeInstance = "instance"
 	// AccountScopeMember declares a type member-private: inside the account
 	// fence a record is read by its creator, or a member holding a read grant.
+	// A role in the account does not open it (AccountFence.closedToRoles).
 	AccountScopeMember = "member"
 	// AccountScopeAccount declares a type account-shared: every member and
 	// agent of the account reads its records.
@@ -295,7 +296,8 @@ type AccountFenceParams struct {
 // is logged and leaves the fence unarmed; it never stops the start.
 //
 // An ACCOUNT_MODE that is not one of off, single and shared DOES stop the
-// start (config.ErrInvalidAccountMode). Nothing on the start path calls
+// start (config.ErrInvalidAccountMode), and so does an ACCOUNT_VISIBILITY or an
+// ACCOUNT_IMPERSONATION that is not one of its own values. Nothing on the start path calls
 // Config.Validate, and a mistyped "shared" read as anything else would let
 // writes through that the operator asked to refuse.
 func ProvideAccountFence(p AccountFenceParams) (*AccountFence, error) {
@@ -393,6 +395,28 @@ func (f *AccountFence) SharedInAccount(typeSlug string) bool {
 		return true
 	}
 	return f.visibility == config.AccountVisibilityAccount
+}
+
+// closedToRoles reports whether a role in the account opens nothing of record:
+// the fence is armed, the record's type is declared member-private, and the
+// record names a creator. An owner or admin of the account is then answered as
+// any other member is: they read the record on a grant alone
+// (checkMemberAccess), and do not list, grant or revoke the permissions on it
+// (canManagePermissions). Both ask here, because either one alone leaves a way
+// to the record: a role that may still grant grants itself the read.
+//
+// From then on only the creator makes a grant, with one exception: an account
+// adoption (weos maintenance adopt-account --write), which only the operator
+// of the instance can run, gives the owner or admin it names a read grant on
+// every record it moves, a member-private one included
+// (grantReadForAdoption). And a grant that exists already keeps opening the
+// record whoever made it — one an owner gave themselves before the fence
+// armed, say, or before this rule — until the creator revokes it.
+//
+// Who changes or deletes a record by role does not depend on this. A record
+// with no creator is nobody's in particular, so the account's owner keeps it.
+func (f *AccountFence) closedToRoles(record *entities.Resource) bool {
+	return f.Armed() && f.scopes[record.TypeSlug()] == AccountScopeMember && record.CreatedBy() != ""
 }
 
 // AccountSharing states SharedInAccount for every type at once

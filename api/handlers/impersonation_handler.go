@@ -45,6 +45,7 @@ type ImpersonationHandler struct {
 	sessionManager session.SessionManager
 	authService    authapp.AuthenticationService
 	locks          repositories.AccountErasureLocks
+	switchedOff    bool
 	logger         entities.Logger
 }
 
@@ -66,7 +67,12 @@ type ImpersonationHandlerConfig struct {
 	SessionManager session.SessionManager
 	AuthService    authapp.AuthenticationService
 	ErasureLocks   repositories.AccountErasureLocks
-	Logger         entities.Logger
+	// ImpersonationOff is ACCOUNT_IMPERSONATION=off: Start refuses everybody,
+	// and the identity read reports no impersonation. Optional, and the zero
+	// value is on: a service that builds this handler itself must set it, or
+	// Start works on an instance that sets off.
+	ImpersonationOff bool
+	Logger           entities.Logger
 }
 
 func NewImpersonationHandler(cfg ImpersonationHandlerConfig) *ImpersonationHandler {
@@ -79,6 +85,7 @@ func NewImpersonationHandler(cfg ImpersonationHandlerConfig) *ImpersonationHandl
 		sessionManager: cfg.SessionManager,
 		authService:    cfg.AuthService,
 		locks:          cfg.ErasureLocks,
+		switchedOff:    cfg.ImpersonationOff,
 		logger:         cfg.Logger,
 	}
 }
@@ -94,7 +101,15 @@ type startImpersonationRequest struct {
 // outside it. A person outside the account and a person who does not exist get
 // the same 403, so the answer reveals nothing about who exists elsewhere on
 // the instance.
+//
+// On an instance that switches impersonation off, every signed-in caller gets
+// CodeImpersonationDisabled before the request is read: the answer depends on
+// neither the caller's role nor the person named, so it says nothing about
+// either.
 func (h *ImpersonationHandler) Start(c echo.Context) error {
+	if h.switchedOff {
+		return h.refuseSwitchedOff(c)
+	}
 	var req startImpersonationRequest
 	if err := c.Bind(&req); err != nil {
 		return respondError(c, http.StatusBadRequest, "invalid request")
@@ -226,6 +241,24 @@ func (h *ImpersonationHandler) Start(c echo.Context) error {
 			"email": email,
 		},
 	})
+}
+
+// refuseSwitchedOff answers a start on an instance that switches impersonation
+// off. It writes no cookie. A caller nobody signed in is told that instead, as
+// they are when it is on.
+func (h *ImpersonationHandler) refuseSwitchedOff(c echo.Context) error {
+	ctx := c.Request().Context()
+	identity := auth.AgentFromCtx(ctx)
+	if identity == nil {
+		return respondError(c, http.StatusUnauthorized, "not authenticated")
+	}
+	h.logger.Warn(ctx, "impersonation refused: ACCOUNT_IMPERSONATION=off switches it off on this instance",
+		"admin_agent_id", identity.AgentID,
+		"account_id", identity.ActiveAccountID,
+		"ip", apimw.ConnectionPeer(c.Request()),
+	)
+	return respondErrorCode(c, http.StatusForbidden,
+		"impersonation is switched off on this instance", apimw.CodeImpersonationDisabled)
 }
 
 // Stop ends the impersonation the request's cookie holds, and always expires
@@ -420,7 +453,7 @@ func (h *ImpersonationHandler) impersonationHolds(ctx context.Context, agentID, 
 	if startedIn == "" || resolved != startedIn {
 		return "", false, true
 	}
-	allowed, err := apimw.MayImpersonate(ctx, h.accountRepo, startedIn, agentID, impersonatedAgentID)
+	allowed, err := apimw.MayImpersonate(ctx, h.accountRepo, h.switchedOff, startedIn, agentID, impersonatedAgentID)
 	if err != nil {
 		h.logger.Warn(ctx, "could not judge an impersonation in Me", "account_id", resolved, "error", err)
 		return "", false, false

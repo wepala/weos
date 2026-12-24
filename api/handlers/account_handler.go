@@ -79,10 +79,13 @@ type AccountHandlerConfig struct {
 	// Store is the cookie store the impersonation middleware uses. The delete
 	// route reads it directly, because it must refuse while an impersonation
 	// is active rather than act as the impersonated person.
-	Store         sessions.Store
-	JWTCookieName string
-	SecureCookies bool
-	Logger        entities.Logger
+	Store sessions.Store
+	// ImpersonationOff is ACCOUNT_IMPERSONATION=off, as
+	// ImpersonationHandlerConfig takes it.
+	ImpersonationOff bool
+	JWTCookieName    string
+	SecureCookies    bool
+	Logger           entities.Logger
 }
 
 // AccountHandler serves the routes a person uses to end their own account:
@@ -243,7 +246,7 @@ func (h *AccountHandler) heldImpersonation(c echo.Context, identity *auth.Identi
 	if h.cfg.Store == nil {
 		return apimw.HeldImpersonation{}, nil
 	}
-	return apimw.JudgeImpersonation(c, h.cfg.Store, h.cfg.Accounts, identity, h.cfg.Logger)
+	return apimw.JudgeImpersonation(c, h.cfg.Store, h.cfg.Accounts, identity, h.cfg.Logger, h.cfg.ImpersonationOff)
 }
 
 // signOut clears the session cookie and the JWT cookie, the way Logout does.

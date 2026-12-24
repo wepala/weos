@@ -442,7 +442,8 @@ func visibilityScopeFromContext(ctx context.Context) *repositories.VisibilitySco
 // Known divergence from checkInstanceAccess: the account-admin/owner
 // bypass is NOT applied here — an admin querying the knowledge graph
 // won't see colleague resources via the graph that they would see via
-// GetByID. This is the strict-but-safe direction (we never EXPOSE more
+// GetByID (a member-private one is closed to them there too, once the fence
+// is armed). This is the strict-but-safe direction (we never EXPOSE more
 // than we should). Reconciling requires reverse-looking-up admin
 // accounts for the agent, which the current AccountRepository surface
 // doesn't expose; revisit when that becomes available.
@@ -575,7 +576,7 @@ func (s *resourceService) checkInstanceRecordAccess(
 	if action == "read" {
 		return nil
 	}
-	return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity)
+	return checkInstanceAdmin(ctx, s.fence, s.accountRepo, identity, s.logger)
 }
 
 // checkInstanceAdmin reports whether identity is the instance's owner or admin
@@ -585,6 +586,7 @@ func (s *resourceService) checkInstanceRecordAccess(
 // permissions on one (resourcePermissionService.canManagePermissions).
 func checkInstanceAdmin(
 	ctx context.Context, fence *AccountFence, accounts authrepos.AccountRepository, identity *auth.Identity,
+	logger entities.Logger,
 ) error {
 	account := fence.InstanceAdminAccount()
 	if account == "" {
@@ -597,7 +599,7 @@ func checkInstanceAdmin(
 	}
 	role, err := accounts.FindMemberRole(ctx, account, identity.AgentID)
 	if err != nil {
-		return fmt.Errorf("read the role of %s in account %s: %w", identity.AgentID, account, err)
+		return accessUnchecked(ctx, logger, "role", err, "agentID", identity.AgentID, "account", account)
 	}
 	if role != "owner" && role != "admin" {
 		return entities.ErrAccessDenied
@@ -605,28 +607,60 @@ func checkInstanceAdmin(
 	return nil
 }
 
-// checkMemberAccess is the per-member rule: an owner or admin of the record's
-// account, its creator, a holder of a grant, or anyone for a record with no
-// creator.
+// accessUnchecked logs a lookup of the caller's role or grant that failed, and
+// returns entities.ErrAccessUnchecked in place of err. Every rail hands that
+// error's text to its caller — a route, an MCP tool, a behavior that wraps it
+// — and err names the agent, the account and the driver, so err stays in the
+// log. It is not in the returned error's chain either: a cause that matched
+// "not found" would turn the fault back into one.
+func accessUnchecked(ctx context.Context, logger entities.Logger, lookup string, err error, fields ...any) error {
+	if logger != nil {
+		logger.Error(ctx, "the caller's access to a record could not be checked",
+			append([]any{"lookup", lookup, "error", err}, fields...)...)
+	}
+	return entities.ErrAccessUnchecked
+}
+
+// checkMemberAccess is the per-member rule: the record's creator, an owner or
+// admin of its account, a holder of a grant, or anyone for a record with no
+// creator. A role does not open a read of a member-private record its fence
+// closes to roles (AccountFence.closedToRoles).
+//
+// The creator is checked first: it needs no query, so a lookup that fails does
+// not refuse the person who made the record. For anybody else a role or a
+// grant that cannot be read is a fault to surface (accessUnchecked), never a
+// refusal: a person who holds a grant would be told their record does not
+// exist, with nothing logged.
 func (s *resourceService) checkMemberAccess(
 	ctx context.Context, identity *auth.Identity, entity *entities.Resource, action string,
 ) error {
+	if entity.CreatedBy() == identity.AgentID {
+		return nil
+	}
 	// Admin/owner bypass: only if the caller is admin/owner in the RESOURCE's account.
 	// A notification is its recipient's alone and is never reached this way:
 	// outside ACCOUNT_MODE=off it names the recipient's account, and an admin
 	// of that account must still not read a member's notification.
-	if entity.AccountID() != "" && entity.TypeSlug() != NotificationTypeSlug {
-		role, _ := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
+	// Nor is a read of a member-private record. A change to one still is: who
+	// changes or deletes a record by role is the same for every type.
+	roleOpens := entity.TypeSlug() != NotificationTypeSlug &&
+		(action != "read" || !s.fence.closedToRoles(entity))
+	if entity.AccountID() != "" && roleOpens {
+		role, err := s.accountRepo.FindMemberRole(ctx, entity.AccountID(), identity.AgentID)
+		if err != nil {
+			return accessUnchecked(ctx, s.logger, "role", err,
+				"agentID", identity.AgentID, "account", entity.AccountID(), "resource", entity.GetID())
+		}
 		if role == "admin" || role == "owner" {
 			return nil
 		}
 	}
-	// Creator access
-	if entity.CreatedBy() == identity.AgentID {
-		return nil
+	// Explicit permission grant, whoever made it: see closedToRoles.
+	has, err := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action)
+	if err != nil {
+		return accessUnchecked(ctx, s.logger, "grant", err, "agentID", identity.AgentID, "resource", entity.GetID())
 	}
-	// Explicit permission grant
-	if has, _ := s.permRepo.HasPermission(ctx, entity.GetID(), identity.AgentID, action); has {
+	if has {
 		return nil
 	}
 	// Backward compatibility: pre-migration resources with no owner. Once
@@ -950,7 +984,13 @@ func (s *resourceService) updateOnce(
 	behavior := s.behaviorFor(ctx, rt)
 	attempt.behavior = behavior
 
-	data, err := behavior.BeforeUpdate(ctx, entity, cmd.Data, rt)
+	data := cmd.Data
+	if cmd.KeepStatus {
+		if data, err = withStoredStatus(entity, data); err != nil {
+			return attempt, err
+		}
+	}
+	data, err = behavior.BeforeUpdate(ctx, entity, data, rt)
 	if err != nil {
 		return attempt, fmt.Errorf("behavior BeforeUpdate rejected: %w", err)
 	}
