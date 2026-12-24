@@ -28,7 +28,7 @@ type stubPersonSvc struct {
 	getByIDEntity *entities.Resource
 	getByIDErr    error
 
-	updateData   json.RawMessage
+	updateCmd    application.UpdateResourceCommand
 	updateEntity *entities.Resource
 	updateErr    error
 }
@@ -52,7 +52,7 @@ func (s *stubPersonSvc) GetByID(_ context.Context, _ string) (*entities.Resource
 }
 
 func (s *stubPersonSvc) Update(_ context.Context, cmd application.UpdateResourceCommand) (*entities.Resource, error) {
-	s.updateData = cmd.Data
+	s.updateCmd = cmd
 	return s.updateEntity, s.updateErr
 }
 
@@ -147,81 +147,67 @@ func makePersonWithStatus(t *testing.T, id, status string) *entities.Resource {
 	return e
 }
 
-func TestPersonHandler_Update_OmitStatusPreservesExisting(t *testing.T) {
-	t.Parallel()
-	existing := makePersonWithStatus(t, "urn:person:1", "active")
-	updated := makePersonWithStatus(t, "urn:person:1", "active")
-	svc := &stubPersonSvc{
-		getByIDEntity: existing,
-		updateEntity:  updated,
-	}
-	h := handlers.NewPersonHandler(svc)
-
-	e := echo.New()
-	body := `{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":""}`
-	req := httptest.NewRequest(http.MethodPut, "/api/persons/urn:person:1",
-		strings.NewReader(body))
+// putPerson sends body to the update route.
+func putPerson(t *testing.T, svc application.ResourceService, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/api/persons/urn:person:1", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	c := e.NewContext(req, rec)
+	c := echo.New().NewContext(req, rec)
 	c.SetParamNames("id")
 	c.SetParamValues("urn:person:1")
-
-	if err := h.Update(c); err != nil {
+	if err := handlers.NewPersonHandler(svc).Update(c); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code = %d, want 200", rec.Code)
-	}
+	return rec
+}
 
-	var sent map[string]any
-	if err := json.Unmarshal(svc.updateData, &sent); err != nil {
-		t.Fatalf("unmarshal updateData: %v", err)
+// Copilot review 6489401807. The route reads nothing before the change: a
+// caller who may change a person and not read them would be refused by the read.
+func TestPersonHandler_Update_OmittedStatusIsKeptByTheChangeItself(t *testing.T) {
+	t.Parallel()
+	svc := &stubPersonSvc{
+		getByIDErr:   repositories.ErrNotFound,
+		updateEntity: makePersonWithStatus(t, "urn:person:1", "active"),
 	}
-	if sent["status"] != "active" {
-		t.Errorf("status = %v, want 'active' (should be carried forward from existing)", sent["status"])
+	rec := putPerson(t, svc, `{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !svc.updateCmd.KeepStatus {
+		t.Error("the update did not ask to keep the stored status")
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(svc.updateCmd.Data, &sent); err != nil {
+		t.Fatalf("unmarshal the update's data: %v", err)
+	}
+	if status, named := sent["status"]; named {
+		t.Errorf("the update names status %v, which the request left out", status)
 	}
 }
 
-func TestPersonHandler_Update_OmitStatusFallsBackToEntityColumn(t *testing.T) {
+// A caller who may not change a person gets their own read's answer, with or
+// without a status in the request.
+func TestPersonHandler_Update_ARefusalGivesTheReadsAnswer(t *testing.T) {
 	t.Parallel()
-	// Simulate a legacy record: status lives in the entity column, but the
-	// JSON data payload does NOT include a status field.
-	existing := &entities.Resource{}
-	legacyData := `{"@graph":[{"@id":"urn:person:1","@type":"Person","givenName":"Jane"}]}`
-	if err := existing.Restore(
-		"urn:person:1", "person", "active",
-		json.RawMessage(legacyData), "", "", time.Unix(0, 0), 1,
-	); err != nil {
-		t.Fatalf("Restore: %v", err)
-	}
-	updated := makePersonWithStatus(t, "urn:person:1", "active")
-	svc := &stubPersonSvc{
-		getByIDEntity: existing,
-		updateEntity:  updated,
-	}
-	h := handlers.NewPersonHandler(svc)
-
-	e := echo.New()
-	body := `{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":""}`
-	req := httptest.NewRequest(http.MethodPut, "/api/persons/urn:person:1",
-		strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	c := e.NewContext(req, rec)
-	c.SetParamNames("id")
-	c.SetParamValues("urn:person:1")
-
-	if err := h.Update(c); err != nil {
-		t.Fatalf("Update: %v", err)
-	}
-
-	var sent map[string]any
-	if err := json.Unmarshal(svc.updateData, &sent); err != nil {
-		t.Fatalf("unmarshal updateData: %v", err)
-	}
-	if sent["status"] != "active" {
-		t.Errorf("status = %v, want 'active' (should fall back to entity column for legacy records)", sent["status"])
+	person := makePersonWithStatus(t, "urn:person:1", "active")
+	for name, tc := range map[string]struct {
+		svc  stubPersonSvc
+		want int
+	}{
+		"no such person":            {stubPersonSvc{updateErr: repositories.ErrNotFound}, http.StatusNotFound},
+		"no active account":         {stubPersonSvc{updateErr: repositories.ErrNoActiveAccount}, http.StatusConflict},
+		"may read, may not change":  {stubPersonSvc{updateErr: entities.ErrAccessDenied, getByIDEntity: person}, http.StatusForbidden},
+		"may not read or change":    {stubPersonSvc{updateErr: entities.ErrAccessDenied, getByIDErr: repositories.ErrNotFound}, http.StatusNotFound},
+		"the read is refused too":   {stubPersonSvc{updateErr: entities.ErrAccessDenied, getByIDErr: entities.ErrAccessDenied}, http.StatusNotFound},
+		"the read cannot be judged": {stubPersonSvc{updateErr: entities.ErrAccessDenied, getByIDErr: entities.ErrAccessUnchecked}, http.StatusInternalServerError},
+	} {
+		for _, body := range []string{`{"given_name":"Jane"}`, `{"given_name":"Jane","status":"archived"}`} {
+			svc := tc.svc
+			if rec := putPerson(t, &svc, body); rec.Code != tc.want {
+				t.Errorf("%s, %s: code = %d, want %d: %s", name, body, rec.Code, tc.want, rec.Body.String())
+			}
+		}
 	}
 }
 
@@ -231,27 +217,14 @@ func TestPersonHandler_Update_ProvidedStatusUpdates(t *testing.T) {
 	svc := &stubPersonSvc{
 		updateEntity: updated,
 	}
-	h := handlers.NewPersonHandler(svc)
-
-	e := echo.New()
-	body := `{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":"","status":"inactive"}`
-	req := httptest.NewRequest(http.MethodPut, "/api/persons/urn:person:1",
-		strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	c := e.NewContext(req, rec)
-	c.SetParamNames("id")
-	c.SetParamValues("urn:person:1")
-
-	if err := h.Update(c); err != nil {
-		t.Fatalf("Update: %v", err)
-	}
+	rec := putPerson(t, svc,
+		`{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":"","status":"inactive"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
 
 	var sent map[string]any
-	if err := json.Unmarshal(svc.updateData, &sent); err != nil {
+	if err := json.Unmarshal(svc.updateCmd.Data, &sent); err != nil {
 		t.Fatalf("unmarshal updateData: %v", err)
 	}
 	if sent["status"] != "inactive" {

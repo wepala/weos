@@ -25,6 +25,11 @@ type CreateResourceCommand struct {
 type UpdateResourceCommand struct {
 	ID   string
 	Data json.RawMessage
+	// KeepStatus carries the record's stored status into Data when Data names
+	// none. It is for a caller whose request left the status out: an owner or
+	// admin may change a member-private record they may not read, so they
+	// cannot read the status first and send it back.
+	KeepStatus bool
 }
 
 type DeleteResourceCommand struct {

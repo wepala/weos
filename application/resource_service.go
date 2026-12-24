@@ -984,7 +984,13 @@ func (s *resourceService) updateOnce(
 	behavior := s.behaviorFor(ctx, rt)
 	attempt.behavior = behavior
 
-	data, err := behavior.BeforeUpdate(ctx, entity, cmd.Data, rt)
+	data := cmd.Data
+	if cmd.KeepStatus {
+		if data, err = withStoredStatus(entity, data); err != nil {
+			return attempt, err
+		}
+	}
+	data, err = behavior.BeforeUpdate(ctx, entity, data, rt)
 	if err != nil {
 		return attempt, fmt.Errorf("behavior BeforeUpdate rejected: %w", err)
 	}

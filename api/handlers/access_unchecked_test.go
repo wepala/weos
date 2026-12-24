@@ -17,12 +17,10 @@ import (
 )
 
 // uncheckedAccess is a resource service that cannot check the caller's access
-// to any record: every call on one fails with err. With loads set, the read
-// that comes before a change answers a record, so the change itself fails.
+// to any record: every call on one fails with err.
 type uncheckedAccess struct {
 	application.ResourceService
-	err   error
-	loads *entities.Resource
+	err error
 }
 
 func (s uncheckedAccess) GetFlat(context.Context, string, string) (map[string]any, error) {
@@ -30,9 +28,6 @@ func (s uncheckedAccess) GetFlat(context.Context, string, string) (map[string]an
 }
 
 func (s uncheckedAccess) GetByID(context.Context, string) (*entities.Resource, error) {
-	if s.loads != nil {
-		return s.loads, nil
-	}
 	return nil, s.err
 }
 
@@ -59,7 +54,6 @@ func TestRecordRoutes_AnAccessThatCannotBeCheckedAnswersAGeneric500(t *testing.T
 	failure := fmt.Errorf("behavior rejected: read the role of urn:agent:mara in account acct-mara: pq: refused by db-host: %w",
 		entities.ErrAccessUnchecked)
 	fails := uncheckedAccess{err: failure}
-	failsTheChange := uncheckedAccess{err: failure, loads: makeTestPersonEntity(t, "urn:person:1")}
 
 	records := newHandler(t, fails)
 	people := handlers.NewPersonHandler(fails)
@@ -78,8 +72,7 @@ func TestRecordRoutes_AnAccessThatCannotBeCheckedAnswersAGeneric500(t *testing.T
 		{"delete a record", http.MethodDelete, "", "", records.Delete},
 		{"read a person", http.MethodGet, "", "", people.Get},
 		{"create a person", http.MethodPost, "", `{}`, people.Create},
-		{"change a person, at the read of their status", http.MethodPut, "", `{}`, people.Update},
-		{"change a person, at the change", http.MethodPut, "", `{}`, handlers.NewPersonHandler(failsTheChange).Update},
+		{"change a person", http.MethodPut, "", `{}`, people.Update},
 		{"change a person and their status", http.MethodPut, "", `{"status":"active"}`, people.Update},
 		{"delete a person", http.MethodDelete, "", "", people.Delete},
 		{"read an organization", http.MethodGet, "", "", orgs.Get},
