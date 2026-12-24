@@ -161,6 +161,13 @@ func (w *memberPrivateWorld) presetRegistry() (*application.PresetRegistry, erro
 	}
 	def := application.PresetDefinition{Name: privateTypesPreset, AutoInstall: true}
 	for _, slug := range w.memberPrivate {
+		shipped, err := declareShippedPrivate(registry, slug)
+		if err != nil {
+			return nil, err
+		}
+		if shipped {
+			continue
+		}
 		def.Types = append(def.Types, application.NewPresetType(
 			strings.ToUpper(slug[:1])+slug[1:], slug, "A type only its creator reads",
 			`{"@vocab":"https://schema.org/"}`,
@@ -171,6 +178,22 @@ func (w *memberPrivateWorld) presetRegistry() (*application.PresetRegistry, erro
 		return nil, err
 	}
 	return registry, nil
+}
+
+// declareShippedPrivate declares a type a shipped preset already defines
+// member-private, and reports whether one does.
+func declareShippedPrivate(registry *application.PresetRegistry, slug string) (bool, error) {
+	for _, def := range registry.List() {
+		for i, t := range def.Types {
+			if t.Slug != slug {
+				continue
+			}
+			def.Types = append([]application.PresetResourceType(nil), def.Types...)
+			def.Types[i] = t.WithAccountScope(application.AccountScopeMember)
+			return true, registry.Add(def)
+		}
+	}
+	return false, nil
 }
 
 func (w *memberPrivateWorld) accountOwnedBy(name, email, password string) error {
@@ -187,7 +210,10 @@ func (w *memberPrivateWorld) start() error {
 	if w.accountMode == "" {
 		return fmt.Errorf("the scenario does not say whether the account fence is armed")
 	}
-	w.configure = func(cfg *config.Config) { cfg.AccountMode = w.accountMode }
+	w.configure = func(cfg *config.Config) {
+		trustADoor(cfg)
+		cfg.AccountMode = w.accountMode
+	}
 	w.registry = w.presetRegistry
 	var mountErr error
 	w.mountExtraRoutes = func(api *echo.Group, guards []echo.MiddlewareFunc) {
@@ -197,7 +223,7 @@ func (w *memberPrivateWorld) start() error {
 		perms := handlers.NewResourcePermissionHandler(w.permissions, w.logger)
 		api.POST("/:typeSlug/:id/permissions", perms.Grant, guards...)
 		api.GET("/:typeSlug/:id/permissions", perms.List, guards...)
-		mountErr = w.mountMCP(api, guards)
+		mountErr = w.mountMCP(api)
 		if w.mountAlso != nil {
 			w.mountAlso(api, guards)
 		}

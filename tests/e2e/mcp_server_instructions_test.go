@@ -175,8 +175,8 @@ func (w *instructionsWorld) registersBlank() error {
 func (w *instructionsWorld) accountOwnedBy(name, email, password string) error {
 	if w.app == nil {
 		var mountErr error
-		w.mountExtraRoutes = func(api *echo.Group, guards []echo.MiddlewareFunc) {
-			mountErr = w.mountMCP(api, guards)
+		w.mountExtraRoutes = func(api *echo.Group, _ []echo.MiddlewareFunc) {
+			mountErr = w.mountMCP(api)
 		}
 		if err := w.boot(false); err != nil {
 			return err

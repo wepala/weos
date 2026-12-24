@@ -22,9 +22,12 @@ import (
 	"net/http"
 	"os"
 
+	apimw "github.com/wepala/weos/v3/api/middleware"
 	"github.com/wepala/weos/v3/application"
+	"github.com/wepala/weos/v3/internal/config"
 	mcpserver "github.com/wepala/weos/v3/internal/mcp"
 
+	authhttp "github.com/akeemphilbert/pericarp/pkg/auth/infrastructure/http"
 	"github.com/labstack/echo/v4"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/open-feature/go-sdk/openfeature"
@@ -32,8 +35,15 @@ import (
 )
 
 // mcpOverHTTPWorld is the instance of accountScopedWorld with the MCP server
-// mounted on it as serve.go mounts it: Streamable HTTP at /api/mcp, behind the
-// session guards, answering each call as the person whose session carried it.
+// mounted on it as serve.go mounts it: Streamable HTTP at /api/mcp, answering
+// each call as the person whose session carried it.
+//
+// serve.go authenticates that route by session only on an instance with an
+// OAuth provider or a trusted issuer; one with passwords alone answers it
+// through SoftAuth (see sessionStack in serve.go). So the instance here takes
+// passwords and also names a trusted issuer, and mountMCP mounts the stack
+// serve.go mounts for it. TestServe_MCPAnswersAsThePersonWhoseSessionCarriedIt
+// (internal/cli) holds serve itself to the same answer.
 type mcpOverHTTPWorld struct {
 	*accountScopedWorld
 
@@ -54,14 +64,26 @@ func newMCPOverHTTPWorld() *mcpOverHTTPWorld {
 		},
 		clients: map[string]*gomcp.ClientSession{},
 	}
+	w.configure = trustADoor
 	w.extraOptions = []fx.Option{
 		fx.Populate(&w.fence, &w.featureAdmin, &w.featureClient, &w.episodicRecall),
 	}
 	return w
 }
 
-// mountMCP mounts the MCP server the way serve.go does.
-func (w *mcpOverHTTPWorld) mountMCP(api *echo.Group, guards []echo.MiddlewareFunc) error {
+// trustADoor names a trusted issuer. Nobody signs in through it here, so
+// nothing asks its address for a key.
+func trustADoor(cfg *config.Config) {
+	cfg.TrustedIssuer = config.TrustedIssuerConfig{
+		Issuer:   "https://door.harborlegal.example",
+		JWKSURL:  "https://door.harborlegal.example/door/jwks.json",
+		Audience: "harbor-legal",
+	}
+}
+
+// mountMCP mounts the MCP server, and the authentication in front of it, the
+// way serve.go does on an instance with a trusted issuer.
+func (w *mcpOverHTTPWorld) mountMCP(api *echo.Group) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	server, err := mcpserver.NewConfiguredServer(
 		w.resourceTypeService, w.resourceService, nil, nil, w.episodicRecall, w.featureAdmin,
@@ -72,8 +94,14 @@ func (w *mcpOverHTTPWorld) mountMCP(api *echo.Group, guards []echo.MiddlewareFun
 	}
 	server.AddReceivingMiddleware(mcpserver.AccountGuard(w.fence))
 	handler := echo.WrapHandler(mcpserver.HandlerForServer(server, log))
-	api.Any("/mcp", handler, guards...)
-	api.Any("/mcp/*", handler, guards...)
+	group := api.Group("")
+	group.Use(apimw.ErasureGuard(w.sessionManager, w.erasureLocks, w.logger, apimw.DeferToBearer()))
+	group.Use(apimw.BearerOrSession(w.jwtService, authhttp.RequireAuth(w.sessionManager, w.authService),
+		"http://acceptance.invalid", w.accountRepo, w.erasureLocks))
+	group.Use(apimw.Impersonation(w.sessionStore, w.accountRepo, w.erasureLocks, w.logger, w.impersonationOff))
+	group.Use(apimw.AuthorizeResource(w.authzChecker, w.accountRepo, w.logger))
+	group.Any("/mcp", handler)
+	group.Any("/mcp/*", handler)
 	return nil
 }
 
