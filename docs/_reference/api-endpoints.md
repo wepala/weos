@@ -221,7 +221,7 @@ page.
 
 An owner or admin may impersonate a member of the account they act in. An impersonation is judged on every request; one that no longer passes is refused with `403` and the code `impersonation_target_not_member`, and its cookie is cleared, so the next request is the caller's own.
 
-With `ACCOUNT_IMPERSONATION=off` nobody may. `POST /api/admin/impersonate` answers every signed-in caller `403` with the code `impersonation_disabled`, before it looks at their role or at the person named, and sets no cookie. An impersonation already under way is refused at its next request as one that no longer passes. Stopping one still works. See [Environment Variables]({% link _reference/environment-variables.md %}).
+With `ACCOUNT_IMPERSONATION=off` nobody may. `POST /api/admin/impersonate` answers every signed-in caller `403` with the code `impersonation_disabled`, before it looks at their role or at the person named, and sets no cookie. An impersonation already under way ends at its next request, which is refused with `403` and the code `impersonation_target_not_member`, as one that no longer passes; the person need not have left the account. A request to start another is refused with that code too, and the one after it gets `impersonation_disabled`. `GET /api/auth/me` is not refused: it clears the cookie and answers for the person signed in. Stopping one still works. See [Environment Variables]({% link _reference/environment-variables.md %}).
 
 ## Resource Permissions
 
@@ -235,7 +235,8 @@ Once the account fence is armed (`ACCOUNT_MODE` `single` or `shared`, and no rec
 
 The permissions on a record are managed by its creator and by the owners and admins of its account. Once the fence is armed, a record of a type declared member-private is the exception:
 
-- Only its creator manages them. Anybody else, the account's owners and admins included, gets `404`, the answer a read of the record gives them.
+- Only its creator manages them. Anybody else, the account's owners and admins included, gets `404`, the answer a read of the record gives them. A person who reads the record by a grant gets `403`.
+- **An account adoption is the one other way a read is granted.** An operator who runs [`weos maintenance adopt-account`]({% link _reference/cli.md %}#weos-maintenance-adopt-account) with `--write` moves the records of an account that has no members, and gives the owner or admin named by `--agent` a read grant on each one, a member-private record included.
 - A grant made before the fence armed, or before this rule, keeps opening the record, whoever made it. The creator can list the grants and revoke one.
 - The account's owners and admins still change and delete the record.
 - A record that names no creator stays open to the account's owners and admins: they read it and manage its permissions. Adopting old records (`weos maintenance assign-owner --sole-account`) gives them an account and not a creator, so a record that named no creator before still names none.

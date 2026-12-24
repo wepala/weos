@@ -405,10 +405,13 @@ func (f *AccountFence) SharedInAccount(typeSlug string) bool {
 // (canManagePermissions). Both ask here, because either one alone leaves a way
 // to the record: a role that may still grant grants itself the read.
 //
-// From then on only the creator makes a grant, but one that exists already
-// keeps opening the record whoever made it — one an owner gave themselves
-// before the fence armed, say, or before this rule — until the creator revokes
-// it.
+// From then on only the creator makes a grant, with one exception: an account
+// adoption (weos maintenance adopt-account --write), which only the operator
+// of the instance can run, gives the owner or admin it names a read grant on
+// every record it moves, a member-private one included
+// (grantReadForAdoption). And a grant that exists already keeps opening the
+// record whoever made it — one an owner gave themselves before the fence
+// armed, say, or before this rule — until the creator revokes it.
 //
 // Who changes or deletes a record by role does not depend on this. A record
 // with no creator is nobody's in particular, so the account's owner keeps it.

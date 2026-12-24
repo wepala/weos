@@ -68,7 +68,9 @@ type ImpersonationHandlerConfig struct {
 	AuthService    authapp.AuthenticationService
 	ErasureLocks   repositories.AccountErasureLocks
 	// ImpersonationOff is ACCOUNT_IMPERSONATION=off: Start refuses everybody,
-	// and the identity read reports no impersonation.
+	// and the identity read reports no impersonation. Optional, and the zero
+	// value is on: a service that builds this handler itself must set it, or
+	// Start works on an instance that sets off.
 	ImpersonationOff bool
 	Logger           entities.Logger
 }
