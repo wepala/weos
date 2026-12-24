@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/wepala/weos/v3/api/handlers"
@@ -32,7 +33,9 @@ import (
 
 // Copilot review 6489401807. An owner or admin may change a member-private
 // person they may not read, whether or not the request names a status, and a
-// request that names none leaves the stored one as it was.
+// request that names none leaves the stored one as it was. Copilot review
+// 6490118167: the answer to the change shows them nothing of the person, unless
+// the person's creator has granted them the read.
 func TestMemberPrivatePerson_ARoleUpdatesWithAndWithoutAStatus(t *testing.T) {
 	const (
 		account = "Harbor Legal"
@@ -108,8 +111,8 @@ func TestMemberPrivatePerson_ARoleUpdatesWithAndWithoutAStatus(t *testing.T) {
 		if step.status != "" {
 			body = fmt.Sprintf(`{"given_name":%q,"family_name":"Quinn","status":%q}`, step.given, step.status)
 		}
-		if a := call(step.email, http.MethodPut, body); a.status != http.StatusOK {
-			t.Errorf("%s changing the person with %s: %s, want 200", step.email, body, describe(a))
+		if a := call(step.email, http.MethodPut, body); a.status != http.StatusNoContent || a.body != "" {
+			t.Errorf("%s changing the person with %s: %s, want 204 and no body", step.email, body, describe(a))
 		}
 		if given, status := stored(); given != step.given || status != step.wantStatus {
 			t.Errorf("after %s sent %s the person is %q, %q; want %q, %q",
@@ -126,4 +129,18 @@ func TestMemberPrivatePerson_ARoleUpdatesWithAndWithoutAStatus(t *testing.T) {
 	if given, status := stored(); given != "Dot" || status != "active" {
 		t.Errorf("a refused change left the person %q, %q", given, status)
 	}
+
+	// Whoever may read the person is shown them, the kept status included: the
+	// creator, and an owner the creator granted the read.
+	shown := func(email string) {
+		t.Helper()
+		a := call(email, http.MethodPut, `{"given_name":"Fay","family_name":"Quinn"}`)
+		if a.status != http.StatusOK || !strings.Contains(a.body, `"status":"active"`) {
+			t.Errorf("%s changing a person they may read: %s, want 200 with the kept status", email, describe(a))
+		}
+	}
+	shown(creator)
+	w.recordType, w.recordID, w.creator = "person", record.GetID(), w.people[creator].agentID
+	must(w.creatorGranted(creator, owner))
+	shown(owner)
 }

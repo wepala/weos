@@ -139,6 +139,8 @@ Supports `Accept: application/ld+json` header for JSON-LD responses.
 
 The `name` field is auto-computed from `given_name` + `family_name`.
 
+A `PUT` that leaves `status` out keeps the stored one. Every `PUT` that succeeds answers `200` with the person to a caller who may read them, and `204` with no body to a caller who may change the person and not read them. That is an owner or admin changing another member's person, once the account fence is armed and the service declares `person` member-private.
+
 ## Organizations
 
 | Method | Path | Description | Request Body |

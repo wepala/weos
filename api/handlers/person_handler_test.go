@@ -171,8 +171,8 @@ func TestPersonHandler_Update_OmittedStatusIsKeptByTheChangeItself(t *testing.T)
 		updateEntity: makePersonWithStatus(t, "urn:person:1", "active"),
 	}
 	rec := putPerson(t, svc, `{"given_name":"Jane","family_name":"Doe","email":"j@example.com","avatar_url":""}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code = %d, want 200: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("code = %d, want 204: %s", rec.Code, rec.Body.String())
 	}
 	if !svc.updateCmd.KeepStatus {
 		t.Error("the update did not ask to keep the stored status")
@@ -183,6 +183,37 @@ func TestPersonHandler_Update_OmittedStatusIsKeptByTheChangeItself(t *testing.T)
 	}
 	if status, named := sent["status"]; named {
 		t.Errorf("the update names status %v, which the request left out", status)
+	}
+}
+
+// Copilot review 6490118167. The updated person holds the status the change
+// kept and the date they were created, so only a caller who may read them is
+// shown them. The change was made either way, so neither answer is an error.
+func TestPersonHandler_Update_OnlyAReaderIsShownThePerson(t *testing.T) {
+	t.Parallel()
+	person := makePersonWithStatus(t, "urn:person:1", "archived")
+	for name, tc := range map[string]struct {
+		readErr error
+		want    int
+	}{
+		"may read":                  {nil, http.StatusOK},
+		"told there is no such one": {repositories.ErrNotFound, http.StatusNoContent},
+		"may not read":              {entities.ErrAccessDenied, http.StatusNoContent},
+		"the read cannot be judged": {entities.ErrAccessUnchecked, http.StatusNoContent},
+	} {
+		for _, body := range []string{`{"given_name":"Jane"}`, `{"given_name":"Jane","status":"archived"}`} {
+			svc := &stubPersonSvc{updateEntity: person, getByIDEntity: person, getByIDErr: tc.readErr}
+			rec := putPerson(t, svc, body)
+			if rec.Code != tc.want {
+				t.Errorf("%s, %s: code = %d, want %d: %s", name, body, rec.Code, tc.want, rec.Body.String())
+			}
+			if tc.want == http.StatusNoContent && rec.Body.Len() != 0 {
+				t.Errorf("%s, %s: the answer shows the person: %s", name, body, rec.Body.String())
+			}
+			if tc.want == http.StatusOK && !strings.Contains(rec.Body.String(), `"status":"archived"`) {
+				t.Errorf("%s, %s: the answer leaves the person out: %s", name, body, rec.Body.String())
+			}
+		}
 	}
 }
 
