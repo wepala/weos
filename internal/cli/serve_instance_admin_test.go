@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -52,7 +53,7 @@ const schemaWarning = "INSTANCE_ADMIN_ACCOUNT is not set"
 // outsider owns an account of their own, the account their registration made.
 type schemaScope struct {
 	call     func(t *testing.T, method, path, body string, as usersPerson) serveAnswer
-	url      string
+	srv      *httptest.Server
 	logs     *bootLogCapture
 	operator usersPerson
 	admin    usersPerson
@@ -87,7 +88,7 @@ func newSchemaScopeOn(t *testing.T, cfg config.Config) *schemaScope {
 		fx.Populate(&accounts, &credentials, &authService, &sessionManager),
 		fx.Decorate(func(entities.Logger) entities.Logger { return s.logs }),
 	)
-	s.url = srv.URL
+	s.srv = srv
 	s.call = func(t *testing.T, method, path, body string, as usersPerson) serveAnswer {
 		t.Helper()
 		return serveCall(t, srv, method, path, body, as.cookies)

@@ -32,8 +32,7 @@ import (
 // test is serve's own wiring of the guard.
 
 // newAssistantScope is a schemaScope on an instance that signs people in through
-// a trusted issuer, as a Mini Me cell does. /api/mcp reads the caller's session
-// or token only with one, or with OAuth; a password-only instance's does not.
+// a trusted issuer beside a password.
 func newAssistantScope(t *testing.T, configured string) *schemaScope {
 	t.Helper()
 	cfg := connectorConfig(newBootDoor(t))
@@ -57,7 +56,7 @@ func (s *schemaScope) assistant(t *testing.T, as usersPerson) *gomcp.ClientSessi
 	t.Helper()
 	client := gomcp.NewClient(&gomcp.Implementation{Name: "an-assistant", Version: "test"}, nil)
 	session, err := client.Connect(context.Background(), &gomcp.StreamableClientTransport{
-		Endpoint:             s.url + "/api/mcp",
+		Endpoint:             s.srv.URL + "/api/mcp",
 		HTTPClient:           &http.Client{Transport: cookieTransport{as.cookies}},
 		DisableStandaloneSSE: true,
 	}, nil)

@@ -66,7 +66,7 @@ postgres://postgres:secret@localhost:5432/weos?sslmode=disable
 
 ## OAuth
 
-OAuth is **enabled** when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. When OAuth is disabled, the server runs in development mode with `SoftAuth` middleware (uses `X-Dev-Agent` header for identity).
+OAuth is **enabled** when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. With no sign-in configured (no OAuth provider, no password sign-in and no trusted issuer), the server runs in development mode with `SoftAuth` middleware (uses `X-Dev-Agent` header for identity).
 
 ## Using a .env File
 
