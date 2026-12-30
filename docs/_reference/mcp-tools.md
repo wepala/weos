@@ -126,6 +126,8 @@ Service name: `organization`
 
 Service name: `resource-type`
 
+Every account on an instance shares its resource types. Over HTTP and in the in-app assistant, when sign-in is on and `INSTANCE_ADMIN_ACCOUNT` is set, `resource_type_create`, `resource_type_update`, `resource_type_delete` and `resource_type_preset_install` answer only an owner or admin of that account, acting in it. Anyone else gets a refusal and nothing changes. The stdio server is local and is not limited this way.
+
 ### `resource_type_create`
 
 | Field | Type | Required | Description |

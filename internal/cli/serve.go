@@ -969,6 +969,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		// guard reads the fence on every call, so an instance that arms while
 		// it runs is guarded from then on.
 		mcpSrv.AddReceivingMiddleware(mcpserver.AccountGuard(accountFence))
+		// The tools that change resource types and presets answer to the same
+		// people as their REST routes do (schemaChangeGuard): every account
+		// on the instance shares what they change.
+		mcpSrv.AddReceivingMiddleware(mcpserver.SchemaAdminGuard(
+			schemaGuardAccount(appCfg), accountRepo, slog.Default()))
 		mcpHandler := mcpserver.HandlerForServer(mcpSrv, slog.Default())
 
 		// The in-app agent shares this exact tool surface (epic #397): the
