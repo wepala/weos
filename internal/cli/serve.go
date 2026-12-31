@@ -792,14 +792,15 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	protected.GET("/invites", inviteHandler.List)
 	protected.DELETE("/invites/:id", inviteHandler.Revoke)
 
-	// The invite-accept, feature-listing and MCP groups below take the session
+	// The invite-accept and feature-listing groups below take the session
 	// stack under OAuth and under a trusted issuer. A trusted issuer counts from
 	// its first setting, as it does for AuthEnabled: an instance whose only
 	// sign-in is the door must never answer these routes as the dev user.
 	// A password-only instance keeps the dev stack it has always had on these
-	// three groups; that gap predates the trusted issuer and is tracked apart
-	// from it (bead wm-25gh1), so this change leaves password deployments as
-	// they were.
+	// two groups; that gap predates the trusted issuer and is tracked apart
+	// from it (bead wm-25gh1). The MCP and in-app agent group is not one of
+	// them: it takes the session stack under any sign-in (AuthEnabled), as the
+	// protected group does.
 	sessionStack := appCfg.OAuthEnabled() || !appCfg.TrustedIssuer.Unset()
 
 	// Accept uses a separate group that loads session identity when present
@@ -906,11 +907,13 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 			appCfg.Storage.ReadThroughTimeout, logger))
 
 	// MCP + in-app agent routes — registered before dynamic catch-all. Both
-	// share one auth stack (BearerOrSession under OAuth or a trusted issuer,
-	// SoftAuth otherwise; see sessionStack). This is the group a connector's
+	// share one auth stack: BearerOrSession under any sign-in, a password
+	// included, and SoftAuth only with none. SoftAuth takes the caller's word
+	// for who they are, so on an instance people sign in to it would let anyone
+	// act as anyone whose email they know. This is the group a connector's
 	// token is for, so it takes one; the protected group does not.
 	mcpGroup := api.Group("")
-	if sessionStack {
+	if appCfg.AuthEnabled() {
 		sessionAuth := authhttp.RequireAuth(sessionManager, authService)
 		mcpGroup.Use(apimw.ErasureGuard(sessionManager, erasureLocks, logger, apimw.DeferToBearer()))
 		mcpGroup.Use(apimw.BearerOrSession(jwtService, sessionAuth, baseURL, accountRepo, erasureLocks))
@@ -925,8 +928,8 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 	// Careful: this is the last Use() on an empty-prefix group under /api, and
 	// echo's Group.Use registers the group's not-found catch-all at the group
 	// prefix. So THIS group owns what an unmatched /api/... path answers —
-	// a bare 404 in dev, and 401 with a Bearer challenge once OAuth or a
-	// trusted issuer is configured (sessionStack), because BearerOrSession
+	// a bare 404 in dev, and 401 with a Bearer challenge once any sign-in is
+	// configured (AuthEnabled), because BearerOrSession
 	// sets the challenge before it checks the session.
 	//
 	// Adding a later empty-prefix group, or reordering these three (protected,
@@ -969,6 +972,11 @@ func buildServer(appCfg config.Config, extra ...fx.Option) (_ *echo.Echo, _ *fx.
 		// guard reads the fence on every call, so an instance that arms while
 		// it runs is guarded from then on.
 		mcpSrv.AddReceivingMiddleware(mcpserver.AccountGuard(accountFence))
+		// The tools that change resource types and presets answer to the same
+		// people as their REST routes do (schemaChangeGuard): every account
+		// on the instance shares what they change.
+		mcpSrv.AddReceivingMiddleware(mcpserver.SchemaAdminGuard(
+			schemaGuardAccount(appCfg), accountRepo, slog.Default()))
 		mcpHandler := mcpserver.HandlerForServer(mcpSrv, slog.Default())
 
 		// The in-app agent shares this exact tool surface (epic #397): the

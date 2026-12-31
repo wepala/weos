@@ -150,9 +150,8 @@ func TestHandlerForServer_EachCallIsAnsweredAsTheRequestThatCarriedIt(t *testing
 }
 
 // The refusal is for a session a person opened. Reachable wherever /api/mcp
-// runs SoftAuth — dev, and a password-only instance (serve's sessionStack is
-// OAuth or a trusted issuer) — where a request without X-Dev-Agent is
-// anonymous. A session opened with nobody signed in is answered as nobody, as
+// runs SoftAuth — dev, with no sign-in configured — where a request that
+// resolves no dev user is anonymous. A session opened with nobody signed in is answered as nobody, as
 // before: no identity is lost there.
 func TestHandlerForServer_ASessionOpenedByNobodyIsAnsweredAsNobody(t *testing.T) {
 	srv := httptest.NewServer(signIn(HandlerForServer(whoamiServer(), nil)))

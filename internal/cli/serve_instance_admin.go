@@ -73,6 +73,18 @@ func schemaChangeGuard(
 	}
 }
 
+// schemaGuardAccount is the account whose owners and admins may change what all
+// accounts share, as schemaChangeGuard applies it: "" — nothing is guarded —
+// when no sign-in is configured or none is named. The MCP tools take their
+// guard's account from here (mcpserver.SchemaAdminGuard), so an assistant and
+// the REST routes answer to the same account.
+func schemaGuardAccount(appCfg config.Config) string {
+	if !appCfg.AuthEnabled() {
+		return ""
+	}
+	return strings.TrimSpace(appCfg.InstanceAdminAccountID)
+}
+
 // checkInstanceAdminAccountExists warns when account names no account on the
 // instance. A mistyped id — or the operator's agent id in place of their
 // account id — refuses every schema change, the operator's too, and nothing
@@ -91,7 +103,7 @@ func checkInstanceAdminAccountExists(
 	if found == nil {
 		logger.Warn(ctx,
 			"INSTANCE_ADMIN_ACCOUNT names an account that does not exist, so no one can create, change or "+
-				"delete resource types or install presets over HTTP",
+				"delete resource types or install presets over HTTP or MCP",
 			"account_id", account,
 			"remedy", "sign in as the operator, read data.account_id (not data.id, the person) from GET /api/auth/me, "+
 				"set INSTANCE_ADMIN_ACCOUNT to it and restart")

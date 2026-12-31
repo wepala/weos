@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -52,6 +53,7 @@ const schemaWarning = "INSTANCE_ADMIN_ACCOUNT is not set"
 // outsider owns an account of their own, the account their registration made.
 type schemaScope struct {
 	call     func(t *testing.T, method, path, body string, as usersPerson) serveAnswer
+	srv      *httptest.Server
 	logs     *bootLogCapture
 	operator usersPerson
 	admin    usersPerson
@@ -64,21 +66,29 @@ type schemaScope struct {
 
 func newSchemaScope(t *testing.T, configured string) *schemaScope {
 	t.Helper()
+	cfg := config.Default()
+	cfg.SessionSecret = bootOwnSecret
+	cfg.PasswordAuthEnabled = true
+	cfg.PasswordRegistrationEnabled = true
+	cfg.InstanceAdminAccountID = configured
+	return newSchemaScopeOn(t, cfg)
+}
+
+// newSchemaScopeOn is newSchemaScope on an instance with the given
+// configuration, which must let people register with a password.
+func newSchemaScopeOn(t *testing.T, cfg config.Config) *schemaScope {
+	t.Helper()
 	s := &schemaScope{logs: &bootLogCapture{}}
 	var accounts authrepos.AccountRepository
 	var credentials authrepos.CredentialRepository
 	var authService authapp.AuthenticationService
 	var sessionManager session.SessionManager
 
-	cfg := config.Default()
-	cfg.SessionSecret = bootOwnSecret
-	cfg.PasswordAuthEnabled = true
-	cfg.PasswordRegistrationEnabled = true
-	cfg.InstanceAdminAccountID = configured
 	srv := bootServe(t, cfg,
 		fx.Populate(&accounts, &credentials, &authService, &sessionManager),
 		fx.Decorate(func(entities.Logger) entities.Logger { return s.logs }),
 	)
+	s.srv = srv
 	s.call = func(t *testing.T, method, path, body string, as usersPerson) serveAnswer {
 		t.Helper()
 		return serveCall(t, srv, method, path, body, as.cookies)

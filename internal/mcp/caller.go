@@ -112,10 +112,10 @@ func requestCaller(next gomcp.MethodHandler) gomcp.MethodHandler {
 		identity, _ := caller.(*auth.Identity)
 		// ctx is the session's, so it holds the identity of whoever opened
 		// it. A request with nobody signed in on a person's session is
-		// reachable wherever /api/mcp runs SoftAuth — dev, and a
-		// password-only instance — where a request without X-Dev-Agent is
-		// anonymous; under OAuth or a trusted issuer every request is signed
-		// in or refused before it gets here.
+		// reachable wherever /api/mcp runs SoftAuth — dev, with no sign-in
+		// configured — where a request that resolves no dev user is
+		// anonymous; under any sign-in every request is signed in or refused
+		// before it gets here.
 		if identity == nil && method == methodCallTool && auth.AgentFromCtx(ctx) != nil {
 			return refusal(msgSignInAgain), nil
 		}
